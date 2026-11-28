@@ -6,7 +6,38 @@ Versions on npm, newest first. `0.4.0` was the crate version in git and was not 
 
 The version in git moved `0.1.0` at `922a301`, back to `0.0.5` at `c786540`, then `0.1.0` again at `4e0bd47`. npm never published the in-between `0.1.0` at `922a301`.
 
-## Unreleased
+## 0.10.0 (2026-11-29)
+
+From a field report by the lead of a two-day session with up to sixty agents on a large Rust workspace. A failed run sat finished for half an hour because nothing reached the agent; the owner's requirement was "Probatio must automatically tell you." `schemaVersion` stays 2: fields were added; `job_status` statuses changed (below). The earlier unreleased entries (A/B runs on Python projects) follow and are part of this version.
+
+Changed:
+
+- MCP calls that run tests (`mutate_diff`, `mutate_patch`, `mutate_run`, `probatio`) answer when the run ends, up to six hours. A host such as Claude Code moves a long call to the background itself and tells the agent when it returns, so the result reaches the agent without being asked for. `waitSeconds` gives the old early answer with a `job_id`. `job_status` waits to the end by default (up to six hours); `waitSeconds: 0` reads progress. The old default waits (20 s for a call, 60 s for `job_status`) and the 600 s cap are gone.
+- Every job answer has a top-level `status` (`running`, `completed`, `failed`, `cancelled`, or `not_found`) and `summary`. A run that ended with `ok` false is `failed`, and its summary starts `Failed:` and ends with `Next:` and the step to take. The statuses `error` and `lost` became `failed`; an unknown `job_id` is `not_found` (it was a tool error).
+- A call with no `timeoutMs` takes three times the last measured baseline (the estimate's, the last run's on this diff, or this out directory's last baseline), never under 120 s. Every answer carries `clock` (`timeoutMs` and `basis`, in words). A baseline that times out says which clock it had and suggests twice it. `mutate_patch` takes its clock the same way. (An estimate measured a 178 s baseline; the next call used 120 s and could not finish.)
+- Files under `examples/` (and `example/`) are left out of `mutate_diff` by default, as test code is, and counted in `exampleLinesSkipped`; `includeTests` brings them back. (Two of five survivors on one run were in an example program.)
+- Mutants on a diff are ordered most suspicious first, with or without a budget: the caller's `first` list, then whole-function defaults, then lines in functions no test file names, with boundary comparisons first within each. The reply's `order` says so.
+- The estimate says which per-mutant figure it used ("measured: the middle of N mutants scored in the last run", or "from one suite run in a mutant tree; no mutant scored yet"), how many builds a call takes (for compiled suites), and the clock; its `nextCall` carries `--timeout-ms`. It keeps its measurement in `<out>/clock.json`.
+- Tool descriptions lead with the question an agent asks ("Would a test fail if a changed line were wrong?", "Does a test hold this fix?") and use "seeded faults" and "tests that cannot fail".
+
+Added:
+
+- A whole-function default for each Rust function a diff changes: the body becomes `{}`, `{ Default::default() }`, or `{ Ok(Default::default()) }` (op `body-to-default`), scored first. When no test fails, the reply starts "These tests cannot fail" and lists them in `testsCannotFail`. Functions returning `impl`, `dyn`, `Self`, `&mut`, or `!`, and `main`, test functions, and examples get none.
+- `first` (`--first`, repeatable): files, `file:line`, or `file:start-end` to score first, for example the lines Chisel's `test_gaps` names.
+- Each survivor has `says`, a reviewer's sentence: "`<` became `<=` at src/fuel.rs:25 and no test noticed: the boundary value itself is not tested." `survivors.json` is always written and named in `resultFile`, and `evidence` is the `probatio:<run out>#survivors` pointer `adsertio_claim` accepts.
+- `{file}` and `{module}` in a suite command: the mutated file, and its module path (`src/fuel.rs` is `fuel`, `src/a/b/mod.rs` is `a::b`, `pkg/mod.py` is `pkg.mod`), so `cargo test {module}` runs only that module's tests for each mutant. The baseline and the tree check run the whole suite.
+- While the last line a suite printed is cargo's "Blocking waiting for file lock", the clock stops (up to an hour). The answer says how long the wait was, in `buildLock`, and names a Probatio job on this machine that was running at the time, or says none was, so another cargo held it.
+- A job has an overall limit of six hours (`PROBATIO_JOB_LIMIT_SECONDS`); past it the job is `failed` and every process under it is stopped.
+- `probatio ready --json`: one line, always `ready: true`; the summary names the last diff run's survivors, the measured baseline, and the jobs running.
+- `readOnlyHint` on `mutate_tally`, `job_status`, and `schema`. Behind Mem-Harness, hints name tools with `MEM_HARNESS_TOOL_PREFIX` (`probatio_job_status`).
+
+Checked, no change needed:
+
+- A lane in a git worktree: `mutate_diff` there with `since: main...HEAD` scores the lane's committed and uncommitted lines and not main's, makes its mutant tree in the cache outside both checkouts, and writes nothing in the worktree or the main checkout except `.probatio/` (test `tests/lanes.rs`). The baseline runs your suite as written in the package, so a cargo suite writes its own `target/` there, as your own `cargo test` would.
+- The estimate already used the last run's measured cost when the suite command was the same; it now says so in words.
+- The build lock in the report was not held by the estimate: an estimate runs the suite in a mutant tree with its own build folder, and the baseline runs in the package's. Another cargo in the same worktree held it.
+
+### Also in 0.10.0: A/B runs on Python projects
 
 From an A/B run in which agents used `mutate_diff` on a small stdlib-unittest Python project (about 4,000 lines, a 5-20 s suite). Probatio was the largest remaining turn cost: 12 calls, 14.5% of the run's cost, mostly spent on calls that scored nothing or 30 mutants at a time. `schemaVersion` stays 2: fields were added, none renamed or removed.
 

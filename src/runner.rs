@@ -1,8 +1,8 @@
 //! `mutate run`. A red baseline, a missing report, a timeout, and a mutant that did not build
 //! never become a kill count. A large batch with no line map stops before the first mutant.
 
-use std::fs;
 use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -15,6 +15,40 @@ use crate::report;
 use crate::worktree;
 
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
+/// A clock taken from a measured baseline is this many times it.
+const CLOCK_TIMES_BASELINE: u64 = 3;
+
+/// The clock of each suite run, and why it is that long. Every answer says which it used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Clock {
+    pub ms: u64,
+    pub basis: String,
+}
+
+impl Clock {
+    /// Three times a measured baseline, never under the old default of 120 s; the default when
+    /// nothing was measured. A suite measured at 178 s got 120 s and could not finish.
+    pub fn fitted(measured: Option<(u64, String)>) -> Clock {
+        match measured {
+            Some((ms, by)) if ms.saturating_mul(CLOCK_TIMES_BASELINE) > DEFAULT_TIMEOUT_MS => Clock {
+                ms: ms.saturating_mul(CLOCK_TIMES_BASELINE),
+                basis: format!("{CLOCK_TIMES_BASELINE} times the baseline of {} s measured by {by}", ms.div_ceil(1000)),
+            },
+            Some((ms, by)) => Clock {
+                ms: DEFAULT_TIMEOUT_MS,
+                basis: format!("the default of 120 s: {CLOCK_TIMES_BASELINE} times the baseline of {} s measured by {by} is less", ms.div_ceil(1000)),
+            },
+            None => Clock { ms: DEFAULT_TIMEOUT_MS, basis: "the default of 120 s: no baseline measured yet".into() },
+        }
+    }
+
+    pub fn value(&self) -> Value {
+        Value::object(vec![
+            ("timeoutMs", Value::Int(self.ms as i64)),
+            ("basis", Value::String(self.basis.clone())),
+        ])
+    }
+}
 
 #[derive(Clone, Debug)]
 struct LoadedMutant {
@@ -77,6 +111,29 @@ struct BaselineRun {
     line_map: Option<String>,
     /// The last lines the baseline printed. Not stored in `baseline.json`.
     tail: String,
+    /// How long the baseline waited on another cargo's build lock, and who may hold it.
+    lock_note: Option<String>,
+}
+
+/// "Waited 95 s for a cargo build lock (not counted against the clock): ..." naming the holder
+/// when it is a Probatio job on this machine. None when there was no wait.
+fn lock_note(wait: Duration) -> Option<String> {
+    if wait < Duration::from_secs(1) {
+        return None;
+    }
+    let me = std::env::var("PROBATIO_JOB_ID").unwrap_or_default();
+    let others = crate::jobs::running_records()
+        .into_iter()
+        .filter(|(id, _, _)| *id != me)
+        .collect::<Vec<_>>();
+    let holder = match others.first() {
+        Some((id, tool, source)) => format!("Probatio job {id} ({tool}, on {source}) was running at the same time and may hold it; another cargo using the same build folder could too"),
+        None => "no other Probatio job was running, so another cargo using the same build folder held it (a build or test started by you or another agent)".into(),
+    };
+    Some(format!(
+        "Waited {} s for a cargo build lock (not counted against the clock): {holder}.",
+        wait.as_secs()
+    ))
 }
 
 pub fn run(flags: &Flags) -> Envelope {
@@ -102,7 +159,12 @@ pub fn run(flags: &Flags) -> Envelope {
         return missing(command, "package is not a directory");
     }
     if let Err(message) = read_project(&package) {
-        return Envelope::new(false, command, message, "Fix .probatio.json and run again. Discovery was not used.");
+        return Envelope::new(
+            false,
+            command,
+            message,
+            "Fix .probatio.json and run again. Discovery was not used.",
+        );
     }
     let options = match crate::run_options::RunOptions::from_flags(flags) {
         Ok(options) => options,
@@ -122,15 +184,24 @@ pub fn run(flags: &Flags) -> Envelope {
         }
     };
     if let Some(dir) = flags.get("tests-dir") {
-        let explicit = flags.get("suite-command").is_some() || project_suite(&package).ok().flatten().is_some();
+        let explicit = flags.get("suite-command").is_some()
+            || project_suite(&package).ok().flatten().is_some();
         if !explicit && !package.join(dir).is_dir() {
             return attach_suite(
-                Envelope::new(false, command, format!("no tests in {dir}"), "Pass --suite-command, or create that directory."),
+                Envelope::new(
+                    false,
+                    command,
+                    format!("no tests in {dir}"),
+                    "Pass --suite-command, or create that directory.",
+                ),
                 &suite,
             );
         }
     }
-    if flags.get("tests-dir").is_some() && flags.get("suite-command").is_none() && parse_python(&suite).is_some() {
+    if flags.get("tests-dir").is_some()
+        && flags.get("suite-command").is_none()
+        && parse_python(&suite).is_some()
+    {
         let dir = flags.get("tests-dir").unwrap_or("tests");
         if !suite.split_whitespace().any(|word| word == dir) {
             suite.push(' ');
@@ -153,7 +224,12 @@ pub fn run(flags: &Flags) -> Envelope {
     };
     if mutants.is_empty() {
         return attach_suite(
-            Envelope::new(false, command, "No mutants in that patch set.", "Nothing was mutated."),
+            Envelope::new(
+                false,
+                command,
+                "No mutants in that patch set.",
+                "Nothing was mutated.",
+            ),
             &suite,
         );
     }
@@ -163,7 +239,12 @@ pub fn run(flags: &Flags) -> Envelope {
     crate::diffscope::ignore_own_output(&out);
     if let Err(error) = fs::create_dir_all(&out) {
         return attach_suite(
-            Envelope::new(false, command, error.to_string(), "The out directory could not be created."),
+            Envelope::new(
+                false,
+                command,
+                error.to_string(),
+                "The out directory could not be created.",
+            ),
             &suite,
         );
     }
@@ -172,18 +253,46 @@ pub fn run(flags: &Flags) -> Envelope {
         Ok(value) => value,
         Err(message) => return missing(command, &message),
     };
-    let timeout_ms = match explicit_timeout {
-        Some(value) => value.max(1),
-        None => match flags.int("suite-timeout-ms", DEFAULT_TIMEOUT_MS) {
-            Ok(value) => value.max(1),
-            Err(message) => return missing(command, &message),
-        },
+    let legacy_timeout = match flags.parse_int("suite-timeout-ms") {
+        Ok(value) => value,
+        Err(message) => return missing(command, &message),
     };
+    let clock = match explicit_timeout.or(legacy_timeout) {
+        Some(value) => Clock {
+            ms: value.max(1),
+            basis: "the timeoutMs you passed".into(),
+        },
+        None => {
+            // A measured baseline from the caller (`mutate diff` passes the estimate's or the
+            // last run's), else this out directory's last baseline.
+            let passed = flags.parse_int("measured-ms").ok().flatten().map(|ms| {
+                (
+                    ms,
+                    flags
+                        .get("measured-by")
+                        .unwrap_or("a measured run")
+                        .to_string(),
+                )
+            });
+            let saved = read_baseline(&out.join("baseline.json"))
+                .filter(|saved| {
+                    saved.template.as_deref() == Some(suite.as_str())
+                        && saved.kind == Baseline::Green
+                })
+                .and_then(|saved| saved.duration_ms)
+                .map(|ms| (ms, "the last baseline in this out directory".to_string()));
+            Clock::fitted(passed.or(saved))
+        }
+    };
+    let timeout_ms = clock.ms;
     let timeout = Duration::from_millis(timeout_ms);
     let unset = options.unset.clone();
     let project = project_env(&package);
     let max_selected = selection_cap(flags);
-    let caller_line_map = flags.get("line-map").filter(|path| usable_line_map(path)).map(PathBuf::from);
+    let caller_line_map = flags
+        .get("line-map")
+        .filter(|path| usable_line_map(path))
+        .map(PathBuf::from);
     let mut has_line_map = caller_line_map.is_some();
     let mut map = match &caller_line_map {
         Some(path) => load_map_file(path),
@@ -191,11 +300,18 @@ pub fn run(flags: &Flags) -> Envelope {
     };
     let python = parse_python(&suite);
     let python_files = match &python {
-        Some(parsed) if parsed.kind == PythonKind::Unittest => unittest_files(&package, parsed.start_dir.as_deref()),
+        Some(parsed) if parsed.kind == PythonKind::Unittest => {
+            unittest_files(&package, parsed.start_dir.as_deref())
+        }
         _ => Vec::new(),
     };
-    let python_program = python.as_ref().map(|parsed| interpreter_for(&parsed.program, &package)).unwrap_or_default();
-    let shared_tests = flags.get("tests").and_then(|path| read_test_list(Path::new(path)));
+    let python_program = python
+        .as_ref()
+        .map(|parsed| interpreter_for(&parsed.program, &package))
+        .unwrap_or_default();
+    let shared_tests = flags
+        .get("tests")
+        .and_then(|path| read_test_list(Path::new(path)));
     let baseline_tests = if map.chooses {
         map.all_names()
     } else {
@@ -217,7 +333,8 @@ pub fn run(flags: &Flags) -> Envelope {
         suite.clone()
     } else {
         match decide::render_suite(&suite, &baseline_tests) {
-            Ok((rendered, _)) => rendered,
+            // `{file}` and `{module}` are a mutant's; the baseline runs the whole suite.
+            Ok((rendered, _)) => decide::fill_place(&rendered, None),
             Err(name) => {
                 return attach_suite(
                     Envelope::new(
@@ -235,23 +352,59 @@ pub fn run(flags: &Flags) -> Envelope {
     if let Some(history) = &options.history {
         crate::run_options::copy_history_map(history, &out);
     }
-    let baseline_saved = read_baseline(&out.join("baseline.json"))
-        .is_some_and(|saved| saved.kind == Baseline::Green && saved.template.as_deref() == Some(suite.as_str()));
+    let baseline_saved = read_baseline(&out.join("baseline.json")).is_some_and(|saved| {
+        saved.kind == Baseline::Green && saved.template.as_deref() == Some(suite.as_str())
+    });
     if !baseline_saved {
-        if let Some(message) = run_build(options.build.as_deref(), &package, &package, &project, &unset, timeout, true) {
-            return attach_suite(Envelope::new(false, command, message, "Nothing was mutated."), &suite);
+        if let Some(message) = run_build(
+            options.build.as_deref(),
+            &package,
+            &package,
+            &project,
+            &unset,
+            timeout,
+            true,
+        ) {
+            return attach_suite(
+                Envelope::new(false, command, message, "Nothing was mutated."),
+                &suite,
+            );
         }
     }
     let mut coverage_note: Option<String> = None;
     let mut baseline = if let Some(parsed) = &python {
-        let python_suite = PythonSuite { parsed, program: &python_program, files: &python_files };
-        let suite_env = SuiteEnv { timeout, env: &project, unset: &unset };
-        match python_baseline(&package, &out, &suite, &python_suite, &baseline_tests, caller_line_map.is_none(), &suite_env) {
+        let python_suite = PythonSuite {
+            parsed,
+            program: &python_program,
+            files: &python_files,
+        };
+        let suite_env = SuiteEnv {
+            timeout,
+            env: &project,
+            unset: &unset,
+        };
+        match python_baseline(
+            &package,
+            &out,
+            &suite,
+            &python_suite,
+            &baseline_tests,
+            caller_line_map.is_none(),
+            &suite_env,
+        ) {
             Ok(value) => value,
             Err(envelope) => return attach_suite(*envelope, &suite),
         }
     } else {
-        prepared_baseline(&package, &out, &suite, &baseline_suite, timeout, &project, &unset)
+        prepared_baseline(
+            &package,
+            &out,
+            &suite,
+            &baseline_suite,
+            timeout,
+            &project,
+            &unset,
+        )
     };
     if baseline.kind == Baseline::Green && caller_line_map.is_none() {
         if python.is_some() {
@@ -285,7 +438,9 @@ pub fn run(flags: &Flags) -> Envelope {
             }
         } else if baseline.line_map.as_deref() == Some("") {
             coverage_note = empty_coverage_note(&suite);
-        } else if baseline.line_map.is_none() && usable_line_map(&out.join("lines.json").display().to_string()) {
+        } else if baseline.line_map.is_none()
+            && usable_line_map(&out.join("lines.json").display().to_string())
+        {
             map = load_map_file(&out.join("lines.json"));
             baseline.line_map = Some("lines.json".into());
             has_line_map = true;
@@ -304,7 +459,9 @@ pub fn run(flags: &Flags) -> Envelope {
             }
         }
     }
-    let caller_is_auto = caller_line_map.as_ref().is_some_and(|path| path == &out.join("lines.json"));
+    let caller_is_auto = caller_line_map
+        .as_ref()
+        .is_some_and(|path| path == &out.join("lines.json"));
     let auto_map = map.chooses
         && baseline.line_map.as_deref() == Some("lines.json")
         && (caller_line_map.is_none() || caller_is_auto);
@@ -314,7 +471,12 @@ pub fn run(flags: &Flags) -> Envelope {
     }
     if let Err(error) = write_baseline(&out, &baseline) {
         return attach_suite(
-            Envelope::new(false, command, error, "The baseline record could not be written."),
+            Envelope::new(
+                false,
+                command,
+                error,
+                "The baseline record could not be written.",
+            ),
             &suite,
         );
     }
@@ -322,22 +484,55 @@ pub fn run(flags: &Flags) -> Envelope {
         let mut next = next.to_string();
         if store_python_stub(&baseline.tail) {
             next.push_str(" python3 here is the Microsoft Store placeholder, not Python. Install Python, or pass suiteCommand with the full path of python.exe.");
-        } else if baseline.kind == Baseline::NoReport && decide::ran_no_tests(&baseline.tail.replace(" | ", "\n")) {
+        } else if baseline.kind == Baseline::NoReport
+            && decide::ran_no_tests(&baseline.tail.replace(" | ", "\n"))
+        {
             next.push_str(" The suite exited 0 and counted 0 tests (# tests 0). Check that the test runner finds the test files.");
         } else if !baseline.tail.is_empty() {
             next.push_str(&format!(" Last output: {}", baseline.tail));
         }
-        return attach_suite(Envelope::new(false, command, summary, next), &suite);
+        let mut summary = summary.to_string();
+        if baseline.kind == Baseline::TimedOut {
+            summary = format!(
+                "The baseline timed out: the clock was {} s ({}). Nothing was mutated.",
+                clock.ms.div_ceil(1000),
+                clock.basis
+            );
+            next = format!(
+                "Make the same call with timeoutMs {} (twice this clock) or more. {next}",
+                clock.ms.saturating_mul(2)
+            );
+        }
+        if let Some(lock) = &baseline.lock_note {
+            summary.push(' ');
+            summary.push_str(lock);
+        }
+        return attach_suite(Envelope::new(false, command, summary, next), &suite)
+            .with_extra("clock", clock.value());
     }
 
-    let pending: Vec<&LoadedMutant> = mutants.iter().filter(|mutant| !result_path(&out, &mutant.id).exists()).collect();
+    let pending: Vec<&LoadedMutant> = mutants
+        .iter()
+        .filter(|mutant| !result_path(&out, &mutant.id).exists())
+        .collect();
     // `mutate diff` passes these. `--serial` allows a large batch without a map, and keeps the
     // map the baseline writes. `--unmapped-max` is the most one call scores when there is no map.
     let serial = flags.bool("serial", false);
-    let unmapped_max = if has_line_map { None } else { flags.parse_int("unmapped-max").unwrap_or(None).map(|max| max.max(1) as usize) };
+    let unmapped_max = if has_line_map {
+        None
+    } else {
+        flags
+            .parse_int("unmapped-max")
+            .unwrap_or(None)
+            .map(|max| max.max(1) as usize)
+    };
     let gated = unmapped_max.map_or(pending.len(), |max| pending.len().min(max));
     if let Some(message) = decide::scale_stop(has_line_map || serial, baseline.duration_ms, gated) {
-        let ids = pending.iter().map(|mutant| mutant.id.as_str()).collect::<Vec<_>>().join("\n");
+        let ids = pending
+            .iter()
+            .map(|mutant| mutant.id.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
         let _ = fs::write(out.join("not-started.txt"), format!("{ids}\n"));
         let mut next = "The ids are in not-started.txt. Nothing was started.".to_string();
         if let Some(note) = &coverage_note {
@@ -387,7 +582,8 @@ pub fn run(flags: &Flags) -> Envelope {
     let batch: Vec<&LoadedMutant> = pending.into_iter().take(budget).collect();
     if whole_suite && map.chooses && !auto_map {
         let named = batch.iter().any(|mutant| {
-            mutant.tests.is_empty() && !names_for_mutant(&package, mutant, &map, shared_tests.as_deref()).is_empty()
+            mutant.tests.is_empty()
+                && !names_for_mutant(&package, mutant, &map, shared_tests.as_deref()).is_empty()
         });
         if named {
             return attach_suite(
@@ -402,27 +598,32 @@ pub fn run(flags: &Flags) -> Envelope {
         }
     }
     if python.is_none() {
-    for mutant in &batch {
-        let tests = names_for_mutant(&package, mutant, &map, shared_tests.as_deref());
-        let selection = decide::cap_tests(&tests, max_selected);
-        if let Err(name) = decide::render_suite(&suite, &selection.tests) {
-            return attach_suite(
-                Envelope::new(
-                    false,
-                    command,
-                    format!("The selected name {name} cannot be placed in the suite command."),
-                    "Nothing was mutated with that command.",
-                ),
-                &suite,
-            );
+        for mutant in &batch {
+            let tests = names_for_mutant(&package, mutant, &map, shared_tests.as_deref());
+            let selection = decide::cap_tests(&tests, max_selected);
+            if let Err(name) = decide::render_suite(&suite, &selection.tests) {
+                return attach_suite(
+                    Envelope::new(
+                        false,
+                        command,
+                        format!("The selected name {name} cannot be placed in the suite command."),
+                        "Nothing was mutated with that command.",
+                    ),
+                    &suite,
+                );
+            }
         }
-    }
     }
 
     let repo = if let Some(path) = options.repo.clone() {
         if !path.is_dir() || !worktree::is_git_repo(&path) {
             return attach_suite(
-                Envelope::new(false, command, "repo is not a git repository", "Pass --repo as the git root."),
+                Envelope::new(
+                    false,
+                    command,
+                    "repo is not a git repository",
+                    "Pass --repo as the git root.",
+                ),
                 &suite,
             );
         }
@@ -437,14 +638,27 @@ pub fn run(flags: &Flags) -> Envelope {
     let pinned = if let Some(name) = options.commit.clone() {
         if !git {
             return attach_suite(
-                Envelope::new(false, command, "that commit does not resolve", "Pass --commit that exists in the repository."),
+                Envelope::new(
+                    false,
+                    command,
+                    "that commit does not resolve",
+                    "Pass --commit that exists in the repository.",
+                ),
                 &suite,
             );
         }
         match worktree::resolve_commit(&repo, &name) {
             Ok(sha) => Some(sha),
             Err(message) => {
-                return attach_suite(Envelope::new(false, command, message, "Pass --commit that exists in the repository."), &suite)
+                return attach_suite(
+                    Envelope::new(
+                        false,
+                        command,
+                        message,
+                        "Pass --commit that exists in the repository.",
+                    ),
+                    &suite,
+                )
             }
         }
     } else {
@@ -456,7 +670,12 @@ pub fn run(flags: &Flags) -> Envelope {
     }
     if let Err(error) = fs::create_dir_all(out.join("results")) {
         return attach_suite(
-            Envelope::new(false, command, error.to_string(), "The results directory could not be created."),
+            Envelope::new(
+                false,
+                command,
+                error.to_string(),
+                "The results directory could not be created.",
+            ),
             &suite,
         );
     }
@@ -466,16 +685,39 @@ pub fn run(flags: &Flags) -> Envelope {
     let mut started_this_call = 0usize;
     let mut scored_from_exit = false;
     let mut jobs = Vec::new();
-    let budget_ms = flags.parse_int("budget-ms").unwrap_or(None).or_else(|| {
-        flags.parse_int("max-minutes").ok().flatten().map(|minutes| minutes.saturating_mul(60_000))
-    }).or_else(|| if has_line_map { flags.parse_int("mapped-budget-ms").unwrap_or(None) } else { None });
+    let budget_ms = flags
+        .parse_int("budget-ms")
+        .unwrap_or(None)
+        .or_else(|| {
+            flags
+                .parse_int("max-minutes")
+                .ok()
+                .flatten()
+                .map(|minutes| minutes.saturating_mul(60_000))
+        })
+        .or_else(|| {
+            if has_line_map {
+                flags.parse_int("mapped-budget-ms").unwrap_or(None)
+            } else {
+                None
+            }
+        });
     let deadline = budget_ms.map(|limit| call_started + Duration::from_millis(limit));
     let score_timeout = Duration::from_millis(if explicit_timeout.is_some() {
         timeout_ms
     } else {
-        crate::run_options::mutant_timeout_ms(timeout_ms, baseline.duration_ms, options.timeout_multiple, options.timeout_floor_ms)
+        crate::run_options::mutant_timeout_ms(
+            timeout_ms,
+            baseline.duration_ms,
+            options.timeout_multiple,
+            options.timeout_floor_ms,
+        )
     });
-    let history = options.history.as_deref().map(crate::run_options::load_history).unwrap_or_default();
+    let history = options
+        .history
+        .as_deref()
+        .map(crate::run_options::load_history)
+        .unwrap_or_default();
     let tests_dir = options.tests_dir.clone().unwrap_or_else(|| "tests".into());
     for mutant in &mutants {
         let path = result_path(&out, &mutant.id);
@@ -503,7 +745,15 @@ pub fn run(flags: &Flags) -> Envelope {
         if let Some(entry) = history.iter().find(|entry| entry.id == mutant.id) {
             if crate::run_options::reusable(entry, &mutant_hash, &package) {
                 if let Err(error) = write_reused(&path, mutant, entry, options.agent.as_deref()) {
-                    return attach_suite(Envelope::new(false, command, error, "A mutant result could not be written."), &suite);
+                    return attach_suite(
+                        Envelope::new(
+                            false,
+                            command,
+                            error,
+                            "A mutant result could not be written.",
+                        ),
+                        &suite,
+                    );
                 }
                 if let Some(kind) = verdict_of_file(&path) {
                     verdicts.push(kind);
@@ -515,9 +765,22 @@ pub fn run(flags: &Flags) -> Envelope {
         let hit = hit_for_mutant(&package, mutant, &map);
         if matches!(hit, decide::LineHit::Dark) {
             let scored = Scored::new(Verdict::NoCoverage, 0, false);
-            let selection = Selection { tests: Vec::new(), selected_count: 0, capped: false };
-            if let Err(error) = write_result(&path, mutant, &scored, &selection, max_selected, None) {
-                return attach_suite(Envelope::new(false, command, error, "A mutant result could not be written."), &suite);
+            let selection = Selection {
+                tests: Vec::new(),
+                selected_count: 0,
+                capped: false,
+            };
+            if let Err(error) = write_result(&path, mutant, &scored, &selection, max_selected, None)
+            {
+                return attach_suite(
+                    Envelope::new(
+                        false,
+                        command,
+                        error,
+                        "A mutant result could not be written.",
+                    ),
+                    &suite,
+                );
             }
             verdicts.push(scored.kind);
             started_this_call += 1;
@@ -535,7 +798,11 @@ pub fn run(flags: &Flags) -> Envelope {
         };
         // The reporter runs every name a baseline map gave the line: a cap there would leave out a
         // test that ran the line and could have failed. The cap still applies to a caller's names.
-        let cap = if launcher_selects && matches!(hit, decide::LineHit::Listed(_)) { usize::MAX } else { max_selected };
+        let cap = if launcher_selects && matches!(hit, decide::LineHit::Listed(_)) {
+            usize::MAX
+        } else {
+            max_selected
+        };
         let mut selection = decide::cap_tests(&tests, cap);
         let mut affected_files = Vec::new();
         if options.affected {
@@ -548,7 +815,13 @@ pub fn run(flags: &Flags) -> Envelope {
                     let hit: Vec<String> = selection
                         .tests
                         .iter()
-                        .filter(|name| found.iter().any(|file| *name == file || name.ends_with(file) || file.ends_with(name.as_str())))
+                        .filter(|name| {
+                            found.iter().any(|file| {
+                                *name == file
+                                    || name.ends_with(file)
+                                    || file.ends_with(name.as_str())
+                            })
+                        })
                         .cloned()
                         .collect();
                     if !hit.is_empty() {
@@ -562,7 +835,11 @@ pub fn run(flags: &Flags) -> Envelope {
         }
         let (rendered, launch) = if let Some(parsed) = &python {
             let pass_names = launcher_selects || command_asks_for_names(&suite);
-            let mut names = if pass_names { selection.tests.clone() } else { Vec::new() };
+            let mut names = if pass_names {
+                selection.tests.clone()
+            } else {
+                Vec::new()
+            };
             let mut files = python_files.clone();
             if !affected_files.is_empty() {
                 if names.is_empty() {
@@ -574,7 +851,12 @@ pub fn run(flags: &Flags) -> Envelope {
                 Ok(path) => path,
                 Err(error) => {
                     return attach_suite(
-                        Envelope::new(false, command, error, "The Python reporter could not be written."),
+                        Envelope::new(
+                            false,
+                            command,
+                            error,
+                            "The Python reporter could not be written.",
+                        ),
                         &suite,
                     )
                 }
@@ -592,20 +874,34 @@ pub fn run(flags: &Flags) -> Envelope {
                 }),
             )
         } else if is_node_test(&suite) {
-            let reporter = ensure_node_reporter(&out).unwrap_or_else(|_| out.join("fail-reporter.mjs"));
-            let file_timeout = crate::run_options::node_test_timeout_ms(&package, &affected_files, options.test_timeout_ms, timeout_ms);
-            let rendered = node_test_command(&reporter, &selection.tests, &affected_files, options.concurrency, file_timeout);
+            let reporter =
+                ensure_node_reporter(&out).unwrap_or_else(|_| out.join("fail-reporter.mjs"));
+            let file_timeout = crate::run_options::node_test_timeout_ms(
+                &package,
+                &affected_files,
+                options.test_timeout_ms,
+                timeout_ms,
+            );
+            let rendered = node_test_command(
+                &reporter,
+                &selection.tests,
+                &affected_files,
+                options.concurrency,
+                file_timeout,
+            );
             (rendered, None)
         } else {
             scored_from_exit = true;
             match decide::render_suite(&suite, &selection.tests) {
-                Ok((rendered, _)) => (rendered, None),
+                Ok((rendered, _)) => (decide::fill_place(&rendered, Some(&mutant.file)), None),
                 Err(name) => {
                     return attach_suite(
                         Envelope::new(
                             false,
                             command,
-                            format!("The selected name {name} cannot be placed in the suite command."),
+                            format!(
+                                "The selected name {name} cannot be placed in the suite command."
+                            ),
                             "Nothing was mutated with that command.",
                         ),
                         &suite,
@@ -635,9 +931,25 @@ pub fn run(flags: &Flags) -> Envelope {
     let workers_n = flags.int("workers", 1).unwrap_or(1).max(1) as usize;
     // Written before the first mutant, so a second agent's tally can count what is still waiting.
     let _ = write_run_json(&out, flags, &suite, false);
-    let place = Place { git, repo: &repo, package: &package, timeout: score_timeout, deadline };
-    let pinned_files: HashMap<String, Vec<u8>> = snapshot.into_iter().map(|(file, bytes)| (tree_rel(&file, &place), bytes)).collect();
-    let tree = match run_jobs(&jobs, workers_n, &place, &mut verdicts, max_selected, &pinned_files) {
+    let place = Place {
+        git,
+        repo: &repo,
+        package: &package,
+        timeout: score_timeout,
+        deadline,
+    };
+    let pinned_files: HashMap<String, Vec<u8>> = snapshot
+        .into_iter()
+        .map(|(file, bytes)| (tree_rel(&file, &place), bytes))
+        .collect();
+    let tree = match run_jobs(
+        &jobs,
+        workers_n,
+        &place,
+        &mut verdicts,
+        max_selected,
+        &pinned_files,
+    ) {
         Ok(tree) => tree,
         Err(error) => {
             return attach_suite(
@@ -651,9 +963,16 @@ pub fn run(flags: &Flags) -> Envelope {
     }
     // A job the budget stopped before it started has no result: it was not started this call.
     started_this_call -= jobs.iter().filter(|job| !job.path.exists()).count();
-    let budget_hit = deadline.is_some_and(|deadline| Instant::now() >= deadline) && mutants.iter().any(|mutant| !result_path(&out, &mutant.id).exists());
+    let budget_hit = deadline.is_some_and(|deadline| Instant::now() >= deadline)
+        && mutants
+            .iter()
+            .any(|mutant| !result_path(&out, &mutant.id).exists());
 
-    let still: Vec<&str> = mutants.iter().filter(|mutant| !result_path(&out, &mutant.id).exists()).map(|mutant| mutant.id.as_str()).collect();
+    let still: Vec<&str> = mutants
+        .iter()
+        .filter(|mutant| !result_path(&out, &mutant.id).exists())
+        .map(|mutant| mutant.id.as_str())
+        .collect();
     let waiting_path = out.join("not-started.txt");
     if still.is_empty() {
         let _ = fs::remove_file(&waiting_path);
@@ -711,7 +1030,13 @@ pub fn run(flags: &Flags) -> Envelope {
         .with_extra("noCoverage", Value::Int(counts.no_coverage as i64))
         .with_extra("unviable", Value::Int(counts.unviable as i64))
         .with_extra("budgetHit", Value::Bool(budget_hit))
-        .with_extra("lineMapUsed", Value::Bool(has_line_map));
+        .with_extra("lineMapUsed", Value::Bool(has_line_map))
+        .with_extra("clock", clock.value());
+    if let Some(lock) = &baseline.lock_note {
+        envelope.next.push(' ');
+        envelope.next.push_str(lock);
+        envelope = envelope.with_extra("buildLock", Value::String(lock.clone()));
+    }
     if let Some(tree) = &tree {
         envelope = envelope
             .with_extra("treePath", Value::String(tree.path.display().to_string()))
@@ -723,10 +1048,24 @@ pub fn run(flags: &Flags) -> Envelope {
         }
     }
     if !still.is_empty() {
-        let auto = if auto_map { Some(out.join("lines.json")) } else { None };
-        envelope.next_call = Some(resume_argv(flags, &suite, duration_ms(score_timeout), auto.as_deref()));
+        let auto = if auto_map {
+            Some(out.join("lines.json"))
+        } else {
+            None
+        };
+        envelope.next_call = Some(resume_argv(
+            flags,
+            &suite,
+            duration_ms(score_timeout),
+            auto.as_deref(),
+        ));
     } else if counts.survived > 0 {
-        envelope.next_call = Some(vec!["mutate".into(), "tally".into(), "--out".into(), out.display().to_string()]);
+        envelope.next_call = Some(vec![
+            "mutate".into(),
+            "tally".into(),
+            "--out".into(),
+            out.display().to_string(),
+        ]);
     }
     let _ = write_history_file(&out, options.agent.as_deref());
     let _ = write_run_json(&out, flags, &suite, counts.survived > 0);
@@ -739,13 +1078,21 @@ pub fn run(flags: &Flags) -> Envelope {
 fn broken_tree(counts: &Counts, jobs: &[ScoreJob]) -> Envelope {
     let mut first = String::new();
     for job in jobs {
-        let Ok(text) = fs::read_to_string(&job.path) else { continue };
-        let Ok(value) = json::parse(&text) else { continue };
+        let Ok(text) = fs::read_to_string(&job.path) else {
+            continue;
+        };
+        let Ok(value) = json::parse(&text) else {
+            continue;
+        };
         if value.get("outcome").and_then(Value::as_str) != Some("error") {
             continue;
         }
         if first.is_empty() {
-            first = value.get("output").and_then(Value::as_str).unwrap_or("").to_string();
+            first = value
+                .get("output")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
         }
         let _ = fs::remove_file(&job.path);
     }
@@ -756,7 +1103,10 @@ fn broken_tree(counts: &Counts, jobs: &[ScoreJob]) -> Envelope {
     Envelope::new(
         false,
         "mutate.run",
-        format!("{} of {} mutants errored before any test ran. This run is not a score.", counts.errors, counts.finished),
+        format!(
+            "{} of {} mutants errored before any test ran. This run is not a score.",
+            counts.errors, counts.finished
+        ),
         next,
     )
 }
@@ -764,23 +1114,43 @@ fn broken_tree(counts: &Counts, jobs: &[ScoreJob]) -> Envelope {
 fn write_run_json(out: &Path, flags: &Flags, suite: &str, _survived: bool) -> Result<(), String> {
     let patches = flags.texts("patches");
     let value = Value::object(vec![
-        ("package", Value::String(flags.get("package").unwrap_or("").into())),
-        ("patches", Value::Array(patches.into_iter().map(Value::String).collect())),
+        (
+            "package",
+            Value::String(flags.get("package").unwrap_or("").into()),
+        ),
+        (
+            "patches",
+            Value::Array(patches.into_iter().map(Value::String).collect()),
+        ),
         ("out", Value::String(out.display().to_string())),
         ("suiteCommand", Value::String(suite.into())),
         ("confirm", Value::Bool(flags.bool("confirm", true))),
-        ("workers", Value::Int(flags.int("workers", 1).unwrap_or(1) as i64)),
+        (
+            "workers",
+            Value::Int(flags.int("workers", 1).unwrap_or(1) as i64),
+        ),
     ]);
     fs::write(out.join("run.json"), json::stringify(&value)).map_err(|error| error.to_string())
 }
 
 fn missing(command: &str, message: &str) -> Envelope {
-    Envelope::new(false, command, message.to_string(), "Pass the missing flag and run the command again.")
+    Envelope::new(
+        false,
+        command,
+        message.to_string(),
+        "Pass the missing flag and run the command again.",
+    )
 }
 
 fn selection_cap(flags: &Flags) -> usize {
-    let raw = flags.int("max-selected", decide::DEFAULT_MAX_SELECTED as u64).unwrap_or(decide::DEFAULT_MAX_SELECTED as u64);
-    if raw == 0 { decide::DEFAULT_MAX_SELECTED } else { raw as usize }
+    let raw = flags
+        .int("max-selected", decide::DEFAULT_MAX_SELECTED as u64)
+        .unwrap_or(decide::DEFAULT_MAX_SELECTED as u64);
+    if raw == 0 {
+        decide::DEFAULT_MAX_SELECTED
+    } else {
+        raw as usize
+    }
 }
 
 fn attach_suite(mut envelope: Envelope, suite: &str) -> Envelope {
@@ -792,7 +1162,12 @@ fn command_asks_for_names(command: &str) -> bool {
     command.contains("{tests}") || command.contains("{tests,}")
 }
 
-fn names_for_mutant(package: &Path, mutant: &LoadedMutant, map: &decide::TestMap, shared: Option<&[String]>) -> Vec<String> {
+fn names_for_mutant(
+    package: &Path,
+    mutant: &LoadedMutant,
+    map: &decide::TestMap,
+    shared: Option<&[String]>,
+) -> Vec<String> {
     match hit_for_mutant(package, mutant, map) {
         decide::LineHit::Listed(names) => names,
         decide::LineHit::Dark => Vec::new(),
@@ -813,7 +1188,12 @@ fn hit_for_mutant(package: &Path, mutant: &LoadedMutant, map: &decide::TestMap) 
 
 /// Resume argv for the same out dir. The suite command is the template, not a rendered `{tests}` line.
 /// `--confirm-count` is omitted so the next call chunks again.
-fn resume_argv(flags: &Flags, suite: &str, timeout_ms: u64, auto_line_map: Option<&Path>) -> Vec<String> {
+fn resume_argv(
+    flags: &Flags,
+    suite: &str,
+    timeout_ms: u64,
+    auto_line_map: Option<&Path>,
+) -> Vec<String> {
     let mut argv = vec![
         "mutate".into(),
         "run".into(),
@@ -947,7 +1327,9 @@ fn read_project(package: &Path) -> Result<Option<Value>, String> {
                 return Err(".probatio.json copy must be an array of non-empty paths".into());
             };
             if Path::new(path).is_absolute() || path.split(['/', '\\']).any(|part| part == "..") {
-                return Err(format!(".probatio.json copy entry {path} must be a path inside the package"));
+                return Err(format!(
+                    ".probatio.json copy entry {path} must be a path inside the package"
+                ));
             }
         }
     }
@@ -957,7 +1339,9 @@ fn read_project(package: &Path) -> Result<Option<Value>, String> {
                 return Err(format!(".probatio.json {name} must be a non-empty string"));
             };
             if let Err(error) = crate::script_line::compile(text) {
-                return Err(format!(".probatio.json {name} is not a regular expression ({error})"));
+                return Err(format!(
+                    ".probatio.json {name} is not a regular expression ({error})"
+                ));
             }
         }
     }
@@ -971,7 +1355,11 @@ fn project_copy(package: &Path) -> Vec<String> {
         return Vec::new();
     };
     match value.get("copy") {
-        Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).map(|path| path.trim().replace('\\', "/")).collect(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|path| path.trim().replace('\\', "/"))
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -983,7 +1371,10 @@ fn project_env(package: &Path) -> Vec<(String, String)> {
     let Some(Value::Object(entries)) = value.get("env") else {
         return Vec::new();
     };
-    entries.iter().filter_map(|(key, item)| item.as_str().map(|text| (key.clone(), text.to_string()))).collect()
+    entries
+        .iter()
+        .filter_map(|(key, item)| item.as_str().map(|text| (key.clone(), text.to_string())))
+        .collect()
 }
 
 /// Name the suite command from marker files. This does not launch the tool.
@@ -1000,7 +1391,12 @@ pub fn discover(package: &Path) -> Result<String, String> {
         Ok("python3 -m pytest".into())
     } else if package.join("pyproject.toml").is_file() {
         // A pyproject.toml alone does not name a runner: unittest-style tests run with unittest.
-        Ok(if has_unittest(package) { "python3 -m unittest discover" } else { "python3 -m pytest" }.into())
+        Ok(if has_unittest(package) {
+            "python3 -m unittest discover"
+        } else {
+            "python3 -m pytest"
+        }
+        .into())
     } else if package.join("Package.swift").is_file() {
         Ok("swift test".into())
     } else if root_file_ends_with(package, &[".sln", ".csproj", ".fsproj"]) {
@@ -1023,7 +1419,10 @@ pub fn discover(package: &Path) -> Result<String, String> {
         Ok("python3 -m unittest discover".into())
     } else if root_file_ends_with(package, &[".cob", ".cbl", ".cobol"]) {
         Ok("cobc -xj".into())
-    } else if root_file_ends_with(package, &[".c", ".cc", ".cpp", ".h", ".hpp", ".s", ".S", ".asm"]) {
+    } else if root_file_ends_with(
+        package,
+        &[".c", ".cc", ".cpp", ".h", ".hpp", ".s", ".S", ".asm"],
+    ) {
         // C, C++, and assembly are all scored through the project's own `make test`.
         Ok("make test".into())
     } else {
@@ -1050,7 +1449,9 @@ fn root_file_ends_with(package: &Path, suffixes: &[&str]) -> bool {
 /// Pytest is configured: `[tool.pytest...]` or a pytest dependency in pyproject.toml, `[tool:pytest]` in
 /// setup.cfg, `[pytest]` in tox.ini, or a conftest.py in the root or `tests/`.
 fn uses_pytest(package: &Path) -> bool {
-    let has = |file: &str, needle: &str| fs::read_to_string(package.join(file)).is_ok_and(|text| text.contains(needle));
+    let has = |file: &str, needle: &str| {
+        fs::read_to_string(package.join(file)).is_ok_and(|text| text.contains(needle))
+    };
     has("pyproject.toml", "pytest")
         || has("setup.cfg", "[tool:pytest]")
         || has("tox.ini", "[pytest]")
@@ -1098,19 +1499,30 @@ fn node_suite(package: &Path) -> Result<String, String> {
         Ok(value) => value,
         Err(_) => return Err("package.json is not valid JSON".into()),
     };
-    match value.get("scripts").and_then(|scripts| scripts.get("test")).and_then(Value::as_str) {
+    match value
+        .get("scripts")
+        .and_then(|scripts| scripts.get("test"))
+        .and_then(Value::as_str)
+    {
         Some(command) if !command.trim().is_empty() => Ok(command.to_string()),
         _ => Ok("node --test".into()),
     }
 }
 
 fn usable_line_map(path: &str) -> bool {
-    fs::read_to_string(path).ok().is_some_and(|text| !text.trim().is_empty())
+    fs::read_to_string(path)
+        .ok()
+        .is_some_and(|text| !text.trim().is_empty())
 }
 
 fn read_test_list(path: &Path) -> Option<Vec<String>> {
     let text = fs::read_to_string(path).ok()?;
-    let names = text.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_string).collect::<Vec<_>>();
+    let names = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect::<Vec<_>>();
     Some(names)
 }
 
@@ -1129,9 +1541,19 @@ fn prepared_baseline(
             return saved;
         }
     }
-    let pairs: Vec<(&str, &str)> = env.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect();
+    let pairs: Vec<(&str, &str)> = env
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
     let unset_ref: Vec<&str> = unset.iter().map(String::as_str).collect();
-    let timed = process::run_shell_prepared(rendered, Some(package), Some(package), timeout, &pairs, &unset_ref);
+    let timed = process::run_shell_prepared(
+        rendered,
+        Some(package),
+        Some(package),
+        timeout,
+        &pairs,
+        &unset_ref,
+    );
     let mut run = baseline_from(&timed);
     if timed.spawned && !timed.timed_out {
         if let Some(kind) = shell_baseline(&timed, package) {
@@ -1147,11 +1569,23 @@ fn prepared_baseline(
 
 fn baseline_from(timed: &TimedRun) -> BaselineRun {
     BaselineRun {
-        kind: decide::judge_baseline(timed.spawned, timed.timed_out, timed.status, &timed.stdout, &timed.stderr),
-        duration_ms: Some(duration_ms(timed.duration)),
+        kind: decide::judge_baseline(
+            timed.spawned,
+            timed.timed_out,
+            timed.status,
+            &timed.stdout,
+            &timed.stderr,
+        ),
+        // The suite's own time: a wait on another cargo's lock is not part of it.
+        duration_ms: Some(duration_ms(timed.duration.saturating_sub(timed.lock_wait))),
         template: None,
         line_map: None,
-        tail: if decide::ran_no_tests(&timed.stdout) { "# tests 0".into() } else { output_tail(&timed.stdout, &timed.stderr) },
+        lock_note: lock_note(timed.lock_wait),
+        tail: if decide::ran_no_tests(&timed.stdout) {
+            "# tests 0".into()
+        } else {
+            output_tail(&timed.stdout, &timed.stderr)
+        },
     }
 }
 
@@ -1165,9 +1599,13 @@ fn shell_baseline(timed: &TimedRun, package: &Path) -> Option<Baseline> {
 }
 
 fn apply_shell_report(mut scored: Scored, timed: &TimedRun, package: &Path) -> Scored {
-    let Some(config) = script_config(package) else { return scored };
+    let Some(config) = script_config(package) else {
+        return scored;
+    };
     match crate::script_line::report(&timed.stdout, &timed.stderr, timed.status, &config) {
-        Some(crate::script_line::ScriptHit::Silent) => Scored::new(Verdict::Error, scored.duration_ms, false),
+        Some(crate::script_line::ScriptHit::Silent) => {
+            Scored::new(Verdict::Error, scored.duration_ms, false)
+        }
         Some(crate::script_line::ScriptHit::Named(failed)) if failed.is_empty() => {
             scored.kind = Verdict::Survived;
             scored.killed_by.clear();
@@ -1233,13 +1671,26 @@ fn read_baseline(path: &Path) -> Option<BaselineRun> {
         "missing-tool" => Baseline::MissingTool,
         _ => return None,
     };
-    let duration_ms = value.get("durationMs").and_then(Value::as_int).map(|ms| ms as u64);
-    let template = value.get("command").and_then(Value::as_str).map(str::to_string);
+    let duration_ms = value
+        .get("durationMs")
+        .and_then(Value::as_int)
+        .map(|ms| ms as u64);
+    let template = value
+        .get("command")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     let line_map = match value.get("lineMap") {
         Some(Value::String(text)) => Some(text.clone()),
         _ => None,
     };
-    Some(BaselineRun { kind, duration_ms, template, line_map, tail: String::new() })
+    Some(BaselineRun {
+        kind,
+        duration_ms,
+        template,
+        line_map,
+        tail: String::new(),
+        lock_note: None,
+    })
 }
 
 fn result_path(out: &Path, id: &str) -> PathBuf {
@@ -1276,7 +1727,8 @@ struct Place<'a> {
 
 impl Place<'_> {
     fn past_deadline(&self) -> bool {
-        self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+        self.deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
     }
 }
 
@@ -1293,8 +1745,18 @@ pub(crate) struct TreeInfo {
 impl TreeInfo {
     fn of(slot: &crate::slots::Slot) -> TreeInfo {
         let length = crate::slots::path_chars(&slot.tree);
-        let longest = if slot.longest.is_empty() { length } else { length + 1 + slot.longest.chars().count() };
-        TreeInfo { path: slot.tree.clone(), length, longest, check_ms: None, target: slot.target.clone() }
+        let longest = if slot.longest.is_empty() {
+            length
+        } else {
+            length + 1 + slot.longest.chars().count()
+        };
+        TreeInfo {
+            path: slot.tree.clone(),
+            length,
+            longest,
+            check_ms: None,
+            target: slot.target.clone(),
+        }
     }
 
     pub fn value(&self) -> Value {
@@ -1312,7 +1774,9 @@ impl TreeInfo {
     /// Windows: a build folder so deep that Cargo's own folders inside it may reach the limit.
     pub fn risk_note(&self) -> Option<String> {
         let target = crate::slots::path_chars(&self.target);
-        if !cfg!(windows) || target + crate::slots::TARGET_HEADROOM < crate::slots::WINDOWS_PATH_LIMIT {
+        if !cfg!(windows)
+            || target + crate::slots::TARGET_HEADROOM < crate::slots::WINDOWS_PATH_LIMIT
+        {
             return None;
         }
         Some(format!(
@@ -1339,7 +1803,14 @@ fn snapshot_files(package: &Path, mutants: &[LoadedMutant]) -> Vec<(String, Vec<
     seen
 }
 
-fn run_jobs(jobs: &[ScoreJob], workers: usize, place: &Place, verdicts: &mut Vec<Verdict>, max_selected: usize, snapshot: &HashMap<String, Vec<u8>>) -> Result<Option<TreeInfo>, String> {
+fn run_jobs(
+    jobs: &[ScoreJob],
+    workers: usize,
+    place: &Place,
+    verdicts: &mut Vec<Verdict>,
+    max_selected: usize,
+    snapshot: &HashMap<String, Vec<u8>>,
+) -> Result<Option<TreeInfo>, String> {
     if jobs.is_empty() {
         return Ok(None);
     }
@@ -1349,10 +1820,14 @@ fn run_jobs(jobs: &[ScoreJob], workers: usize, place: &Place, verdicts: &mut Vec
     let pinned = jobs.iter().any(|job| job.commit.is_some());
     let mut tree = None;
     if !pinned {
-        let extra: Vec<String> = project_copy(place.package).iter().map(|rel| tree_rel(rel, place)).collect();
+        let extra: Vec<String> = project_copy(place.package)
+            .iter()
+            .map(|rel| tree_rel(rel, place))
+            .collect();
         for slot in &mut slots {
             slot.snapshot = snapshot.clone();
-            slot.prepare(&extra).map_err(|error| format!("The mutant tree could not be made: {error}"))?;
+            slot.prepare(&extra)
+                .map_err(|error| format!("The mutant tree could not be made: {error}"))?;
             let root = slot_root(slot, place);
             link_node_modules(place.package, &root)?;
         }
@@ -1362,8 +1837,18 @@ fn run_jobs(jobs: &[ScoreJob], workers: usize, place: &Place, verdicts: &mut Vec
         // have yet (a first run, or files a mutant edited last time), so no mutant's clock is spent
         // on that, and it shows the suite passes in the tree as it does in your package.
         let checks: Vec<Result<(), String>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = slots.iter_mut().map(|slot| scope.spawn(|| check_tree(&jobs[0], slot, place))).collect();
-            handles.into_iter().map(|handle| handle.join().unwrap_or_else(|_| Err("the tree check stopped".into()))).collect()
+            let handles: Vec<_> = slots
+                .iter_mut()
+                .map(|slot| scope.spawn(|| check_tree(&jobs[0], slot, place)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| Err("the tree check stopped".into()))
+                })
+                .collect()
         });
         if let Some(Err(message)) = checks.into_iter().find(Result::is_err) {
             return Err(message);
@@ -1385,7 +1870,14 @@ fn run_jobs(jobs: &[ScoreJob], workers: usize, place: &Place, verdicts: &mut Vec
                     break;
                 }
             };
-            if let Err(error) = write_result(&job.path, &job.mutant, &scored, &job.selection, max_selected, Some(&ran_command(job, slot))) {
+            if let Err(error) = write_result(
+                &job.path,
+                &job.mutant,
+                &scored,
+                &job.selection,
+                max_selected,
+                Some(&ran_command(job, slot)),
+            ) {
                 outcome = Err(error);
                 break;
             }
@@ -1404,7 +1896,12 @@ fn run_jobs(jobs: &[ScoreJob], workers: usize, place: &Place, verdicts: &mut Vec
                 scope.spawn(move || loop {
                     let index = {
                         let mut cursor = next.lock().unwrap_or_else(|poison| poison.into_inner());
-                        if *cursor >= jobs.len() || error.lock().unwrap_or_else(|poison| poison.into_inner()).is_some() {
+                        if *cursor >= jobs.len()
+                            || error
+                                .lock()
+                                .unwrap_or_else(|poison| poison.into_inner())
+                                .is_some()
+                        {
                             return;
                         }
                         if *cursor > 0 && place.past_deadline() {
@@ -1416,20 +1913,41 @@ fn run_jobs(jobs: &[ScoreJob], workers: usize, place: &Place, verdicts: &mut Vec
                     };
                     let job = &jobs[index];
                     let written = score_in_slot(job, slot, place).and_then(|scored| {
-                        write_result(&job.path, &job.mutant, &scored, &job.selection, max_selected, Some(&ran_command(job, slot))).map(|_| scored.kind)
+                        write_result(
+                            &job.path,
+                            &job.mutant,
+                            &scored,
+                            &job.selection,
+                            max_selected,
+                            Some(&ran_command(job, slot)),
+                        )
+                        .map(|_| scored.kind)
                     });
                     match written {
-                        Ok(kind) => found.lock().unwrap_or_else(|poison| poison.into_inner()).push(kind),
+                        Ok(kind) => found
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner())
+                            .push(kind),
                         Err(message) => {
-                            *error.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(message);
+                            *error.lock().unwrap_or_else(|poison| poison.into_inner()) =
+                                Some(message);
                             return;
                         }
                     }
                 });
             }
         });
-        verdicts.extend(found.lock().unwrap_or_else(|poison| poison.into_inner()).iter().copied());
-        let failed = error.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
+        verdicts.extend(
+            found
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .iter()
+                .copied(),
+        );
+        let failed = error
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
         match failed {
             Some(message) => Err(message),
             None => Ok(()),
@@ -1458,8 +1976,14 @@ fn check_tree(job: &ScoreJob, slot: &mut crate::slots::Slot, place: &Place) -> R
     job.mutant.original = String::new();
     job.mutant.replacement = String::new();
     job.confirm = false;
-    let clock = place.timeout.saturating_mul(10).max(Duration::from_secs(1800));
-    let check = Place { timeout: clock, ..*place };
+    let clock = place
+        .timeout
+        .saturating_mul(10)
+        .max(Duration::from_secs(1800));
+    let check = Place {
+        timeout: clock,
+        ..*place
+    };
     let scored = score_in_slot(&job, slot, &check)?;
     // A test that fails with no mutant would make every mutant read as killed. A tree that does not
     // build, or a selection that runs no test, errors every mutant too, and the most-errored
@@ -1476,7 +2000,9 @@ fn check_tree(job: &ScoreJob, slot: &mut crate::slots::Slot, place: &Place) -> R
 /// A job that edits nothing: the suite as written, in a slot tree, with `file` (from the
 /// package) rewritten unchanged so its crate is rebuilt the way a mutant's would be.
 fn plain_job(package: &Path, suite: &str, file: &str) -> Result<ScoreJob, String> {
-    let rendered = decide::render_suite(suite, &[]).map(|(rendered, _)| rendered).map_err(|name| format!("The test name {name} cannot be placed in the suite command."))?;
+    let rendered = decide::render_suite(suite, &[])
+        .map(|(rendered, _)| decide::fill_place(&rendered, None))
+        .map_err(|name| format!("The test name {name} cannot be placed in the suite command."))?;
     Ok(ScoreJob {
         mutant: LoadedMutant {
             id: "unmutated".into(),
@@ -1491,7 +2017,11 @@ fn plain_job(package: &Path, suite: &str, file: &str) -> Result<ScoreJob, String
         rendered,
         launch: None,
         path: PathBuf::new(),
-        selection: Selection { tests: Vec::new(), selected_count: 0, capped: false },
+        selection: Selection {
+            tests: Vec::new(),
+            selected_count: 0,
+            capped: false,
+        },
         confirm: true,
         hide: Vec::new(),
         direction: crate::run_options::Direction::Forward,
@@ -1512,13 +2042,20 @@ fn tree_source(package: &Path) -> (PathBuf, bool) {
 }
 
 /// One slot with its tree made from your tree, `snapshot` files pinned, and node_modules linked.
-fn ready_slot(place: &Place, snapshot: HashMap<String, Vec<u8>>) -> Result<Vec<crate::slots::Slot>, String> {
+fn ready_slot(
+    place: &Place,
+    snapshot: HashMap<String, Vec<u8>>,
+) -> Result<Vec<crate::slots::Slot>, String> {
     let source = if place.git { place.repo } else { place.package };
     let mut slots = crate::slots::acquire(source, place.git, 1)?;
-    let extra: Vec<String> = project_copy(place.package).iter().map(|rel| tree_rel(rel, place)).collect();
+    let extra: Vec<String> = project_copy(place.package)
+        .iter()
+        .map(|rel| tree_rel(rel, place))
+        .collect();
     let slot = &mut slots[0];
     slot.snapshot = snapshot;
-    slot.prepare(&extra).map_err(|error| format!("The mutant tree could not be made: {error}"))?;
+    slot.prepare(&extra)
+        .map_err(|error| format!("The mutant tree could not be made: {error}"))?;
     link_node_modules(place.package, &slot_root(slot, place))?;
     Ok(slots)
 }
@@ -1536,14 +2073,30 @@ pub(crate) struct TreeTiming {
 
 /// Time the suite twice in a mutant tree with no mutant. Nothing is scored and nothing is
 /// written to the package; the kept build folder is warmer after it.
-pub(crate) fn time_tree(package: &Path, suite: &str, timeout: Duration, file: &str) -> Result<TreeTiming, String> {
+pub(crate) fn time_tree(
+    package: &Path,
+    suite: &str,
+    timeout: Duration,
+    file: &str,
+) -> Result<TreeTiming, String> {
     let job = plain_job(package, suite, file)?;
     let (repo, git) = tree_source(package);
-    let place = Place { git, repo: &repo, package, timeout, deadline: None };
-    let snapshot = snapshot_files(package, std::slice::from_ref(&job.mutant)).into_iter().map(|(file, bytes)| (tree_rel(&file, &place), bytes)).collect();
+    let place = Place {
+        git,
+        repo: &repo,
+        package,
+        timeout,
+        deadline: None,
+    };
+    let snapshot = snapshot_files(package, std::slice::from_ref(&job.mutant))
+        .into_iter()
+        .map(|(file, bytes)| (tree_rel(&file, &place), bytes))
+        .collect();
     let mut slots = ready_slot(&place, snapshot)?;
     let slot = &mut slots[0];
-    let cold = fs::read_dir(&slot.target).map(|mut entries| entries.next().is_none()).unwrap_or(true);
+    let cold = fs::read_dir(&slot.target)
+        .map(|mut entries| entries.next().is_none())
+        .unwrap_or(true);
     let tree = TreeInfo::of(slot);
     let first = Instant::now();
     check_tree(&job, slot, &place)?;
@@ -1552,7 +2105,12 @@ pub(crate) fn time_tree(package: &Path, suite: &str, timeout: Duration, file: &s
     check_tree(&job, slot, &place)?;
     let per_mutant_ms = duration_ms(second.elapsed());
     drop(slots);
-    Ok(TreeTiming { setup_ms, per_mutant_ms, cold, tree })
+    Ok(TreeTiming {
+        setup_ms,
+        per_mutant_ms,
+        cold,
+        tree,
+    })
 }
 
 /// `mutate patch`: one change given as a unified diff, scored like a mutant.
@@ -1582,7 +2140,13 @@ pub(crate) struct PatchScore {
 /// `git apply`, run the suite again, and restore the tree. Your tree is never written.
 pub(crate) fn score_patch(call: &PatchCall) -> Result<PatchScore, String> {
     let (repo, git) = tree_source(call.package);
-    let place = Place { git, repo: &repo, package: call.package, timeout: call.timeout, deadline: None };
+    let place = Place {
+        git,
+        repo: &repo,
+        package: call.package,
+        timeout: call.timeout,
+        deadline: None,
+    };
     let package_rel = tree_rel("", &place).trim_end_matches('/').to_string();
     // The diff's paths are from the top of the checkout (`git diff`), or from the package
     // (`git diff --relative` there): whichever applies.
@@ -1590,7 +2154,11 @@ pub(crate) fn score_patch(call: &PatchCall) -> Result<PatchScore, String> {
     if !package_rel.is_empty() {
         prefixes.push(package_rel.clone());
     }
-    let source = if git { repo.clone() } else { call.package.to_path_buf() };
+    let source = if git {
+        repo.clone()
+    } else {
+        call.package.to_path_buf()
+    };
     let mut chosen = None;
     let mut errors: Vec<String> = Vec::new();
     'search: for prefix in &prefixes {
@@ -1611,7 +2179,14 @@ pub(crate) fn score_patch(call: &PatchCall) -> Result<PatchScore, String> {
     };
     let inside: Vec<String> = files
         .iter()
-        .filter_map(|file| if package_rel.is_empty() { Some(file.clone()) } else { file.strip_prefix(&format!("{package_rel}/")).map(str::to_string) })
+        .filter_map(|file| {
+            if package_rel.is_empty() {
+                Some(file.clone())
+            } else {
+                file.strip_prefix(&format!("{package_rel}/"))
+                    .map(str::to_string)
+            }
+        })
         .filter(|file| call.package.join(file).is_file())
         .collect();
     let Some(first) = inside.first() else {
@@ -1619,11 +2194,23 @@ pub(crate) fn score_patch(call: &PatchCall) -> Result<PatchScore, String> {
     };
     let mut job = plain_job(call.package, &call.suite, first)?;
     job.confirm = call.confirm;
-    let snapshot: HashMap<String, Vec<u8>> = files.iter().filter_map(|rel| fs::read(source.join(rel)).ok().map(|bytes| (rel.clone(), bytes))).collect();
+    let snapshot: HashMap<String, Vec<u8>> = files
+        .iter()
+        .filter_map(|rel| {
+            fs::read(source.join(rel))
+                .ok()
+                .map(|bytes| (rel.clone(), bytes))
+        })
+        .collect();
     let mut slots = ready_slot(&place, snapshot)?;
     let slot = &mut slots[0];
     let tree = TreeInfo::of(slot);
-    check_tree(&job, slot, &place).map_err(|message| message.replace("no mutant applied, so no mutant can be scored", "the diff not applied yet, so the diff cannot be scored"))?;
+    check_tree(&job, slot, &place).map_err(|message| {
+        message.replace(
+            "no mutant applied, so no mutant can be scored",
+            "the diff not applied yet, so the diff cannot be scored",
+        )
+    })?;
     for rel in &files {
         slot.mark_dirty(rel);
     }
@@ -1631,19 +2218,44 @@ pub(crate) fn score_patch(call: &PatchCall) -> Result<PatchScore, String> {
     apply.extend(patch_options(call.reverse, &prefix, loose));
     apply.push(call.patch.display().to_string());
     let words: Vec<&str> = apply.iter().map(String::as_str).collect();
-    let applied = std::process::Command::new("git").arg("-C").arg(&slot.tree).args(&words).stdin(std::process::Stdio::null()).output().map_err(|error| format!("git did not start: {error}"))?;
+    let applied = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&slot.tree)
+        .args(&words)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|error| format!("git did not start: {error}"))?;
     if !applied.status.success() {
-        let text = String::from_utf8_lossy(&applied.stderr).lines().next().unwrap_or("").trim().to_string();
+        let text = String::from_utf8_lossy(&applied.stderr)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
         let _ = slot.refresh();
-        return Err(format!("git apply failed in the mutant tree: {text}. Nothing was scored."));
+        return Err(format!(
+            "git apply failed in the mutant tree: {text}. Nothing was scored."
+        ));
     }
     let scored = score_in_slot(&job, slot, &place)?;
     let mut verdict = scored.kind;
-    if verdict == Verdict::Error && scored.cause == "build" && files.iter().any(|file| names_the_file_text(&scored.output, file)) {
+    if verdict == Verdict::Error
+        && scored.cause == "build"
+        && files
+            .iter()
+            .any(|file| names_the_file_text(&scored.output, file))
+    {
         verdict = Verdict::Unviable;
     }
     drop(slots);
-    Ok(PatchScore { verdict, killed_by: scored.killed_by, duration_ms: scored.duration_ms, output: scored.output, files, tree })
+    Ok(PatchScore {
+        verdict,
+        killed_by: scored.killed_by,
+        duration_ms: scored.duration_ms,
+        output: scored.output,
+        files,
+        tree,
+    })
 }
 
 fn patch_options(reverse: bool, prefix: &str, loose: bool) -> Vec<String> {
@@ -1663,15 +2275,37 @@ fn patch_options(reverse: bool, prefix: &str, loose: bool) -> Vec<String> {
 }
 
 /// The files the diff changes, from the top of `source`, when it applies there cleanly.
-fn patch_files(source: &Path, patch: &Path, reverse: bool, prefix: &str, loose: bool) -> Result<Vec<String>, String> {
+fn patch_files(
+    source: &Path,
+    patch: &Path,
+    reverse: bool,
+    prefix: &str,
+    loose: bool,
+) -> Result<Vec<String>, String> {
     let mut args = vec!["apply".to_string(), "--check".into(), "--numstat".into()];
     args.extend(patch_options(reverse, prefix, loose));
     args.push(patch.display().to_string());
-    let output = std::process::Command::new("git").arg("-C").arg(source).args(&args).stdin(std::process::Stdio::null()).output().map_err(|error| format!("git did not start: {error}"))?;
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(source)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|error| format!("git did not start: {error}"))?;
     if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).lines().next().unwrap_or("").trim().to_string());
+        return Err(String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string());
     }
-    Ok(String::from_utf8_lossy(&output.stdout).lines().filter_map(|line| line.split('\t').nth(2)).map(|path| path.trim().to_string()).filter(|path| !path.is_empty()).collect())
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.split('\t').nth(2))
+        .map(|path| path.trim().to_string())
+        .filter(|path| !path.is_empty())
+        .collect())
 }
 
 fn names_the_file_text(output: &str, file: &str) -> bool {
@@ -1694,7 +2328,11 @@ fn ran_command(job: &ScoreJob, slot: &crate::slots::Slot) -> String {
 }
 
 fn slot_target(job: &ScoreJob, slot: &crate::slots::Slot) -> PathBuf {
-    if job.commit.is_some() { pinned_target(slot) } else { slot.target.clone() }
+    if job.commit.is_some() {
+        pinned_target(slot)
+    } else {
+        slot.target.clone()
+    }
 }
 
 fn pinned_target(slot: &crate::slots::Slot) -> PathBuf {
@@ -1707,10 +2345,18 @@ fn tree_rel(file: &str, place: &Place) -> String {
     if !place.git {
         return file;
     }
-    let repo = place.repo.canonicalize().unwrap_or_else(|_| place.repo.to_path_buf());
-    let package = place.package.canonicalize().unwrap_or_else(|_| place.package.to_path_buf());
+    let repo = place
+        .repo
+        .canonicalize()
+        .unwrap_or_else(|_| place.repo.to_path_buf());
+    let package = place
+        .package
+        .canonicalize()
+        .unwrap_or_else(|_| place.package.to_path_buf());
     match package.strip_prefix(&repo) {
-        Ok(rel) if !rel.as_os_str().is_empty() => format!("{}/{file}", rel.display().to_string().replace('\\', "/")),
+        Ok(rel) if !rel.as_os_str().is_empty() => {
+            format!("{}/{file}", rel.display().to_string().replace('\\', "/"))
+        }
         _ => file,
     }
 }
@@ -1720,12 +2366,17 @@ fn tree_rel(file: &str, place: &Place) -> String {
 /// `CARGO_TARGET_DIR` from the environment or `.probatio.json`, and the value of a
 /// `--target-dir` in the suite command. A mutant built into your target directory would leave
 /// mutated artifacts there, which cargo could later reuse for your own tree.
-fn score_in_slot(job: &ScoreJob, slot: &mut crate::slots::Slot, place: &Place) -> Result<Scored, String> {
+fn score_in_slot(
+    job: &ScoreJob,
+    slot: &mut crate::slots::Slot,
+    place: &Place,
+) -> Result<Scored, String> {
     let target = slot_target(job, slot);
     let mut job = job.clone();
     job.project_env.retain(|(key, _)| key != "CARGO_TARGET_DIR");
     job.unset.retain(|key| key != "CARGO_TARGET_DIR");
-    job.project_env.push(("CARGO_TARGET_DIR".into(), target.display().to_string()));
+    job.project_env
+        .push(("CARGO_TARGET_DIR".into(), target.display().to_string()));
     job.rendered = with_target_dir(&job.rendered, &target);
     if let Some(commit) = job.commit.as_deref() {
         // A named commit: a fresh checkout for each mutant, nothing copied over it.
@@ -1741,7 +2392,12 @@ fn score_in_slot(job: &ScoreJob, slot: &mut crate::slots::Slot, place: &Place) -
     slot.mark_dirty(&tree_rel(&job.mutant.file, place));
     let root = slot_root(slot, place);
     let scored = apply_and_run(&job, &root, place.package, place.timeout);
-    slot.refresh().map_err(|error| format!("The mutant tree could not be restored after {}: {error}", job.mutant.id))?;
+    slot.refresh().map_err(|error| {
+        format!(
+            "The mutant tree could not be restored after {}: {error}",
+            job.mutant.id
+        )
+    })?;
     Ok(scored)
 }
 
@@ -1761,7 +2417,11 @@ fn with_target_dir(command: &str, dir: &Path) -> String {
             continue;
         }
         out.push_str(&rest[..at + FLAG.len()]);
-        let value_start = if joined { 1 } else { after.len() - after.trim_start().len() };
+        let value_start = if joined {
+            1
+        } else {
+            after.len() - after.trim_start().len()
+        };
         out.push_str(&after[..value_start]);
         let value = &after[value_start..];
         let length = shell_word_len(value);
@@ -1795,7 +2455,9 @@ fn shell_word_len(text: &str) -> usize {
 
 fn suite_root(dest: &Path, repo: &Path, package: &Path) -> PathBuf {
     let repo_c = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
-    let package_c = package.canonicalize().unwrap_or_else(|_| package.to_path_buf());
+    let package_c = package
+        .canonicalize()
+        .unwrap_or_else(|_| package.to_path_buf());
     match package_c.strip_prefix(&repo_c) {
         Ok(rel) if !rel.as_os_str().is_empty() => dest.join(rel),
         _ => dest.to_path_buf(),
@@ -1834,7 +2496,15 @@ fn apply_and_run(job: &ScoreJob, root: &Path, package: &Path, timeout: Duration)
     if let Err(error) = fs::write(&file, updated) {
         return error_scored(error.to_string());
     }
-    if let Some(message) = run_build(job.build.as_deref(), root, package, &job.project_env, &job.unset, timeout, false) {
+    if let Some(message) = run_build(
+        job.build.as_deref(),
+        root,
+        package,
+        &job.project_env,
+        &job.unset,
+        timeout,
+        false,
+    ) {
         let mut scored = if message.contains("timed out") {
             Scored::new(Verdict::Timeout, timeout.as_millis() as u64, true)
         } else {
@@ -1849,13 +2519,31 @@ fn apply_and_run(job: &ScoreJob, root: &Path, package: &Path, timeout: Duration)
     }
     let suite = &job.rendered;
     let timed = if let Some(launch) = &job.launch {
-        launch_python(root, package, launch, None, None, &SuiteEnv { timeout, env: &job.project_env, unset: &job.unset })
+        launch_python(
+            root,
+            package,
+            launch,
+            None,
+            None,
+            &SuiteEnv {
+                timeout,
+                env: &job.project_env,
+                unset: &job.unset,
+            },
+        )
     } else {
-        let pairs: Vec<(&str, &str)> = job.project_env.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect();
+        let pairs: Vec<(&str, &str)> = job
+            .project_env
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect();
         let unset: Vec<&str> = job.unset.iter().map(String::as_str).collect();
         process::run_shell_prepared(suite, Some(root), Some(package), timeout, &pairs, &unset)
     };
-    let mut scored = score_timed(&timed, job.launch.is_some() || suite.contains("--test-reporter="));
+    let mut scored = score_timed(
+        &timed,
+        job.launch.is_some() || suite.contains("--test-reporter="),
+    );
     if job.launch.is_none() && !suite.contains("--test-reporter=") {
         scored = apply_shell_report(scored, &timed, package);
         name_cargo_kills(&mut scored, suite, &timed);
@@ -1894,14 +2582,21 @@ fn relative_names(names: &[String], root: &Path) -> Vec<String> {
         .iter()
         .map(|name| {
             let forward = name.replace('\\', "/");
-            let bare = forward.strip_prefix("file:///").or_else(|| forward.strip_prefix("file://")).unwrap_or(&forward);
+            let bare = forward
+                .strip_prefix("file:///")
+                .or_else(|| forward.strip_prefix("file://"))
+                .unwrap_or(&forward);
             for prefix in &prefixes {
                 let prefix = prefix.trim_start_matches('/').trim_end_matches('/');
                 let body = bare.trim_start_matches('/');
                 // Windows paths compare without case: node may print `c:` where Rust has `C:`.
                 let same = body.len() > prefix.len()
                     && body.is_char_boundary(prefix.len())
-                    && if cfg!(windows) { body[..prefix.len()].eq_ignore_ascii_case(prefix) } else { &body[..prefix.len()] == prefix };
+                    && if cfg!(windows) {
+                        body[..prefix.len()].eq_ignore_ascii_case(prefix)
+                    } else {
+                        &body[..prefix.len()] == prefix
+                    };
                 if same {
                     if let Some(rest) = body[prefix.len()..].strip_prefix('/') {
                         return rest.to_string();
@@ -1913,11 +2608,21 @@ fn relative_names(names: &[String], root: &Path) -> Vec<String> {
         .collect()
 }
 
-fn confirm_kill(job: &ScoreJob, root: &Path, package: &Path, timeout: Duration, scored: Scored) -> Scored {
+fn confirm_kill(
+    job: &ScoreJob,
+    root: &Path,
+    package: &Path,
+    timeout: Duration,
+    scored: Scored,
+) -> Scored {
     if job.launch.is_some() && !scored.killed_by.is_empty() {
         return confirm_python_kill(job, root, package, timeout, scored);
     }
-    let targets = if scored.killed_by.is_empty() { vec![String::new()] } else { scored.killed_by.clone() };
+    let targets = if scored.killed_by.is_empty() {
+        vec![String::new()]
+    } else {
+        scored.killed_by.clone()
+    };
     let mut kept = Vec::new();
     for name in &targets {
         let mut hits = 0;
@@ -1926,7 +2631,10 @@ fn confirm_kill(job: &ScoreJob, root: &Path, package: &Path, timeout: Duration, 
             let matched = if name.is_empty() {
                 again.kind == Verdict::Killed
             } else {
-                again.killed_by.iter().any(|item| item == name || item.ends_with(&format!("::{name}")))
+                again
+                    .killed_by
+                    .iter()
+                    .any(|item| item == name || item.ends_with(&format!("::{name}")))
             };
             // A rerun that passes is the flake. A rerun that errors is not evidence the kill was a flake.
             if matched || again.kind != Verdict::Survived {
@@ -1942,7 +2650,8 @@ fn confirm_kill(job: &ScoreJob, root: &Path, package: &Path, timeout: Duration, 
         }
     }
     let mut scored = scored;
-    if kept.iter().any(|name| !name.is_empty()) || (scored.killed_by.is_empty() && kept.len() == 1) {
+    if kept.iter().any(|name| !name.is_empty()) || (scored.killed_by.is_empty() && kept.len() == 1)
+    {
         scored.killed_by = kept.into_iter().filter(|name| !name.is_empty()).collect();
         scored.kind = Verdict::Killed;
     } else {
@@ -1956,21 +2665,45 @@ fn confirm_kill(job: &ScoreJob, root: &Path, package: &Path, timeout: Duration, 
 /// two processes, not two per name (a line 198 tests ran cost 396 launches). A name is kept when
 /// it failed in both reruns; a rerun that errored, timed out, or did not load counts for every name,
 /// as it does one name at a time.
-fn confirm_python_kill(job: &ScoreJob, root: &Path, package: &Path, timeout: Duration, scored: Scored) -> Scored {
-    let Some(launch) = &job.launch else { return scored };
-    let suite = SuiteEnv { timeout, env: &job.project_env, unset: &job.unset };
+fn confirm_python_kill(
+    job: &ScoreJob,
+    root: &Path,
+    package: &Path,
+    timeout: Duration,
+    scored: Scored,
+) -> Scored {
+    let Some(launch) = &job.launch else {
+        return scored;
+    };
+    let suite = SuiteEnv {
+        timeout,
+        env: &job.project_env,
+        unset: &job.unset,
+    };
     let mut hits = vec![0usize; scored.killed_by.len()];
     for _ in 0..2 {
-        let again = score_timed(&launch_python(root, package, launch, Some(&scored.killed_by), None, &suite), true);
+        let again = score_timed(
+            &launch_python(root, package, launch, Some(&scored.killed_by), None, &suite),
+            true,
+        );
         for (index, name) in scored.killed_by.iter().enumerate() {
-            let matched = again.killed_by.iter().any(|item| item == name || item.ends_with(&format!("::{name}")));
+            let matched = again
+                .killed_by
+                .iter()
+                .any(|item| item == name || item.ends_with(&format!("::{name}")));
             if matched || !matches!(again.kind, Verdict::Survived | Verdict::Killed) {
                 hits[index] += 1;
             }
         }
     }
     let mut scored = scored;
-    let kept: Vec<String> = scored.killed_by.iter().zip(&hits).filter(|(_, hit)| **hit == 2).map(|(name, _)| name.clone()).collect();
+    let kept: Vec<String> = scored
+        .killed_by
+        .iter()
+        .zip(&hits)
+        .filter(|(_, hit)| **hit == 2)
+        .map(|(name, _)| name.clone())
+        .collect();
     if kept.is_empty() {
         scored.kind = Verdict::Flaky;
         scored.killed_by.clear();
@@ -1983,8 +2716,16 @@ fn confirm_python_kill(job: &ScoreJob, root: &Path, package: &Path, timeout: Dur
 
 fn rerun_one(job: &ScoreJob, root: &Path, package: &Path, timeout: Duration, name: &str) -> Scored {
     if let Some(launch) = &job.launch {
-        let names = if name.is_empty() { launch.names.clone() } else { vec![name.to_string()] };
-        let suite = SuiteEnv { timeout, env: &job.project_env, unset: &job.unset };
+        let names = if name.is_empty() {
+            launch.names.clone()
+        } else {
+            vec![name.to_string()]
+        };
+        let suite = SuiteEnv {
+            timeout,
+            env: &job.project_env,
+            unset: &job.unset,
+        };
         let timed = launch_python(root, package, launch, Some(&names), None, &suite);
         return score_timed(&timed, true);
     }
@@ -1997,9 +2738,14 @@ fn rerun_one(job: &ScoreJob, root: &Path, package: &Path, timeout: Duration, nam
     } else {
         with_concurrency(suite, 1)
     };
-    let pairs: Vec<(&str, &str)> = job.project_env.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect();
+    let pairs: Vec<(&str, &str)> = job
+        .project_env
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
     let unset: Vec<&str> = job.unset.iter().map(String::as_str).collect();
-    let timed = process::run_shell_prepared(&command, Some(root), Some(package), timeout, &pairs, &unset);
+    let timed =
+        process::run_shell_prepared(&command, Some(root), Some(package), timeout, &pairs, &unset);
     let mut scored = score_timed(&timed, command.contains("--test-reporter="));
     name_cargo_kills(&mut scored, &command, &timed);
     scored
@@ -2029,17 +2775,35 @@ fn with_concurrency(command: &str, value: u64) -> String {
     let Some(start) = command.find("--test-concurrency=") else {
         return command.to_string();
     };
-    let end = command[start..].find(' ').map(|index| start + index).unwrap_or(command.len());
-    format!("{}--test-concurrency={value}{}", &command[..start], &command[end..])
+    let end = command[start..]
+        .find(' ')
+        .map(|index| start + index)
+        .unwrap_or(command.len());
+    format!(
+        "{}--test-concurrency={value}{}",
+        &command[..start],
+        &command[end..]
+    )
 }
 
 fn node_pattern_command(suite: &str, names: &[String]) -> String {
-    let pattern = names.iter().map(|name| regex_escape(name.rsplit("::").next().unwrap_or(name))).collect::<Vec<_>>().join("|");
+    let pattern = names
+        .iter()
+        .map(|name| regex_escape(name.rsplit("::").next().unwrap_or(name)))
+        .collect::<Vec<_>>()
+        .join("|");
     if let Some((head, _)) = suite.split_once("--test-name-pattern=") {
         format!("{head}--test-name-pattern=^({pattern})$")
     } else if let Some(reporter) = suite.find("--test-reporter=") {
-        let at = suite[reporter..].find(' ').map(|end| reporter + end).unwrap_or(suite.len());
-        format!("{} --test-name-pattern=^({pattern})${}", &suite[..at], &suite[at..])
+        let at = suite[reporter..]
+            .find(' ')
+            .map(|end| reporter + end)
+            .unwrap_or(suite.len());
+        format!(
+            "{} --test-name-pattern=^({pattern})${}",
+            &suite[..at],
+            &suite[at..]
+        )
     } else {
         suite.to_string()
     }
@@ -2093,7 +2857,10 @@ fn link_dir(source: &Path, linked: &Path) -> Result<(), String> {
     if status.success() {
         Ok(())
     } else {
-        Err(format!("node_modules could not be linked into {}", linked.display()))
+        Err(format!(
+            "node_modules could not be linked into {}",
+            linked.display()
+        ))
     }
 }
 
@@ -2105,7 +2872,10 @@ fn link_dir(_source: &Path, _linked: &Path) -> Result<(), String> {
 /// Never copied into a mutant's worktree or copy. `.probatio` is this tool's own output, which a
 /// campaign usually writes inside the package. Copying it grew with every result.
 pub(crate) fn skipped_in_copy(name: &str) -> bool {
-    matches!(name, ".git" | "target" | "node_modules" | "dist" | ".probatio")
+    matches!(
+        name,
+        ".git" | "target" | "node_modules" | "dist" | ".probatio"
+    )
 }
 
 fn run_build(
@@ -2121,11 +2891,26 @@ fn run_build(
     let argv = crate::run_options::split_argv(command);
     let (program, args) = argv.split_first()?;
     let limit = timeout.min(Duration::from_millis(120_000));
-    let pairs: Vec<(&str, &str)> = env.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect();
+    let pairs: Vec<(&str, &str)> = env
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
     let unset_ref: Vec<&str> = unset.iter().map(String::as_str).collect();
-    let timed = process::run_argv_prepared(program, args, Some(dir), Some(bin_root), limit, &pairs, &unset_ref);
+    let timed = process::run_argv_prepared(
+        program,
+        args,
+        Some(dir),
+        Some(bin_root),
+        limit,
+        &pairs,
+        &unset_ref,
+    );
     if timed.timed_out {
-        return Some(if baseline { "baseline build timed out".into() } else { "build timed out".into() });
+        return Some(if baseline {
+            "baseline build timed out".into()
+        } else {
+            "build timed out".into()
+        });
     }
     if !timed.spawned || timed.status != Some(0) {
         if baseline {
@@ -2142,21 +2927,44 @@ fn clip_text(text: &str) -> String {
     flat.chars().take(180).collect()
 }
 
-fn write_reused(path: &Path, mutant: &LoadedMutant, entry: &crate::run_options::HistoryEntry, agent: Option<&str>) -> Result<(), String> {
-    let mut scored = Scored::new(parse_verdict(&entry.outcome).unwrap_or(Verdict::Error), 0, false);
+fn write_reused(
+    path: &Path,
+    mutant: &LoadedMutant,
+    entry: &crate::run_options::HistoryEntry,
+    agent: Option<&str>,
+) -> Result<(), String> {
+    let mut scored = Scored::new(
+        parse_verdict(&entry.outcome).unwrap_or(Verdict::Error),
+        0,
+        false,
+    );
     scored.killed_by = entry.killed_by.clone();
     scored.direction = entry.direction.clone().unwrap_or_default();
     scored.reused = true;
     scored.mutant_hash = entry.mutant_hash.clone();
     scored.agent = agent.unwrap_or("").to_string();
-    let selection = Selection { tests: Vec::new(), selected_count: 0, capped: false };
-    write_result(path, mutant, &scored, &selection, decide::DEFAULT_MAX_SELECTED, Some(""))
+    let selection = Selection {
+        tests: Vec::new(),
+        selected_count: 0,
+        capped: false,
+    };
+    write_result(
+        path,
+        mutant,
+        &scored,
+        &selection,
+        decide::DEFAULT_MAX_SELECTED,
+        Some(""),
+    )
 }
 
 fn write_history_file(out: &Path, agent: Option<&str>) -> Result<(), String> {
     let mut files = Vec::new();
     if let Ok(read) = fs::read_dir(out.join("results")) {
-        files.extend(read.filter_map(|entry| entry.ok()).map(|entry| entry.path()));
+        files.extend(
+            read.filter_map(|entry| entry.ok())
+                .map(|entry| entry.path()),
+        );
     }
     files.sort();
     let mut entries = Vec::new();
@@ -2164,10 +2972,22 @@ fn write_history_file(out: &Path, agent: Option<&str>) -> Result<(), String> {
         if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
             continue;
         }
-        let Ok(text) = fs::read_to_string(&path) else { continue };
-        let Ok(value) = json::parse(&text) else { continue };
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(value) = json::parse(&text) else {
+            continue;
+        };
         let mut row = Vec::new();
-        for key in ["id", "outcome", "direction", "mutantHash", "agent", "command", "cause"] {
+        for key in [
+            "id",
+            "outcome",
+            "direction",
+            "mutantHash",
+            "agent",
+            "command",
+            "cause",
+        ] {
             if let Some(item) = value.get(key) {
                 row.push((key.to_string(), item.clone()));
             }
@@ -2182,8 +3002,11 @@ fn write_history_file(out: &Path, agent: Option<&str>) -> Result<(), String> {
         }
         entries.push(Value::Object(row));
     }
-    fs::write(out.join("history.json"), json::stringify(&Value::object(vec![("entries", Value::Array(entries))])))
-        .map_err(|error| error.to_string())
+    fs::write(
+        out.join("history.json"),
+        json::stringify(&Value::object(vec![("entries", Value::Array(entries))])),
+    )
+    .map_err(|error| error.to_string())
 }
 
 fn write_result(
@@ -2210,7 +3033,10 @@ fn write_result(
         ("selectionCapped", Value::Bool(selection.capped)),
         ("durationMs", Value::Int(scored.duration_ms as i64)),
         ("timedOut", Value::Bool(scored.timed_out)),
-        ("tests", Value::Array(selection.tests.iter().cloned().map(Value::String).collect())),
+        (
+            "tests",
+            Value::Array(selection.tests.iter().cloned().map(Value::String).collect()),
+        ),
     ]);
     if let Some(command) = command {
         entries.push(("command", Value::String(command.to_string())));
@@ -2239,14 +3065,29 @@ fn write_result(
     if !scored.killed_by.is_empty() {
         entries.push((
             "killedBy",
-            Value::Array(scored.killed_by.iter().cloned().map(Value::String).collect()),
+            Value::Array(
+                scored
+                    .killed_by
+                    .iter()
+                    .cloned()
+                    .map(Value::String)
+                    .collect(),
+            ),
         ));
     }
     // Whole or not at all: a status call or a tally reading the results while the run writes them
     // never sees half a file, and an interrupted write leaves no result, so resume reruns it.
     let temp = path.with_extension("json.tmp");
-    fs::write(&temp, json::stringify(&Value::Object(entries.into_iter().map(|(k, v)| (k.to_string(), v)).collect())))
-        .map_err(|error| error.to_string())?;
+    fs::write(
+        &temp,
+        json::stringify(&Value::Object(
+            entries
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+        )),
+    )
+    .map_err(|error| error.to_string())?;
     fs::rename(&temp, path).map_err(|error| error.to_string())
 }
 
@@ -2267,19 +3108,38 @@ fn verdict_of_file(path: &Path) -> Option<Verdict> {
 
 pub fn verdicts_in(out: &Path) -> Vec<(Verdict, Vec<String>)> {
     let dir = out.join("results");
-    let Ok(entries) = fs::read_dir(&dir) else { return Vec::new() };
-    let mut files = entries.filter_map(|entry| entry.ok()).map(|entry| entry.path()).collect::<Vec<_>>();
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut files = entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .collect::<Vec<_>>();
     files.sort();
     let mut found = Vec::new();
     for path in files {
         if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
             continue;
         }
-        let Ok(text) = fs::read_to_string(&path) else { continue };
-        let Ok(value) = json::parse(&text) else { continue };
-        let Some(kind) = value.get("outcome").and_then(Value::as_str).and_then(parse_verdict) else { continue };
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(value) = json::parse(&text) else {
+            continue;
+        };
+        let Some(kind) = value
+            .get("outcome")
+            .and_then(Value::as_str)
+            .and_then(parse_verdict)
+        else {
+            continue;
+        };
         let tests = match value.get("tests") {
-            Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect(),
             _ => Vec::new(),
         };
         found.push((kind, tests));
@@ -2315,7 +3175,9 @@ fn counts_value(counts: &Counts) -> Value {
 
 /// The ids a patches path holds, for a reader that only counts what is still waiting.
 pub(crate) fn mutant_ids(patches: &Path) -> Option<Vec<String>> {
-    load_mutants(patches).ok().map(|mutants| mutants.into_iter().map(|mutant| mutant.id).collect())
+    load_mutants(patches)
+        .ok()
+        .map(|mutants| mutants.into_iter().map(|mutant| mutant.id).collect())
 }
 
 fn load_mutants(patches: &Path) -> Result<Vec<LoadedMutant>, String> {
@@ -2349,7 +3211,9 @@ fn load_file(path: &Path) -> Result<Vec<LoadedMutant>, String> {
     let value = json::parse(&text).map_err(|error| format!("{}: {error}", path.display()))?;
     let items = match &value {
         Value::Array(_) => &value,
-        Value::Object(_) => value.get("mutants").ok_or_else(|| format!("{} has no mutants", path.display()))?,
+        Value::Object(_) => value
+            .get("mutants")
+            .ok_or_else(|| format!("{} has no mutants", path.display()))?,
         _ => return Err(format!("{} is not a mutant list", path.display())),
     };
     let Value::Array(items) = items else {
@@ -2359,7 +3223,12 @@ fn load_file(path: &Path) -> Result<Vec<LoadedMutant>, String> {
 }
 
 fn load_one(value: &Value) -> Result<LoadedMutant, String> {
-    let field = |key: &str| value.get(key).and_then(Value::as_str).ok_or_else(|| format!("mutant is missing {key}"));
+    let field = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("mutant is missing {key}"))
+    };
     let number = |key: &str| {
         value
             .get(key)
@@ -2368,7 +3237,11 @@ fn load_one(value: &Value) -> Result<LoadedMutant, String> {
             .and_then(|raw| usize::try_from(raw).map_err(|_| format!("mutant {key} is negative")))
     };
     let tests = match value.get("tests") {
-        Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
         _ => Vec::new(),
     };
     Ok(LoadedMutant {
@@ -2376,7 +3249,11 @@ fn load_one(value: &Value) -> Result<LoadedMutant, String> {
         file: field("file")?.to_string(),
         start: number("start")?,
         end: number("end")?,
-        original: value.get("original").and_then(Value::as_str).unwrap_or("").to_string(),
+        original: value
+            .get("original")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
         replacement: field("replacement")?.to_string(),
         tests,
         line: value.get("line").and_then(Value::as_int),
@@ -2440,7 +3317,12 @@ fn parse_python(command: &str) -> Option<ParsedPython> {
             start_dir: None,
         });
     }
-    if python && words.len() >= 4 && words[1] == "-m" && words[2] == "unittest" && words[3] == "discover" {
+    if python
+        && words.len() >= 4
+        && words[1] == "-m"
+        && words[2] == "unittest"
+        && words[3] == "discover"
+    {
         let start_dir = match &words[4..] {
             [] => None,
             [flag, dir] if flag == "-s" => Some(dir.clone()),
@@ -2457,11 +3339,19 @@ fn parse_python(command: &str) -> Option<ParsedPython> {
 }
 
 fn file_name(program: &str) -> &str {
-    Path::new(program).file_name().and_then(|name| name.to_str()).unwrap_or(program)
+    Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(program)
 }
 
 fn command_words(command: &str) -> Vec<String> {
-    command.replace("{tests,}", " ").replace("{tests}", " ").split_whitespace().map(str::to_string).collect()
+    command
+        .replace("{tests,}", " ")
+        .replace("{tests}", " ")
+        .split_whitespace()
+        .map(str::to_string)
+        .collect()
 }
 
 fn same_words(command: &str, expected: &[&str]) -> bool {
@@ -2471,14 +3361,20 @@ fn same_words(command: &str, expected: &[&str]) -> bool {
 
 fn is_node_test(command: &str) -> bool {
     let words = command_words(command);
-    words.first().is_some_and(|word| file_name(word) == "node") && words.iter().any(|word| word == "--test")
+    words.first().is_some_and(|word| file_name(word) == "node")
+        && words.iter().any(|word| word == "--test")
 }
 
 fn ensure_node_reporter(out: &Path) -> Result<PathBuf, String> {
     fs::create_dir_all(out).map_err(|error| error.to_string())?;
     let reporter = out.join("fail-reporter.mjs");
-    fs::write(&reporter, include_str!("../embed/node/fail-reporter.mjs")).map_err(|error| error.to_string())?;
-    fs::write(out.join("load-failure.mjs"), include_str!("../embed/node/load-failure.mjs")).map_err(|error| error.to_string())?;
+    fs::write(&reporter, include_str!("../embed/node/fail-reporter.mjs"))
+        .map_err(|error| error.to_string())?;
+    fs::write(
+        out.join("load-failure.mjs"),
+        include_str!("../embed/node/load-failure.mjs"),
+    )
+    .map_err(|error| error.to_string())?;
     Ok(reporter)
 }
 
@@ -2488,18 +3384,31 @@ fn reporter_arg(reporter: &Path) -> String {
     if cfg!(windows) && reporter.is_absolute() {
         let text = reporter.display().to_string().replace('\\', "/");
         let text = text.strip_prefix("//?/").unwrap_or(&text).to_string();
-        return format!("'file:///{}'", text.replace(' ', "%20").replace('\'', "%27"));
+        return format!(
+            "'file:///{}'",
+            text.replace(' ', "%20").replace('\'', "%27")
+        );
     }
     shell_quote(reporter)
 }
 
-fn node_test_command(reporter: &Path, names: &[String], files: &[String], concurrency: u64, test_timeout_ms: u64) -> String {
+fn node_test_command(
+    reporter: &Path,
+    names: &[String],
+    files: &[String],
+    concurrency: u64,
+    test_timeout_ms: u64,
+) -> String {
     let mut command = format!(
         "node --test --test-reporter={} --test-concurrency={concurrency} --test-timeout={test_timeout_ms}",
         reporter_arg(reporter)
     );
     if !names.is_empty() {
-        let pattern = names.iter().map(|name| regex_escape(name)).collect::<Vec<_>>().join("|");
+        let pattern = names
+            .iter()
+            .map(|name| regex_escape(name))
+            .collect::<Vec<_>>()
+            .join("|");
         command.push_str(&format!(" --test-name-pattern=^({pattern})$"));
     }
     for file in files {
@@ -2555,12 +3464,25 @@ fn python_baseline(
         }
     }
     let reporter = ensure_reporter(out, parsed.kind).map_err(|error| {
-        Box::new(Envelope::new(false, "mutate.run", error, "The Python reporter could not be written.".to_string()))
+        Box::new(Envelope::new(
+            false,
+            "mutate.run",
+            error,
+            "The Python reporter could not be written.".to_string(),
+        ))
     })?;
-    let names: Vec<String> = if command_asks_for_names(template) { baseline_tests.to_vec() } else { Vec::new() };
+    let names: Vec<String> = if command_asks_for_names(template) {
+        baseline_tests.to_vec()
+    } else {
+        Vec::new()
+    };
     let coverage_path = out.join("coverage-raw.json");
     // Pytest reads coverage.py; unittest traces with the standard library (sys.monitoring, else sys.settrace).
-    let coverage = if collect { Some(coverage_path.as_path()) } else { None };
+    let coverage = if collect {
+        Some(coverage_path.as_path())
+    } else {
+        None
+    };
     let launch = PythonLaunch {
         reporter,
         program: python.program.to_string(),
@@ -2576,6 +3498,7 @@ fn python_baseline(
         template: Some(template.to_string()),
         line_map: None,
         tail: output_tail(&timed.stdout, &timed.stderr),
+        lock_note: None,
     })
 }
 
@@ -2606,14 +3529,38 @@ struct SuiteEnv<'a> {
 }
 
 /// Run the Python reporter in `root`. `names` replaces the launch's own names when given.
-fn launch_python(root: &Path, bin_root: &Path, launch: &PythonLaunch, names: Option<&[String]>, coverage: Option<&Path>, suite: &SuiteEnv) -> TimedRun {
+fn launch_python(
+    root: &Path,
+    bin_root: &Path,
+    launch: &PythonLaunch,
+    names: Option<&[String]>,
+    coverage: Option<&Path>,
+    suite: &SuiteEnv,
+) -> TimedRun {
     let names = names.unwrap_or(&launch.names);
-    let args = reporter_args(&launch.reporter, launch.kind, names, &launch.files, &launch.extra);
+    let args = reporter_args(
+        &launch.reporter,
+        launch.kind,
+        names,
+        &launch.files,
+        &launch.extra,
+    );
     let mut owned = python_env(root, coverage);
     owned.extend(suite.env.iter().cloned());
-    let env: Vec<(&str, &str)> = owned.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect();
+    let env: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
     let unset_ref: Vec<&str> = suite.unset.iter().map(String::as_str).collect();
-    process::run_argv_prepared(&launch.program, &args, Some(root), Some(bin_root), suite.timeout, &env, &unset_ref)
+    process::run_argv_prepared(
+        &launch.program,
+        &args,
+        Some(root),
+        Some(bin_root),
+        suite.timeout,
+        &env,
+        &unset_ref,
+    )
 }
 
 fn python_env(root: &Path, coverage: Option<&Path>) -> Vec<(String, String)> {
@@ -2625,17 +3572,28 @@ fn python_env(root: &Path, coverage: Option<&Path>) -> Vec<(String, String)> {
             dirs.extend(std::env::split_paths(&existing).filter(|dir| !dir.as_os_str().is_empty()));
         }
         // `;` on Windows. A `:` there splits `C:\src` into two entries.
-        let pythonpath = std::env::join_paths(dirs).map(|joined| joined.to_string_lossy().into_owned()).unwrap_or_default();
+        let pythonpath = std::env::join_paths(dirs)
+            .map(|joined| joined.to_string_lossy().into_owned())
+            .unwrap_or_default();
         env.push(("PYTHONPATH".to_string(), pythonpath));
     }
     if let Some(path) = coverage {
-        env.push(("PROBATIO_COVERAGE_MAP".to_string(), path.display().to_string()));
+        env.push((
+            "PROBATIO_COVERAGE_MAP".to_string(),
+            path.display().to_string(),
+        ));
         env.push(("COVERAGE_CORE".to_string(), "ctrace".to_string()));
     }
     env
 }
 
-fn reporter_args(reporter: &Path, kind: PythonKind, names: &[String], files: &[String], extra: &[String]) -> Vec<String> {
+fn reporter_args(
+    reporter: &Path,
+    kind: PythonKind,
+    names: &[String],
+    files: &[String],
+    extra: &[String],
+) -> Vec<String> {
     let mut args = vec![reporter.display().to_string()];
     match kind {
         PythonKind::Pytest => {
@@ -2655,14 +3613,21 @@ fn reporter_args(reporter: &Path, kind: PythonKind, names: &[String], files: &[S
 }
 
 fn unittest_pattern(names: &[String]) -> String {
-    let alts = names.iter().map(|name| regex_escape(name)).collect::<Vec<_>>().join("|");
+    let alts = names
+        .iter()
+        .map(|name| regex_escape(name))
+        .collect::<Vec<_>>()
+        .join("|");
     format!("^(?:{alts})$")
 }
 
 fn regex_escape(text: &str) -> String {
     let mut out = String::new();
     for ch in text.chars() {
-        if matches!(ch, '\\' | '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|') {
+        if matches!(
+            ch,
+            '\\' | '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
+        ) {
             out.push('\\');
         }
         out.push(ch);
@@ -2688,7 +3653,11 @@ fn unittest_files(package: &Path, start: Option<&str>) -> Vec<String> {
         }
         vec![package.join(start)]
     } else {
-        vec![package.to_path_buf(), package.join("tests"), package.join("test")]
+        vec![
+            package.to_path_buf(),
+            package.join("tests"),
+            package.join("test"),
+        ]
     };
     let mut files = Vec::new();
     for dir in dirs {
@@ -2707,7 +3676,9 @@ fn collect_unittest_files(package: &Path, dir: &Path, files: &mut Vec<String>, d
         let path = entry.path();
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        let Ok(kind) = entry.file_type() else { continue };
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
         if kind.is_dir() {
             if depth < 16 && !name.starts_with('.') && path.join("__init__.py").is_file() {
                 collect_unittest_files(package, &path, files, depth + 1);
@@ -2717,7 +3688,9 @@ fn collect_unittest_files(package: &Path, dir: &Path, files: &mut Vec<String>, d
         if !kind.is_file() || !(name.starts_with("test_") && name.ends_with(".py")) {
             continue;
         }
-        let Ok(relative) = path.strip_prefix(package) else { continue };
+        let Ok(relative) = path.strip_prefix(package) else {
+            continue;
+        };
         files.push(relative.to_string_lossy().replace('\\', "/"));
     }
 }
@@ -2727,7 +3700,11 @@ fn interpreter_for(program: &str, package: &Path) -> String {
     let base = file_name(program);
     if base == "python" || base == "python3" {
         if path.components().count() > 1 {
-            let joined = if path.is_absolute() { path.to_path_buf() } else { package.join(path) };
+            let joined = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                package.join(path)
+            };
             if joined.is_file() {
                 return joined.display().to_string();
             }
@@ -2758,11 +3735,21 @@ fn interpreter_for(program: &str, package: &Path) -> String {
 fn bare_python(program: &str) -> String {
     #[cfg(windows)]
     {
-        let order: [&str; 2] = if program == "python" { ["python", "python3"] } else { ["python3", "python"] };
-        let Some(path) = std::env::var_os("PATH") else { return program.to_string() };
+        let order: [&str; 2] = if program == "python" {
+            ["python", "python3"]
+        } else {
+            ["python3", "python"]
+        };
+        let Some(path) = std::env::var_os("PATH") else {
+            return program.to_string();
+        };
         for name in order {
             for dir in std::env::split_paths(&path) {
-                if dir.to_string_lossy().to_ascii_lowercase().contains("windowsapps") {
+                if dir
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains("windowsapps")
+                {
                     continue;
                 }
                 let candidate = dir.join(format!("{name}.exe"));
@@ -2783,8 +3770,16 @@ fn store_python_stub(text: &str) -> bool {
 /// The last few lines the suite printed, for a refusal's `next`. Stderr first, since that is
 /// where a crash or a missing module is written.
 fn output_tail(stdout: &str, stderr: &str) -> String {
-    let source = if stderr.trim().is_empty() { stdout } else { stderr };
-    let lines: Vec<&str> = source.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    let source = if stderr.trim().is_empty() {
+        stdout
+    } else {
+        stderr
+    };
+    let lines: Vec<&str> = source
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
     let start = lines.len().saturating_sub(3);
     let mut tail = lines[start..].join(" | ");
     if tail.chars().count() > 300 {
@@ -2822,7 +3817,11 @@ fn score_timed(timed: &TimedRun, python: bool) -> Scored {
         return Scored::new(Verdict::Error, duration_ms, false);
     }
     let text = format!("{}\n{}", timed.stdout, timed.stderr);
-    Scored::new(decide::classify(false, timed.status, &text), duration_ms, false)
+    Scored::new(
+        decide::classify(false, timed.status, &text),
+        duration_ms,
+        false,
+    )
 }
 
 fn load_map_file(path: &Path) -> decide::TestMap {
@@ -2883,7 +3882,11 @@ fn collect_go(package: &Path, out: &Path, timeout: Duration) -> Collect {
     let dest = out.join("coverage-raw.out");
     let script = format!("go test -coverprofile={} ./...", shell_quote(&dest));
     let _timed = process::run_shell(&script, Some(package), timeout);
-    match fs::read_to_string(&dest).ok().and_then(|text| crate::coverage::normalize(&text)).and_then(|json| store_lines(out, &json)) {
+    match fs::read_to_string(&dest)
+        .ok()
+        .and_then(|text| crate::coverage::normalize(&text))
+        .and_then(|json| store_lines(out, &json))
+    {
         Some(map) => Collect::Ready(map),
         None => Collect::Empty("go did not write a coverage map.".into()),
     }
@@ -2906,7 +3909,9 @@ fn collect_node(package: &Path, out: &Path, timeout: Duration) -> Collect {
     {
         return Collect::Ready(map);
     }
-    if let Some(map) = crate::coverage::v8_lines(&dir, package).and_then(|json| store_lines(out, &json)) {
+    if let Some(map) =
+        crate::coverage::v8_lines(&dir, package).and_then(|json| store_lines(out, &json))
+    {
         return Collect::Ready(map);
     }
     Collect::Empty("node did not write a coverage map.".into())
@@ -2988,7 +3993,12 @@ mod tests {
 
     fn generate_with(package: &Path, extra: &[&str]) -> PathBuf {
         let patches = package.join("patches");
-        let mut args = vec!["--package".into(), package.display().to_string(), "--out".into(), patches.display().to_string()];
+        let mut args = vec![
+            "--package".into(),
+            package.display().to_string(),
+            "--out".into(),
+            patches.display().to_string(),
+        ];
         args.extend(extra.iter().map(|item| (*item).to_string()));
         let envelope = generate::generate(&Flags::parse(&args));
         assert!(envelope.ok, "{}", envelope.summary);
@@ -3056,8 +4066,20 @@ mod tests {
             fs::write(path, body).unwrap();
         }
         // fixtures/ has no __init__.py, so discover does not enter it; neither does a hidden folder.
-        assert_eq!(unittest_files(&package, None), vec!["tests/dialects/test_duckdb.py".to_string(), "tests/test_top.py".to_string()]);
-        assert_eq!(unittest_files(&package, Some("tests")), vec!["tests/dialects/test_duckdb.py".to_string(), "tests/test_top.py".to_string()]);
+        assert_eq!(
+            unittest_files(&package, None),
+            vec![
+                "tests/dialects/test_duckdb.py".to_string(),
+                "tests/test_top.py".to_string()
+            ]
+        );
+        assert_eq!(
+            unittest_files(&package, Some("tests")),
+            vec![
+                "tests/dialects/test_duckdb.py".to_string(),
+                "tests/test_top.py".to_string()
+            ]
+        );
         let _ = fs::remove_dir_all(&package);
     }
 
@@ -3065,12 +4087,53 @@ mod tests {
     fn a_pyproject_alone_does_not_mean_pytest() {
         let root = temp("discover-pyproject");
         let cases: [(&[(&str, &str)], &str); 6] = [
-            (&[("pyproject.toml", "[project]\nname = \"ex\"\n"), ("tests/test_widget.py", "")], "python3 -m unittest discover"),
-            (&[("pyproject.toml", "[project]\nname = \"ex\"\n"), ("test_widget.py", "")], "python3 -m unittest discover"),
-            (&[("pyproject.toml", "[tool.pytest.ini_options]\n"), ("tests/test_widget.py", "")], "python3 -m pytest"),
-            (&[("pyproject.toml", "[project.optional-dependencies]\ndev = [\"pytest\"]\n"), ("tests/test_widget.py", "")], "python3 -m pytest"),
-            (&[("pyproject.toml", "[project]\n"), ("setup.cfg", "[tool:pytest]\n"), ("tests/test_widget.py", "")], "python3 -m pytest"),
-            (&[("pyproject.toml", "[project]\n"), ("tests/conftest.py", ""), ("tests/test_widget.py", "")], "python3 -m pytest"),
+            (
+                &[
+                    ("pyproject.toml", "[project]\nname = \"ex\"\n"),
+                    ("tests/test_widget.py", ""),
+                ],
+                "python3 -m unittest discover",
+            ),
+            (
+                &[
+                    ("pyproject.toml", "[project]\nname = \"ex\"\n"),
+                    ("test_widget.py", ""),
+                ],
+                "python3 -m unittest discover",
+            ),
+            (
+                &[
+                    ("pyproject.toml", "[tool.pytest.ini_options]\n"),
+                    ("tests/test_widget.py", ""),
+                ],
+                "python3 -m pytest",
+            ),
+            (
+                &[
+                    (
+                        "pyproject.toml",
+                        "[project.optional-dependencies]\ndev = [\"pytest\"]\n",
+                    ),
+                    ("tests/test_widget.py", ""),
+                ],
+                "python3 -m pytest",
+            ),
+            (
+                &[
+                    ("pyproject.toml", "[project]\n"),
+                    ("setup.cfg", "[tool:pytest]\n"),
+                    ("tests/test_widget.py", ""),
+                ],
+                "python3 -m pytest",
+            ),
+            (
+                &[
+                    ("pyproject.toml", "[project]\n"),
+                    ("tests/conftest.py", ""),
+                    ("tests/test_widget.py", ""),
+                ],
+                "python3 -m pytest",
+            ),
         ];
         for (index, (files, command)) in cases.iter().enumerate() {
             let package = root.join(index.to_string());
@@ -3079,7 +4142,11 @@ mod tests {
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
                 fs::write(&path, body).unwrap();
             }
-            assert_eq!(discover(&package).unwrap(), *command, "case {index}: {files:?}");
+            assert_eq!(
+                discover(&package).unwrap(),
+                *command,
+                "case {index}: {files:?}"
+            );
         }
         let _ = fs::remove_dir_all(&root);
     }
@@ -3091,10 +4158,18 @@ mod tests {
             ("go.mod", "module example\n", "go test ./..."),
             ("Cargo.toml", "[package]\nname = \"ex\"\n", "cargo test"),
             ("pom.xml", "<project/>", "mvn -B test"),
-            ("package.json", "{\"scripts\":{\"test\":\"npm test\"}}\n", "npm test"),
+            (
+                "package.json",
+                "{\"scripts\":{\"test\":\"npm test\"}}\n",
+                "npm test",
+            ),
             ("package.json", "{}\n", "node --test"),
             ("pytest.ini", "[pytest]\n", "python3 -m pytest"),
-            ("pyproject.toml", "[project]\nname = \"ex\"\n", "python3 -m pytest"),
+            (
+                "pyproject.toml",
+                "[project]\nname = \"ex\"\n",
+                "python3 -m pytest",
+            ),
             ("Package.swift", "", "swift test"),
             ("App.sln", "", "dotnet test"),
             ("Demo.csproj", "", "dotnet test"),
@@ -3150,7 +4225,10 @@ mod tests {
         let package = temp("discover-bad-json");
         fs::write(package.join("package.json"), "{\n").unwrap();
         fs::write(package.join("Makefile"), "test:\n\ttrue\n").unwrap();
-        assert_eq!(discover(&package).unwrap_err(), "package.json is not valid JSON");
+        assert_eq!(
+            discover(&package).unwrap_err(),
+            "package.json is not valid JSON"
+        );
         let _ = fs::remove_dir_all(&package);
     }
 
@@ -3165,15 +4243,25 @@ mod tests {
         fs::write(package.join("tests/nested/test_widget.py"), "").unwrap();
         fs::create_dir(package.join("widget.c")).unwrap();
         std::os::unix::fs::symlink(package.join("src/widget.c"), package.join("linked.c")).unwrap();
-        std::os::unix::fs::symlink(package.join("src/test_widget.py"), package.join("tests/test_widget.py")).unwrap();
-        assert_eq!(discover(&package).unwrap_err(), "This layout has no suite Probatio can see.");
+        std::os::unix::fs::symlink(
+            package.join("src/test_widget.py"),
+            package.join("tests/test_widget.py"),
+        )
+        .unwrap();
+        assert_eq!(
+            discover(&package).unwrap_err(),
+            "This layout has no suite Probatio can see."
+        );
         let outside = package.join("outside-tests");
         fs::create_dir(&outside).unwrap();
         fs::write(outside.join("test_widget.py"), "").unwrap();
         let via = package.join("via");
         fs::create_dir(&via).unwrap();
         std::os::unix::fs::symlink(&outside, via.join("tests")).unwrap();
-        assert_eq!(discover(&via).unwrap_err(), "This layout has no suite Probatio can see.");
+        assert_eq!(
+            discover(&via).unwrap_err(),
+            "This layout has no suite Probatio can see."
+        );
         let _ = fs::remove_dir_all(&package);
     }
 
@@ -3183,12 +4271,25 @@ mod tests {
         write_source(&package, one_and());
         let patches = generate_into(&package);
         let out = package.join("out");
-        let envelope = run_with(&package, &patches, &out, &["--suite-command", "echo fail; exit 1"]);
+        let envelope = run_with(
+            &package,
+            &patches,
+            &out,
+            &["--suite-command", "echo fail; exit 1"],
+        );
         assert_no_kill_count(&envelope);
         assert!(envelope.summary.contains("already failing"));
-        assert_eq!(parsed(&envelope).get("suiteCommand").and_then(Value::as_str), Some("echo fail; exit 1"));
+        assert_eq!(
+            parsed(&envelope)
+                .get("suiteCommand")
+                .and_then(Value::as_str),
+            Some("echo fail; exit 1")
+        );
         assert!(envelope.next.contains("echo fail; exit 1"));
-        assert!(fs::read_dir(out.join("results")).is_err() || fs::read_dir(out.join("results")).unwrap().next().is_none());
+        assert!(
+            fs::read_dir(out.join("results")).is_err()
+                || fs::read_dir(out.join("results")).unwrap().next().is_none()
+        );
         let _ = fs::remove_dir_all(&package);
     }
 
@@ -3200,8 +4301,20 @@ mod tests {
         let out = package.join("out");
         let envelope = run_with(&package, &patches, &out, &["--suite-command", "exit 0"]);
         assert_no_kill_count(&envelope);
-        assert!(envelope.summary.contains("test report"), "{}", envelope.summary);
-        let empty = run_with(&package, &patches, &package.join("empty"), &["--suite-command", "printf 'TAP version 13\\n# tests 0\\n# pass 0\\n# duration_ms 1\\n'"]);
+        assert!(
+            envelope.summary.contains("test report"),
+            "{}",
+            envelope.summary
+        );
+        let empty = run_with(
+            &package,
+            &patches,
+            &package.join("empty"),
+            &[
+                "--suite-command",
+                "printf 'TAP version 13\\n# tests 0\\n# pass 0\\n# duration_ms 1\\n'",
+            ],
+        );
         assert_no_kill_count(&empty);
         assert!(empty.next.contains("counted 0 tests"), "{}", empty.next);
         let _ = fs::remove_dir_all(&package);
@@ -3217,11 +4330,31 @@ mod tests {
         let envelope = run_with(&package, &patches, &out, &["--suite-command", script]);
         assert!(envelope.ok, "{}", envelope.summary);
         let value = parsed(&envelope);
-        assert_eq!(value.get("counts").and_then(|counts| counts.get("killed")).and_then(Value::as_int), Some(0));
-        assert_eq!(value.get("counts").and_then(|counts| counts.get("unviable")).and_then(Value::as_int), Some(1));
-        let result = fs::read_dir(out.join("results")).unwrap().next().unwrap().unwrap().path();
+        assert_eq!(
+            value
+                .get("counts")
+                .and_then(|counts| counts.get("killed"))
+                .and_then(Value::as_int),
+            Some(0)
+        );
+        assert_eq!(
+            value
+                .get("counts")
+                .and_then(|counts| counts.get("unviable"))
+                .and_then(Value::as_int),
+            Some(1)
+        );
+        let result = fs::read_dir(out.join("results"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
         let body = json::parse(&fs::read_to_string(result).unwrap()).unwrap();
-        assert_eq!(body.get("outcome").and_then(Value::as_str), Some("unviable"));
+        assert_eq!(
+            body.get("outcome").and_then(Value::as_str),
+            Some("unviable")
+        );
         let _ = fs::remove_dir_all(&package);
     }
 
@@ -3235,11 +4368,31 @@ mod tests {
         let envelope = run_with(&package, &patches, &out, &["--suite-command", script]);
         assert!(envelope.ok, "{}", envelope.summary);
         let value = parsed(&envelope);
-        assert_eq!(value.get("counts").and_then(|counts| counts.get("killed")).and_then(Value::as_int), Some(0));
-        assert_eq!(value.get("counts").and_then(|counts| counts.get("unviable")).and_then(Value::as_int), Some(1));
-        let result = fs::read_dir(out.join("results")).unwrap().next().unwrap().unwrap().path();
+        assert_eq!(
+            value
+                .get("counts")
+                .and_then(|counts| counts.get("killed"))
+                .and_then(Value::as_int),
+            Some(0)
+        );
+        assert_eq!(
+            value
+                .get("counts")
+                .and_then(|counts| counts.get("unviable"))
+                .and_then(Value::as_int),
+            Some(1)
+        );
+        let result = fs::read_dir(out.join("results"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
         let body = json::parse(&fs::read_to_string(result).unwrap()).unwrap();
-        assert_eq!(body.get("outcome").and_then(Value::as_str), Some("unviable"));
+        assert_eq!(
+            body.get("outcome").and_then(Value::as_str),
+            Some("unviable")
+        );
         assert_ne!(body.get("outcome").and_then(Value::as_str), Some("killed"));
         let _ = fs::remove_dir_all(&package);
     }
@@ -3254,11 +4407,31 @@ mod tests {
         let patches = generate_into(&package);
         let out = package.join("out");
         let script = "if grep -q '||' src/A.java; then echo 'error: failed to find a workspace root' >&2; exit 101; else echo ok; fi";
-        let envelope = run_with(&package, &patches, &out, &["--suite-command", script, "--no-confirm"]);
+        let envelope = run_with(
+            &package,
+            &patches,
+            &out,
+            &["--suite-command", script, "--no-confirm"],
+        );
         assert_no_kill_count(&envelope);
-        assert!(envelope.summary.contains("errored before any test ran. This run is not a score."), "{}", envelope.summary);
-        assert!(envelope.next.contains("failed to find a workspace root"), "{}", envelope.next);
-        assert_eq!(fs::read_dir(out.join("results")).map(|entries| entries.count()).unwrap_or(0), 0);
+        assert!(
+            envelope
+                .summary
+                .contains("errored before any test ran. This run is not a score."),
+            "{}",
+            envelope.summary
+        );
+        assert!(
+            envelope.next.contains("failed to find a workspace root"),
+            "{}",
+            envelope.next
+        );
+        assert_eq!(
+            fs::read_dir(out.join("results"))
+                .map(|entries| entries.count())
+                .unwrap_or(0),
+            0
+        );
         let _ = fs::remove_dir_all(&package);
     }
 
@@ -3273,7 +4446,11 @@ mod tests {
         fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/gate\"]\nresolver = \"2\"\n\n[workspace.package]\nedition = \"2021\"\n").unwrap();
         let member = root.join("crates/gate");
         fs::create_dir_all(member.join("src")).unwrap();
-        fs::write(member.join("Cargo.toml"), "[package]\nname = \"gate\"\nversion = \"0.0.0\"\nedition.workspace = true\n").unwrap();
+        fs::write(
+            member.join("Cargo.toml"),
+            "[package]\nname = \"gate\"\nversion = \"0.0.0\"\nedition.workspace = true\n",
+        )
+        .unwrap();
         fs::write(
             member.join("src/lib.rs"),
             "pub fn open(n: i32) -> bool {\n    n > 0\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn zero_stays_shut() {\n        assert!(!super::open(0));\n    }\n}\n",
@@ -3290,7 +4467,11 @@ mod tests {
         let envelope = run_with(&member, &patches, &out, &["--timeout-ms", "300000"]);
         assert!(envelope.ok, "{} {}", envelope.summary, envelope.next);
         let body = one_result(&out);
-        assert_eq!(body.get("outcome").and_then(Value::as_str), Some("killed"), "{body:?}");
+        assert_eq!(
+            body.get("outcome").and_then(Value::as_str),
+            Some("killed"),
+            "{body:?}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -3322,13 +4503,33 @@ mod tests {
         );
         assert!(envelope.ok, "{}", envelope.summary);
         let value = parsed(&envelope);
-        assert_eq!(value.get("counts").and_then(|counts| counts.get("killed")).and_then(Value::as_int), Some(0));
-        assert_eq!(value.get("counts").and_then(|counts| counts.get("timedOut")).and_then(Value::as_int), Some(1));
-        let result = fs::read_dir(out.join("results")).unwrap().next().unwrap().unwrap().path();
+        assert_eq!(
+            value
+                .get("counts")
+                .and_then(|counts| counts.get("killed"))
+                .and_then(Value::as_int),
+            Some(0)
+        );
+        assert_eq!(
+            value
+                .get("counts")
+                .and_then(|counts| counts.get("timedOut"))
+                .and_then(Value::as_int),
+            Some(1)
+        );
+        let result = fs::read_dir(out.join("results"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
         let body = json::parse(&fs::read_to_string(&result).unwrap()).unwrap();
         assert_eq!(body.get("outcome").and_then(Value::as_str), Some("timeout"));
         let duration = body.get("durationMs").and_then(Value::as_int).unwrap() as u64;
-        assert!(process::within_grace(Duration::from_millis(duration), Duration::from_millis(2000)), "{duration}");
+        assert!(
+            process::within_grace(Duration::from_millis(duration), Duration::from_millis(2000)),
+            "{duration}"
+        );
         drop(args);
         let _ = fs::remove_dir_all(&package);
     }
@@ -3339,22 +4540,42 @@ mod tests {
         write_source(&package, one_and());
         let patches = generate_into(&package);
         let tests = package.join("tests.txt");
-        let names = (0..40).map(|index| format!("test{index}")).collect::<Vec<_>>().join("\n");
+        let names = (0..40)
+            .map(|index| format!("test{index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         fs::write(&tests, names).unwrap();
         let out = package.join("out");
         let envelope = run_with(
             &package,
             &patches,
             &out,
-            &["--suite-command", "echo ok", "--tests", &tests.display().to_string()],
+            &[
+                "--suite-command",
+                "echo ok",
+                "--tests",
+                &tests.display().to_string(),
+            ],
         );
         assert!(envelope.ok, "{}", envelope.summary);
         assert!(envelope.next.contains("capped"), "{}", envelope.next);
-        let result = fs::read_dir(out.join("results")).unwrap().next().unwrap().unwrap().path();
+        let result = fs::read_dir(out.join("results"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
         let body = json::parse(&fs::read_to_string(result).unwrap()).unwrap();
-        assert_eq!(body.get("selectionCapped").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            body.get("selectionCapped").and_then(Value::as_bool),
+            Some(true)
+        );
         assert_eq!(body.get("selectedCount").and_then(Value::as_int), Some(30));
-        assert!(body.get("capNote").and_then(Value::as_str).unwrap().contains("30"));
+        assert!(body
+            .get("capNote")
+            .and_then(Value::as_str)
+            .unwrap()
+            .contains("30"));
         let rendered = envelope.render("");
         assert!(!rendered.contains("test39"));
         let _ = fs::remove_dir_all(&package);
@@ -3370,13 +4591,26 @@ mod tests {
         let out = package.join("out");
         let started = std::time::Instant::now();
         let envelope = run_with(&package, &patches, &out, &["--suite-command", &script]);
-        assert!(started.elapsed() < Duration::from_secs(5), "baseline took {:?}", started.elapsed());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "baseline took {:?}",
+            started.elapsed()
+        );
         assert_no_kill_count(&envelope);
-        assert!(envelope.summary.contains("No line map"), "{}", envelope.summary);
+        assert!(
+            envelope.summary.contains("No line map"),
+            "{}",
+            envelope.summary
+        );
         assert!(envelope.summary.contains("31"), "{}", envelope.summary);
         assert!(envelope.next.contains("not-started.txt"));
         assert!(envelope.next.contains(&script), "{}", envelope.next);
-        assert_eq!(parsed(&envelope).get("suiteCommand").and_then(Value::as_str), Some(script.as_str()));
+        assert_eq!(
+            parsed(&envelope)
+                .get("suiteCommand")
+                .and_then(Value::as_str),
+            Some(script.as_str())
+        );
         assert!(!envelope.render("").contains("\"notStarted\""));
         let ids = fs::read_to_string(out.join("not-started.txt")).unwrap();
         assert_eq!(ids.lines().count(), 31);
@@ -3398,14 +4632,31 @@ mod tests {
             &package,
             &patches,
             &out,
-            &["--suite-command", "echo ok", "--line-map", &map.display().to_string()],
+            &[
+                "--suite-command",
+                "echo ok",
+                "--line-map",
+                &map.display().to_string(),
+            ],
         );
         assert!(envelope.ok, "{}", envelope.summary);
         assert_eq!(fs::read_dir(out.join("results")).unwrap().count(), 31);
-        assert!(envelope.next.contains("did not choose tests"), "{}", envelope.next);
+        assert!(
+            envelope.next.contains("did not choose tests"),
+            "{}",
+            envelope.next
+        );
         assert!(envelope.next.contains("tally"), "{}", envelope.next);
-        assert_eq!(parsed(&envelope).get("suiteCommand").and_then(Value::as_str), Some("echo ok"));
-        let argv = parsed(&envelope).get("nextCall").and_then(|call| call.get("argv")).cloned();
+        assert_eq!(
+            parsed(&envelope)
+                .get("suiteCommand")
+                .and_then(Value::as_str),
+            Some("echo ok")
+        );
+        let argv = parsed(&envelope)
+            .get("nextCall")
+            .and_then(|call| call.get("argv"))
+            .cloned();
         let argv = match argv {
             Some(Value::Array(items)) => items,
             other => panic!("missing nextCall argv: {other:?}"),
@@ -3428,7 +4679,14 @@ mod tests {
             &package,
             &patches,
             &refused,
-            &["--suite-command", "echo ok", "--line-map", &map_arg, "--confirm-count", "30"],
+            &[
+                "--suite-command",
+                "echo ok",
+                "--line-map",
+                &map_arg,
+                "--confirm-count",
+                "30",
+            ],
         );
         assert_no_kill_count(&wrong);
         assert!(wrong.next.contains("31"), "{}", wrong.next);
@@ -3439,10 +4697,23 @@ mod tests {
             &package,
             &patches,
             &out,
-            &["--suite-command", "echo ok", "--line-map", &map_arg, "--confirm-count", "31"],
+            &[
+                "--suite-command",
+                "echo ok",
+                "--line-map",
+                &map_arg,
+                "--confirm-count",
+                "31",
+            ],
         );
         assert!(all.ok, "{}", all.summary);
-        assert!(all.next_call.as_ref().is_some_and(|argv| argv.iter().any(|item| item == "tally")), "{}", all.next);
+        assert!(
+            all.next_call
+                .as_ref()
+                .is_some_and(|argv| argv.iter().any(|item| item == "tally")),
+            "{}",
+            all.next
+        );
         assert_eq!(fs::read_dir(out.join("results")).unwrap().count(), 31);
         let _ = fs::remove_dir_all(&package);
     }
@@ -3479,13 +4750,21 @@ mod tests {
         let tests = package.join("tests.txt");
         fs::write(&tests, "Foo\nBar\n").unwrap();
         let log = package.join("ran.log");
-        let command = format!("printf '%s\\n' {{tests}} >> '{}'; printf '%s\\n' {{tests}}", log.display());
+        let command = format!(
+            "printf '%s\\n' {{tests}} >> '{}'; printf '%s\\n' {{tests}}",
+            log.display()
+        );
         let out = package.join("out");
         let envelope = run_with(
             &package,
             &patches,
             &out,
-            &["--suite-command", &command, "--tests", &tests.display().to_string()],
+            &[
+                "--suite-command",
+                &command,
+                "--tests",
+                &tests.display().to_string(),
+            ],
         );
         assert!(envelope.ok, "{}", envelope.summary);
         assert!(!envelope.next.contains("ran whole"), "{}", envelope.next);
@@ -3493,25 +4772,47 @@ mod tests {
         assert!(ran.contains("Foo"), "{ran}");
         assert!(ran.contains("Bar"), "{ran}");
         let comma_log = package.join("comma.log");
-        let comma = format!("printf '%s\\n' {{tests,}} >> '{}'; echo reported", comma_log.display());
+        let comma = format!(
+            "printf '%s\\n' {{tests,}} >> '{}'; echo reported",
+            comma_log.display()
+        );
         let comma_out = package.join("comma-out");
         let comma_envelope = run_with(
             &package,
             &patches,
             &comma_out,
-            &["--suite-command", &comma, "--tests", &tests.display().to_string()],
+            &[
+                "--suite-command",
+                &comma,
+                "--tests",
+                &tests.display().to_string(),
+            ],
         );
         assert!(comma_envelope.ok, "{}", comma_envelope.summary);
         assert!(fs::read_to_string(&comma_log).unwrap().contains("Foo,Bar"));
-        let whole = run_with(&package, &patches, &package.join("whole"), &["--suite-command", "echo ok"]);
-        assert!(whole.next.contains("The suite ran whole."), "{}", whole.next);
+        let whole = run_with(
+            &package,
+            &patches,
+            &package.join("whole"),
+            &["--suite-command", "echo ok"],
+        );
+        assert!(
+            whole.next.contains("The suite ran whole."),
+            "{}",
+            whole.next
+        );
         fs::write(&tests, "a'b\n").unwrap();
         let bad_out = package.join("bad");
         let bad = run_with(
             &package,
             &patches,
             &bad_out,
-            &["--suite-command", &command, "--tests", &tests.display().to_string()],
+            &[
+                "--suite-command",
+                &command,
+                "--tests",
+                &tests.display().to_string(),
+            ],
         );
         assert_no_kill_count(&bad);
         assert!(bad.summary.contains("a'b"), "{}", bad.summary);
@@ -3533,7 +4834,11 @@ mod tests {
         assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 3);
         let second = run_with(&package, &patches, &out, &["--suite-command", &script]);
         assert!(second.ok, "{}", second.summary);
-        assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 3, "resume ran the suite again");
+        assert_eq!(
+            fs::read_to_string(&log).unwrap().lines().count(),
+            3,
+            "resume ran the suite again"
+        );
         let _ = fs::remove_dir_all(&package);
     }
 
@@ -3550,7 +4855,16 @@ mod tests {
         let run_id = worktree::run_id_for(&out);
         let dest = worktree::worktree_dest(&run_id);
         let _ = fs::remove_dir_all(&dest);
-        git(&package, &["worktree", "add", "--detach", &dest.display().to_string(), "HEAD"]);
+        git(
+            &package,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                &dest.display().to_string(),
+                "HEAD",
+            ],
+        );
         fs::write(dest.join("LEFTOVER"), "stale\n").unwrap();
         assert!(dest.join("LEFTOVER").exists());
         let envelope = run_with(&package, &patches, &out, &["--suite-command", "echo ok"]);
@@ -3573,29 +4887,61 @@ mod tests {
         let dirty = "class A {\n  boolean f(boolean a, boolean b) { return a && b && c; } // UNCOMMITTED\n}\n";
         write_source(&package, dirty);
         let committed = generate_with(&package, &[]);
-        let committed_count = match json::parse(&fs::read_to_string(committed.join("mutants.json")).unwrap()).unwrap().get("mutants") {
-            Some(Value::Array(items)) => items.len(),
-            _ => 0,
-        };
-        assert_eq!(committed_count, 1, "generate reads the commit unless --working-tree is set");
+        let committed_count =
+            match json::parse(&fs::read_to_string(committed.join("mutants.json")).unwrap())
+                .unwrap()
+                .get("mutants")
+            {
+                Some(Value::Array(items)) => items.len(),
+                _ => 0,
+            };
+        assert_eq!(
+            committed_count, 1,
+            "generate reads the commit unless --working-tree is set"
+        );
         let patches = generate_with(&package, &["--working-tree"]);
-        let listed = json::parse(&fs::read_to_string(patches.join("mutants.json")).unwrap()).unwrap();
+        let listed =
+            json::parse(&fs::read_to_string(patches.join("mutants.json")).unwrap()).unwrap();
         let count = match listed.get("mutants") {
             Some(Value::Array(items)) => items.len(),
             _ => 0,
         };
-        assert_eq!(count, 2, "generate --working-tree should see both && operators");
+        assert_eq!(
+            count, 2,
+            "generate --working-tree should see both && operators"
+        );
         let out = package.join("out");
         let script = "grep -q UNCOMMITTED src/A.java && echo ok";
         let envelope = run_with(&package, &patches, &out, &["--suite-command", script]);
         assert!(envelope.ok, "{}", envelope.summary);
         let value = parsed(&envelope);
-        assert_eq!(value.get("counts").and_then(|counts| counts.get("killed")).and_then(Value::as_int), Some(0));
-        assert_eq!(value.get("counts").and_then(|counts| counts.get("errored")).and_then(Value::as_int), Some(0));
-        assert_eq!(value.get("counts").and_then(|counts| counts.get("survived")).and_then(Value::as_int), Some(2));
+        assert_eq!(
+            value
+                .get("counts")
+                .and_then(|counts| counts.get("killed"))
+                .and_then(Value::as_int),
+            Some(0)
+        );
+        assert_eq!(
+            value
+                .get("counts")
+                .and_then(|counts| counts.get("errored"))
+                .and_then(Value::as_int),
+            Some(0)
+        );
+        assert_eq!(
+            value
+                .get("counts")
+                .and_then(|counts| counts.get("survived"))
+                .and_then(Value::as_int),
+            Some(2)
+        );
         for entry in fs::read_dir(out.join("results")).unwrap() {
             let body = json::parse(&fs::read_to_string(entry.unwrap().path()).unwrap()).unwrap();
-            assert_eq!(body.get("outcome").and_then(Value::as_str), Some("survived"));
+            assert_eq!(
+                body.get("outcome").and_then(Value::as_str),
+                Some("survived")
+            );
         }
         let source = fs::read_to_string(package.join("src/A.java")).unwrap();
         assert!(source.contains("UNCOMMITTED"), "{source}");
@@ -3606,9 +4952,17 @@ mod tests {
     #[test]
     fn package_json_scripts_test_is_the_suite_and_invalid_json_refuses() {
         let package = temp("nodetest");
-        fs::write(package.join("package.json"), "{\"scripts\":{\"test\":\"echo from-script\",\"lint\":\"nope\"}}\n").unwrap();
+        fs::write(
+            package.join("package.json"),
+            "{\"scripts\":{\"test\":\"echo from-script\",\"lint\":\"nope\"}}\n",
+        )
+        .unwrap();
         assert_eq!(discover(&package).unwrap(), "echo from-script");
-        fs::write(package.join("package.json"), "{\"scripts\":{\"test\":\"  \"}}\n").unwrap();
+        fs::write(
+            package.join("package.json"),
+            "{\"scripts\":{\"test\":\"  \"}}\n",
+        )
+        .unwrap();
         assert_eq!(discover(&package).unwrap(), "node --test");
         fs::write(package.join("package.json"), "{\"scripts\":{\"test\":1}}\n").unwrap();
         assert_eq!(discover(&package).unwrap(), "node --test");
@@ -3633,12 +4987,27 @@ mod tests {
         let first = run_with(&package, &patches, &out, &["--suite-command", "echo ok"]);
         assert!(first.ok, "{}", first.summary);
         let saved = json::parse(&fs::read_to_string(out.join("baseline.json")).unwrap()).unwrap();
-        assert_eq!(saved.get("command").and_then(Value::as_str), Some("echo ok"));
-        let second = run_with(&package, &patches, &out, &["--suite-command", "echo fail; exit 1"]);
+        assert_eq!(
+            saved.get("command").and_then(Value::as_str),
+            Some("echo ok")
+        );
+        let second = run_with(
+            &package,
+            &patches,
+            &out,
+            &["--suite-command", "echo fail; exit 1"],
+        );
         assert_no_kill_count(&second);
-        assert!(second.summary.contains("already failing"), "{}", second.summary);
+        assert!(
+            second.summary.contains("already failing"),
+            "{}",
+            second.summary
+        );
         let saved = json::parse(&fs::read_to_string(out.join("baseline.json")).unwrap()).unwrap();
-        assert_eq!(saved.get("command").and_then(Value::as_str), Some("echo fail; exit 1"));
+        assert_eq!(
+            saved.get("command").and_then(Value::as_str),
+            Some("echo fail; exit 1")
+        );
         let _ = fs::remove_dir_all(&package);
     }
 
@@ -3648,7 +5017,8 @@ mod tests {
         let source = many_ands(2);
         write_source(&package, &source);
         let patches = generate_into(&package);
-        let listed = json::parse(&fs::read_to_string(patches.join("mutants.json")).unwrap()).unwrap();
+        let listed =
+            json::parse(&fs::read_to_string(patches.join("mutants.json")).unwrap()).unwrap();
         let items = match listed.get("mutants") {
             Some(Value::Array(items)) => items.clone(),
             other => panic!("mutants was {other:?}"),
@@ -3671,7 +5041,10 @@ mod tests {
         let tests = package.join("tests.txt");
         fs::write(&tests, "Bar\n").unwrap();
         let log = package.join("ran.log");
-        let command = format!("printf '%s\\n' {{tests}} >> '{}'; printf '%s\\n' {{tests}}", log.display());
+        let command = format!(
+            "printf '%s\\n' {{tests}} >> '{}'; printf '%s\\n' {{tests}}",
+            log.display()
+        );
         let out = package.join("out");
         let envelope = run_with(
             &package,
@@ -3687,10 +5060,22 @@ mod tests {
             ],
         );
         assert!(envelope.ok, "{}", envelope.summary);
-        assert!(envelope.next.contains("The line map named tests."), "{}", envelope.next);
-        assert!(!envelope.next.contains("did not choose tests"), "{}", envelope.next);
-        let baseline = json::parse(&fs::read_to_string(out.join("baseline.json")).unwrap()).unwrap();
-        assert_eq!(baseline.get("command").and_then(Value::as_str), Some(command.as_str()));
+        assert!(
+            envelope.next.contains("The line map named tests."),
+            "{}",
+            envelope.next
+        );
+        assert!(
+            !envelope.next.contains("did not choose tests"),
+            "{}",
+            envelope.next
+        );
+        let baseline =
+            json::parse(&fs::read_to_string(out.join("baseline.json")).unwrap()).unwrap();
+        assert_eq!(
+            baseline.get("command").and_then(Value::as_str),
+            Some(command.as_str())
+        );
         let mut spawned = 0usize;
         let mut uncovered = 0usize;
         for entry in fs::read_dir(out.join("results")).unwrap() {
@@ -3702,7 +5087,10 @@ mod tests {
                     spawned += 1;
                 }
                 None => {
-                    assert_eq!(body.get("outcome").and_then(Value::as_str), Some("no coverage"));
+                    assert_eq!(
+                        body.get("outcome").and_then(Value::as_str),
+                        Some("no coverage")
+                    );
                     uncovered += 1;
                 }
             }
@@ -3710,13 +5098,21 @@ mod tests {
         assert!(spawned >= 1);
         assert!(uncovered >= 1);
         // The baseline, one unmutated run in the mutant tree, and each spawned mutant.
-        assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), spawned + 2);
+        assert_eq!(
+            fs::read_to_string(&log).unwrap().lines().count(),
+            spawned + 2
+        );
         let stopped = package.join("stopped");
         let refusal = run_with(
             &package,
             &patches,
             &stopped,
-            &["--suite-command", "echo ok", "--line-map", &map.display().to_string()],
+            &[
+                "--suite-command",
+                "echo ok",
+                "--line-map",
+                &map.display().to_string(),
+            ],
         );
         assert_no_kill_count(&refusal);
         assert!(refusal.next.contains("{tests}"), "{}", refusal.next);
@@ -3732,14 +5128,28 @@ mod tests {
             &package,
             &patches,
             &bad_out,
-            &["--suite-command", &command, "--line-map", &bad_map.display().to_string()],
+            &[
+                "--suite-command",
+                &command,
+                "--line-map",
+                &bad_map.display().to_string(),
+            ],
         );
         assert_no_kill_count(&bad);
         assert!(bad.summary.contains("a'b"), "{}", bad.summary);
         assert!(fs::read_dir(bad_out.join("results")).is_err());
-        let unnamed = run_with(&package, &patches, &package.join("unnamed"), &["--suite-command", &command]);
+        let unnamed = run_with(
+            &package,
+            &patches,
+            &package.join("unnamed"),
+            &["--suite-command", &command],
+        );
         assert_no_kill_count(&unnamed);
-        assert!(unnamed.summary.contains("asks for test names"), "{}", unnamed.summary);
+        assert!(
+            unnamed.summary.contains("asks for test names"),
+            "{}",
+            unnamed.summary
+        );
         assert!(!log.exists() || fs::read_to_string(&log).unwrap().lines().count() == spawned + 2);
         let _ = fs::remove_dir_all(&package);
     }
@@ -3747,11 +5157,23 @@ mod tests {
     #[test]
     fn python_commands_are_recognized_only_when_they_are_the_discovery_strings() {
         assert_eq!(python_kind("python3 -m pytest"), Some(PythonKind::Pytest));
-        assert_eq!(python_kind("python3 -m pytest {tests}"), Some(PythonKind::Pytest));
-        assert_eq!(python_kind("python3 -m unittest discover"), Some(PythonKind::Unittest));
-        assert_eq!(python_kind("python3 -m unittest discover {tests,}"), Some(PythonKind::Unittest));
+        assert_eq!(
+            python_kind("python3 -m pytest {tests}"),
+            Some(PythonKind::Pytest)
+        );
+        assert_eq!(
+            python_kind("python3 -m unittest discover"),
+            Some(PythonKind::Unittest)
+        );
+        assert_eq!(
+            python_kind("python3 -m unittest discover {tests,}"),
+            Some(PythonKind::Unittest)
+        );
         assert_eq!(python_kind(".venv/bin/pytest"), Some(PythonKind::Pytest));
-        assert_eq!(python_kind("python3 -m pytest -q"), Some(PythonKind::Pytest));
+        assert_eq!(
+            python_kind("python3 -m pytest -q"),
+            Some(PythonKind::Pytest)
+        );
         assert_eq!(python_kind("make test"), None);
         let quiet = parse_python("python3 -m pytest -q {tests}").unwrap();
         assert_eq!(quiet.extra, vec!["-q".to_string()]);
@@ -3795,10 +5217,20 @@ mod tests {
             "file:///tmp/probatio-abc-0/test/b.test.js::subtracts".to_string(),
             "tests/test_gate.py::test_zero".to_string(),
         ];
-        assert_eq!(relative_names(&names, root), ["test/a.test.js::adds", "test/b.test.js::subtracts", "tests/test_gate.py::test_zero"]);
+        assert_eq!(
+            relative_names(&names, root),
+            [
+                "test/a.test.js::adds",
+                "test/b.test.js::subtracts",
+                "tests/test_gate.py::test_zero"
+            ]
+        );
         if cfg!(windows) {
             let names = vec!["c:/Temp/probatio-abc-0/test/a.test.js::adds".to_string()];
-            assert_eq!(relative_names(&names, Path::new(r"C:\Temp\probatio-abc-0")), ["test/a.test.js::adds"]);
+            assert_eq!(
+                relative_names(&names, Path::new(r"C:\Temp\probatio-abc-0")),
+                ["test/a.test.js::adds"]
+            );
         }
     }
 
@@ -3818,11 +5250,23 @@ mod tests {
         .unwrap();
         let patches = generate_into(&package);
         let out = package.join("out");
-        let envelope = run_with(&package, &patches, &out, &["--suite-command", "cargo test", "--timeout-ms", "300000"]);
+        let envelope = run_with(
+            &package,
+            &patches,
+            &out,
+            &["--suite-command", "cargo test", "--timeout-ms", "300000"],
+        );
         assert!(envelope.ok, "{} {}", envelope.summary, envelope.next);
         let body = one_result(&out);
-        assert_eq!(body.get("outcome").and_then(Value::as_str), Some("killed"), "{body:?}");
-        assert_eq!(json::stringify_compact(body.get("killedBy").unwrap_or(&Value::Null)), r#"["tests::zero_stays_shut"]"#);
+        assert_eq!(
+            body.get("outcome").and_then(Value::as_str),
+            Some("killed"),
+            "{body:?}"
+        );
+        assert_eq!(
+            json::stringify_compact(body.get("killedBy").unwrap_or(&Value::Null)),
+            r#"["tests::zero_stays_shut"]"#
+        );
         let _ = fs::remove_dir_all(&package);
     }
 
@@ -3834,24 +5278,57 @@ mod tests {
         write_source(&package, one_and());
         let patches = generate_into(&package);
         let out = package.join("out");
-        let seen = package.join("seen.txt").display().to_string().replace('\\', "/");
-        fs::write(package.join(".probatio.json"), "{\"env\":{\"CARGO_TARGET_DIR\":\"/user/target\"}}\n").unwrap();
-        let script = format!("printf '%s|%s\\n' \"$CARGO_TARGET_DIR\" --target-dir='/user/x' >> '{seen}'; echo ok");
-        let envelope = run_with(&package, &patches, &out, &["--suite-command", &script, "--no-confirm"]);
+        let seen = package
+            .join("seen.txt")
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        fs::write(
+            package.join(".probatio.json"),
+            "{\"env\":{\"CARGO_TARGET_DIR\":\"/user/target\"}}\n",
+        )
+        .unwrap();
+        let script = format!(
+            "printf '%s|%s\\n' \"$CARGO_TARGET_DIR\" --target-dir='/user/x' >> '{seen}'; echo ok"
+        );
+        let envelope = run_with(
+            &package,
+            &patches,
+            &out,
+            &["--suite-command", &script, "--no-confirm"],
+        );
         assert!(envelope.ok, "{} {}", envelope.summary, envelope.next);
         let text = fs::read_to_string(package.join("seen.txt")).unwrap_or_default();
         // The first line is the baseline, which runs in the package as written.
-        assert!(text.lines().next().unwrap_or("").starts_with("/user/target|"), "{text}");
+        assert!(
+            text.lines()
+                .next()
+                .unwrap_or("")
+                .starts_with("/user/target|"),
+            "{text}"
+        );
         let mutant = text.lines().nth(1).unwrap_or("").replace('\\', "/");
         let (env_dir, flag) = mutant.split_once('|').unwrap_or_default();
         let slot = crate::slots::cache_root().join(crate::slots::key_for(&package));
         let slot = slot.display().to_string().replace('\\', "/");
-        assert!(env_dir.starts_with(&slot) && env_dir.ends_with("/b"), "{mutant} {slot}");
+        assert!(
+            env_dir.starts_with(&slot) && env_dir.ends_with("/b"),
+            "{mutant} {slot}"
+        );
         assert_eq!(flag, format!("--target-dir={env_dir}"), "{mutant}");
-        assert!(!text.lines().skip(1).any(|line| line.contains("/user/")), "{text}");
+        assert!(
+            !text.lines().skip(1).any(|line| line.contains("/user/")),
+            "{text}"
+        );
         let recorded = one_result(&out);
-        let command = recorded.get("command").and_then(Value::as_str).unwrap_or("");
-        assert!(!command.contains("/user/x") && command.contains("--target-dir="), "the result records the command as run: {command}");
+        let command = recorded
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(
+            !command.contains("/user/x") && command.contains("--target-dir="),
+            "the result records the command as run: {command}"
+        );
         let _ = fs::remove_dir_all(&package);
     }
 
@@ -3869,28 +5346,79 @@ mod tests {
         git_commit(&package, &["commit", "-q", "-m", "init"]);
         let patches = generate_into(&package);
         let suite = "test -f fixture.txt || exit 1; echo ok";
-        let refused = run_with(&package, &patches, &package.join("out1"), &["--suite-command", suite, "--no-confirm"]);
+        let refused = run_with(
+            &package,
+            &patches,
+            &package.join("out1"),
+            &["--suite-command", suite, "--no-confirm"],
+        );
         assert!(!refused.ok, "{}", refused.summary);
-        assert!(refused.summary.contains("fails in the mutant tree"), "{}", refused.summary);
+        assert!(
+            refused.summary.contains("fails in the mutant tree"),
+            "{}",
+            refused.summary
+        );
         assert!(refused.summary.contains("\"copy\""), "{}", refused.summary);
         assert_no_kill_count(&refused);
-        assert!(fs::read_dir(package.join("out1/results")).map(|mut entries| entries.next().is_none()).unwrap_or(true), "a result was written");
-        fs::write(package.join(".probatio.json"), "{\"copy\":[\"fixture.txt\"]}\n").unwrap();
-        let scored = run_with(&package, &patches, &package.join("out2"), &["--suite-command", suite, "--no-confirm"]);
+        assert!(
+            fs::read_dir(package.join("out1/results"))
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(true),
+            "a result was written"
+        );
+        fs::write(
+            package.join(".probatio.json"),
+            "{\"copy\":[\"fixture.txt\"]}\n",
+        )
+        .unwrap();
+        let scored = run_with(
+            &package,
+            &patches,
+            &package.join("out2"),
+            &["--suite-command", suite, "--no-confirm"],
+        );
         assert!(scored.ok, "{} {}", scored.summary, scored.next);
-        assert_eq!(parsed(&scored).get("counts").and_then(|counts| counts.get("survived")).and_then(Value::as_int), Some(1));
-        fs::write(package.join(".probatio.json"), "{\"copy\":[\"../outside\"]}\n").unwrap();
-        let bad = run_with(&package, &patches, &package.join("out3"), &["--suite-command", suite]);
-        assert!(!bad.ok && bad.summary.contains("must be a path inside the package"), "{}", bad.summary);
+        assert_eq!(
+            parsed(&scored)
+                .get("counts")
+                .and_then(|counts| counts.get("survived"))
+                .and_then(Value::as_int),
+            Some(1)
+        );
+        fs::write(
+            package.join(".probatio.json"),
+            "{\"copy\":[\"../outside\"]}\n",
+        )
+        .unwrap();
+        let bad = run_with(
+            &package,
+            &patches,
+            &package.join("out3"),
+            &["--suite-command", suite],
+        );
+        assert!(
+            !bad.ok && bad.summary.contains("must be a path inside the package"),
+            "{}",
+            bad.summary
+        );
         let _ = fs::remove_dir_all(&package);
     }
 
     #[test]
     fn a_target_dir_flag_is_pointed_at_the_slot() {
         let dir = Path::new("/c/slot/target");
-        assert_eq!(with_target_dir(r"cargo test --target-dir C:\x\t -p a", dir), "cargo test --target-dir '/c/slot/target' -p a");
-        assert_eq!(with_target_dir("cargo test --target-dir=\"a b\" && x", dir), "cargo test --target-dir='/c/slot/target' && x");
-        assert_eq!(with_target_dir("cargo test --target-directory x", dir), "cargo test --target-directory x");
+        assert_eq!(
+            with_target_dir(r"cargo test --target-dir C:\x\t -p a", dir),
+            "cargo test --target-dir '/c/slot/target' -p a"
+        );
+        assert_eq!(
+            with_target_dir("cargo test --target-dir=\"a b\" && x", dir),
+            "cargo test --target-dir='/c/slot/target' && x"
+        );
+        assert_eq!(
+            with_target_dir("cargo test --target-directory x", dir),
+            "cargo test --target-directory x"
+        );
         assert_eq!(with_target_dir("cargo test", dir), "cargo test");
     }
 
@@ -3900,14 +5428,24 @@ mod tests {
     fn node_modules_is_linked_into_a_copy_and_survives_its_removal() {
         let package = temp("nm-link");
         fs::create_dir_all(package.join("node_modules/dep")).unwrap();
-        fs::write(package.join("node_modules/dep/index.js"), "module.exports = 1;\n").unwrap();
+        fs::write(
+            package.join("node_modules/dep/index.js"),
+            "module.exports = 1;\n",
+        )
+        .unwrap();
         let dest = temp("nm-link-dest");
         link_node_modules(&package, &dest).unwrap();
-        assert_eq!(fs::read_to_string(dest.join("node_modules/dep/index.js")).unwrap(), "module.exports = 1;\n");
+        assert_eq!(
+            fs::read_to_string(dest.join("node_modules/dep/index.js")).unwrap(),
+            "module.exports = 1;\n"
+        );
         worktree::unlink_links(&dest);
         assert!(!dest.join("node_modules").exists());
         let _ = fs::remove_dir_all(&dest);
-        assert!(package.join("node_modules/dep/index.js").is_file(), "the package node_modules was deleted");
+        assert!(
+            package.join("node_modules/dep/index.js").is_file(),
+            "the package node_modules was deleted"
+        );
         let _ = fs::remove_dir_all(&package);
     }
 
@@ -3924,14 +5462,29 @@ mod tests {
             duration: Duration::from_millis(5),
             stdout: String::new(),
             stderr: "Python was not found; run without arguments to install from the Microsoft Store, or disable this shortcut from Settings > Apps > Advanced app settings > App execution aliases.\n".into(),
+            lock_wait: Duration::ZERO,
         };
         assert!(judge_python_baseline(&stub) == Baseline::MissingTool);
         let package = temp("red-tail");
         write_source(&package, one_and());
         let patches = generate_into(&package);
-        let envelope = run_with(&package, &patches, &package.join("out"), &["--suite-command", "echo first; echo ModuleNotFoundError: no module named gate >&2; exit 1"]);
+        let envelope = run_with(
+            &package,
+            &patches,
+            &package.join("out"),
+            &[
+                "--suite-command",
+                "echo first; echo ModuleNotFoundError: no module named gate >&2; exit 1",
+            ],
+        );
         assert_no_kill_count(&envelope);
-        assert!(envelope.next.contains("Last output: ModuleNotFoundError: no module named gate"), "{}", envelope.next);
+        assert!(
+            envelope
+                .next
+                .contains("Last output: ModuleNotFoundError: no module named gate"),
+            "{}",
+            envelope.next
+        );
         assert_eq!(output_tail("a\n\nb\nc\nd\n", ""), "b | c | d");
         assert!(output_tail("", &"x".repeat(900)).chars().count() <= 303);
         let _ = fs::remove_dir_all(&package);
@@ -3942,7 +5495,10 @@ mod tests {
     }
 
     fn one_result(out: &Path) -> Value {
-        let mut files = fs::read_dir(out.join("results")).unwrap().map(|entry| entry.unwrap().path()).collect::<Vec<_>>();
+        let mut files = fs::read_dir(out.join("results"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>();
         files.sort();
         assert_eq!(files.len(), 1, "{files:?}");
         json::parse(&fs::read_to_string(&files[0]).unwrap()).unwrap()
@@ -3959,15 +5515,26 @@ mod tests {
         let out = package.join("out");
         let envelope = run_with(&package, &patches, &out, &[]);
         assert!(envelope.ok, "{}", envelope.summary);
-        assert!(!envelope.render("").contains("killedBy"), "{}", envelope.render(""));
-        assert!(!envelope.summary.contains("test_zero"), "{}", envelope.summary);
+        assert!(
+            !envelope.render("").contains("killedBy"),
+            "{}",
+            envelope.render("")
+        );
+        assert!(
+            !envelope.summary.contains("test_zero"),
+            "{}",
+            envelope.summary
+        );
         let body = one_result(&out);
         assert_eq!(body.get("outcome").and_then(Value::as_str), Some("killed"));
         let names = match body.get("killedBy") {
             Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).collect::<Vec<_>>(),
             other => panic!("killedBy was {other:?}"),
         };
-        assert!(names.iter().any(|name| name.contains("test_zero")), "{names:?}");
+        assert!(
+            names.iter().any(|name| name.contains("test_zero")),
+            "{names:?}"
+        );
         let _ = fs::remove_dir_all(&package);
     }
 
@@ -3980,24 +5547,44 @@ mod tests {
         let out = package.join("out");
         let envelope = run_with(&package, &patches, &out, &[]);
         assert!(envelope.ok, "{}", envelope.summary);
-        assert!(envelope.summary.contains("did not build"), "{}", envelope.summary);
-        assert_eq!(one_result(&out).get("outcome").and_then(Value::as_str), Some("unviable"));
+        assert!(
+            envelope.summary.contains("did not build"),
+            "{}",
+            envelope.summary
+        );
+        assert_eq!(
+            one_result(&out).get("outcome").and_then(Value::as_str),
+            Some("unviable")
+        );
 
         let value_patches = hand_mutant(&package, "return n > 0", "raise ValueError(\"boom\")");
         let value_out = package.join("value");
         let value = run_with(&package, &value_patches, &value_out, &[]);
         assert!(value.ok, "{}", value.summary);
-        assert_eq!(one_result(&value_out).get("outcome").and_then(Value::as_str), Some("killed"));
+        assert_eq!(
+            one_result(&value_out)
+                .get("outcome")
+                .and_then(Value::as_str),
+            Some("killed")
+        );
 
         let shell_out = package.join("shell");
         let shell = run_with(
             &package,
             &value_patches,
             &shell_out,
-            &["--suite-command", &format!("{} -m unittest tests.test_gate", shell_python())],
+            &[
+                "--suite-command",
+                &format!("{} -m unittest tests.test_gate", shell_python()),
+            ],
         );
         assert!(shell.ok, "{}", shell.summary);
-        assert_eq!(one_result(&shell_out).get("outcome").and_then(Value::as_str), Some("unviable"));
+        assert_eq!(
+            one_result(&shell_out)
+                .get("outcome")
+                .and_then(Value::as_str),
+            Some("unviable")
+        );
         let _ = fs::remove_dir_all(&package);
     }
 
@@ -4019,7 +5606,10 @@ mod tests {
             "    def test_high(self):\n        self.assertTrue(gate.gate(100))\n    def test_low(self):\n        self.assertFalse(gate.gate(-1))\n    def test_limit(self):\n        self.assertTrue(gate.LIMIT)\n",
         );
         let patches = generate_into(&package);
-        let count = match json::parse(&fs::read_to_string(patches.join("mutants.json")).unwrap()).unwrap().get("mutants") {
+        let count = match json::parse(&fs::read_to_string(patches.join("mutants.json")).unwrap())
+            .unwrap()
+            .get("mutants")
+        {
             Some(Value::Array(items)) => items.len(),
             other => panic!("mutants was {other:?}"),
         };
@@ -4032,25 +5622,48 @@ mod tests {
         let text = fs::read_to_string(package.join("src/gate.py")).unwrap();
         let line_of = |needle: &str| decide::line_at(&text, text.find(needle).unwrap());
         let map = load_map_file(&out.join("lines.json"));
-        assert!(matches!(map.line_hit("src/gate.py", line_of("LIMIT")), decide::LineHit::Listed(names) if names.is_empty()));
+        assert!(
+            matches!(map.line_hit("src/gate.py", line_of("LIMIT")), decide::LineHit::Listed(names) if names.is_empty())
+        );
         let gate_names = map.names_for("src/gate.py", line_of("return n > 0"));
-        assert!(gate_names.iter().any(|name| name.ends_with("GateTests.test_high")), "{gate_names:?}");
-        assert!(!gate_names.iter().any(|name| name.ends_with("test_limit")), "{gate_names:?}");
-        assert!(matches!(map.line_hit("src/gate.py", line_of("return n < 0")), decide::LineHit::Dark));
+        assert!(
+            gate_names
+                .iter()
+                .any(|name| name.ends_with("GateTests.test_high")),
+            "{gate_names:?}"
+        );
+        assert!(
+            !gate_names.iter().any(|name| name.ends_with("test_limit")),
+            "{gate_names:?}"
+        );
+        assert!(matches!(
+            map.line_hit("src/gate.py", line_of("return n < 0")),
+            decide::LineHit::Dark
+        ));
         let mut saw = (false, false, false);
         for entry in fs::read_dir(out.join("results")).unwrap() {
             let body = json::parse(&fs::read_to_string(entry.unwrap().path()).unwrap()).unwrap();
             let line = body.get("line").and_then(Value::as_int).unwrap_or(0) as usize;
-            let command = body.get("command").and_then(Value::as_str).unwrap_or("").to_string();
+            let command = body
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
             let outcome = body.get("outcome").and_then(Value::as_str).unwrap_or("");
             if line == line_of("LIMIT") {
-                assert!(!command.contains("GateTests"), "a module line runs the whole suite: {command}");
+                assert!(
+                    !command.contains("GateTests"),
+                    "a module line runs the whole suite: {command}"
+                );
                 saw.0 = true;
             } else if line == line_of("return n < 0") {
                 assert_eq!(outcome, "no coverage");
                 saw.1 = true;
             } else {
-                assert!(command.contains("GateTests.test_") && !command.contains("test_limit"), "{command}");
+                assert!(
+                    command.contains("GateTests.test_") && !command.contains("test_limit"),
+                    "{command}"
+                );
                 saw.2 = true;
             }
         }
@@ -4070,7 +5683,8 @@ mod tests {
         let out = package.join("out");
         let envelope = run_with(&package, &patches, &out, &[]);
         assert!(envelope.ok, "{}", envelope.summary);
-        let listed = json::parse(&fs::read_to_string(patches.join("mutants.json")).unwrap()).unwrap();
+        let listed =
+            json::parse(&fs::read_to_string(patches.join("mutants.json")).unwrap()).unwrap();
         let items = match listed.get("mutants") {
             Some(Value::Array(items)) => items.clone(),
             other => panic!("mutants was {other:?}"),
@@ -4081,17 +5695,30 @@ mod tests {
             let id = item.get("id").and_then(Value::as_str).unwrap();
             let start = item.get("start").and_then(Value::as_int).unwrap() as usize;
             let line = decide::line_at(&text, start);
-            let body = json::parse(&fs::read_to_string(out.join("results").join(format!("{id}.json"))).unwrap()).unwrap();
+            let body = json::parse(
+                &fs::read_to_string(out.join("results").join(format!("{id}.json"))).unwrap(),
+            )
+            .unwrap();
             let command = body.get("command").and_then(Value::as_str).unwrap_or("");
             // The baseline traced each test: a mutant runs only the test that ran its line.
             if line == low_line {
-                assert!(command.contains("GateTests.test_low") && !command.contains("test_high"), "{command}");
+                assert!(
+                    command.contains("GateTests.test_low") && !command.contains("test_high"),
+                    "{command}"
+                );
                 saw_low = true;
             } else if line == high_line {
-                assert!(command.contains("GateTests.test_high") && !command.contains("test_low"), "{command}");
+                assert!(
+                    command.contains("GateTests.test_high") && !command.contains("test_low"),
+                    "{command}"
+                );
                 saw_high = true;
             }
-            assert_eq!(body.get("outcome").and_then(Value::as_str), Some("killed"), "{body:?}");
+            assert_eq!(
+                body.get("outcome").and_then(Value::as_str),
+                Some("killed"),
+                "{body:?}"
+            );
         }
         assert!(saw_low && saw_high);
 
@@ -4108,13 +5735,21 @@ mod tests {
             &package,
             &patches,
             &caller_out,
-            &["--suite-command", "python3 -m unittest discover", "--line-map", &caller.display().to_string()],
+            &[
+                "--suite-command",
+                "python3 -m unittest discover",
+                "--line-map",
+                &caller.display().to_string(),
+            ],
         );
         assert!(kept.ok, "{}", kept.summary);
         assert!(!caller_out.join("lines.json").exists());
         for entry in fs::read_dir(caller_out.join("results")).unwrap() {
             let body = json::parse(&fs::read_to_string(entry.unwrap().path()).unwrap()).unwrap();
-            assert_eq!(body.get("outcome").and_then(Value::as_str), Some("no coverage"));
+            assert_eq!(
+                body.get("outcome").and_then(Value::as_str),
+                Some("no coverage")
+            );
         }
 
         let named = package.join("named.json");
@@ -4127,22 +5762,38 @@ mod tests {
             &package,
             &patches,
             &package.join("refused"),
-            &["--suite-command", "python3 -m unittest discover", "--line-map", &named.display().to_string()],
+            &[
+                "--suite-command",
+                "python3 -m unittest discover",
+                "--line-map",
+                &named.display().to_string(),
+            ],
         );
         assert_no_kill_count(&refused);
-        assert!(refused.summary.contains("no {{tests}} token") || refused.summary.contains("no {tests} token"), "{}", refused.summary);
+        assert!(
+            refused.summary.contains("no {{tests}} token")
+                || refused.summary.contains("no {tests} token"),
+            "{}",
+            refused.summary
+        );
         let _ = fs::remove_dir_all(&package);
     }
 
     #[test]
     fn pytest_coverage_writes_a_line_map_when_the_module_imports() {
-        let pytest = Command::new(bare_python("python3")).args(["-c", "import pytest, coverage"]).status();
+        let pytest = Command::new(bare_python("python3"))
+            .args(["-c", "import pytest, coverage"])
+            .status();
         if !pytest.map(|status| status.success()).unwrap_or(false) {
             return;
         }
         let package = temp("py-cov");
         fs::write(package.join("pytest.ini"), "[pytest]\n").unwrap();
-        fs::write(package.join("src/gate.py"), "def gate(n):\n    return n > 0\n").unwrap();
+        fs::write(
+            package.join("src/gate.py"),
+            "def gate(n):\n    return n > 0\n",
+        )
+        .unwrap();
         fs::create_dir_all(package.join("tests")).unwrap();
         fs::write(
             package.join("tests/test_gate.py"),
@@ -4155,7 +5806,10 @@ mod tests {
         assert!(envelope.ok, "{}", envelope.summary);
         assert!(out.join("lines.json").is_file());
         let body = one_result(&out);
-        assert_ne!(body.get("outcome").and_then(Value::as_str), Some("no coverage"));
+        assert_ne!(
+            body.get("outcome").and_then(Value::as_str),
+            Some("no coverage")
+        );
         let command = body.get("command").and_then(Value::as_str).unwrap_or("");
         assert!(command.contains("test_"), "{command}");
         let _ = fs::remove_dir_all(&package);
@@ -4164,7 +5818,11 @@ mod tests {
     #[test]
     fn a_tests_folder_without_init_kills_a_comparison() {
         let package = temp("py-widget");
-        fs::write(package.join("src/widget.py"), "def gate(n):\n    return n > 0\n").unwrap();
+        fs::write(
+            package.join("src/widget.py"),
+            "def gate(n):\n    return n > 0\n",
+        )
+        .unwrap();
         fs::create_dir_all(package.join("tests")).unwrap();
         fs::write(
             package.join("tests/test_widget.py"),
@@ -4176,7 +5834,10 @@ mod tests {
         let out = package.join("out");
         let envelope = run_with(&package, &patches, &out, &[]);
         assert!(envelope.ok, "{}", envelope.summary);
-        assert_eq!(one_result(&out).get("outcome").and_then(Value::as_str), Some("killed"));
+        assert_eq!(
+            one_result(&out).get("outcome").and_then(Value::as_str),
+            Some("killed")
+        );
         let _ = fs::remove_dir_all(&package);
     }
 
@@ -4186,7 +5847,8 @@ mod tests {
         let source = many_ands(2);
         write_source(&package, &source);
         let patches = generate_into(&package);
-        let listed = json::parse(&fs::read_to_string(patches.join("mutants.json")).unwrap()).unwrap();
+        let listed =
+            json::parse(&fs::read_to_string(patches.join("mutants.json")).unwrap()).unwrap();
         let items = match listed.get("mutants") {
             Some(Value::Array(items)) => items.clone(),
             other => panic!("mutants was {other:?}"),
@@ -4201,7 +5863,9 @@ mod tests {
         assert!(lines.len() >= 2, "{lines:?}");
         let dark = lines[0];
         let hit = lines[1];
-        let profile = format!("mode: set\nsrc/A.java:{dark}.1,{dark}.8 1 0\nsrc/A.java:{hit}.1,{hit}.8 1 1\n");
+        let profile = format!(
+            "mode: set\nsrc/A.java:{dark}.1,{dark}.8 1 0\nsrc/A.java:{hit}.1,{hit}.8 1 1\n"
+        );
         let map = package.join("cover.out");
         fs::write(&map, profile).unwrap();
         let out = package.join("out");
@@ -4209,7 +5873,12 @@ mod tests {
             &package,
             &patches,
             &out,
-            &["--suite-command", "echo ok", "--line-map", &map.display().to_string()],
+            &[
+                "--suite-command",
+                "echo ok",
+                "--line-map",
+                &map.display().to_string(),
+            ],
         );
         assert!(envelope.ok, "{}", envelope.summary);
         assert!(envelope.next.contains("error:"), "{}", envelope.next);
@@ -4219,9 +5888,15 @@ mod tests {
             let id = item.get("id").and_then(Value::as_str).unwrap();
             let start = item.get("start").and_then(Value::as_int).unwrap() as usize;
             let line = decide::line_at(&source, start);
-            let body = json::parse(&fs::read_to_string(out.join("results").join(format!("{id}.json"))).unwrap()).unwrap();
+            let body = json::parse(
+                &fs::read_to_string(out.join("results").join(format!("{id}.json"))).unwrap(),
+            )
+            .unwrap();
             if line == dark {
-                assert_eq!(body.get("outcome").and_then(Value::as_str), Some("no coverage"));
+                assert_eq!(
+                    body.get("outcome").and_then(Value::as_str),
+                    Some("no coverage")
+                );
                 assert!(body.get("command").is_none(), "{body:?}");
                 saw_dark = true;
             }
@@ -4240,7 +5915,8 @@ mod tests {
         let source = many_ands(2);
         write_source(&package, &source);
         let patches = generate_into(&package);
-        let listed = json::parse(&fs::read_to_string(patches.join("mutants.json")).unwrap()).unwrap();
+        let listed =
+            json::parse(&fs::read_to_string(patches.join("mutants.json")).unwrap()).unwrap();
         let items = match listed.get("mutants") {
             Some(Value::Array(items)) => items.clone(),
             other => panic!("mutants was {other:?}"),
@@ -4256,7 +5932,9 @@ mod tests {
         let map = package.join("map.json");
         fs::write(
             &map,
-            format!(r#"{{"files":{{"src/A.java":[{{"start":{covered},"end":{covered},"tests":[]}}]}}}}"#),
+            format!(
+                r#"{{"files":{{"src/A.java":[{{"start":{covered},"end":{covered},"tests":[]}}]}}}}"#
+            ),
         )
         .unwrap();
         let out = package.join("out");
@@ -4264,7 +5942,12 @@ mod tests {
             &package,
             &patches,
             &out,
-            &["--suite-command", "echo ok", "--line-map", &map.display().to_string()],
+            &[
+                "--suite-command",
+                "echo ok",
+                "--line-map",
+                &map.display().to_string(),
+            ],
         );
         assert!(envelope.ok, "{}", envelope.summary);
         let mut ran = 0usize;
@@ -4273,12 +5956,18 @@ mod tests {
             let id = item.get("id").and_then(Value::as_str).unwrap();
             let start = item.get("start").and_then(Value::as_int).unwrap() as usize;
             let line = decide::line_at(&source, start);
-            let body = json::parse(&fs::read_to_string(out.join("results").join(format!("{id}.json"))).unwrap()).unwrap();
+            let body = json::parse(
+                &fs::read_to_string(out.join("results").join(format!("{id}.json"))).unwrap(),
+            )
+            .unwrap();
             if line == covered {
                 assert_eq!(body.get("command").and_then(Value::as_str), Some("echo ok"));
                 ran += 1;
             } else {
-                assert_eq!(body.get("outcome").and_then(Value::as_str), Some("no coverage"));
+                assert_eq!(
+                    body.get("outcome").and_then(Value::as_str),
+                    Some("no coverage")
+                );
                 assert!(body.get("command").is_none(), "{body:?}");
                 dark += 1;
             }
@@ -4290,13 +5979,19 @@ mod tests {
     #[test]
     fn a_pom_without_jacoco_does_not_create_lines_json() {
         let package = temp("pom");
-        fs::write(package.join("pom.xml"), "<project><build></build></project>\n").unwrap();
+        fs::write(
+            package.join("pom.xml"),
+            "<project><build></build></project>\n",
+        )
+        .unwrap();
         fs::create_dir_all(package.join("target/site/jacoco")).unwrap();
         fs::write(package.join("target/site/jacoco/jacoco.xml"), "<report/>\n").unwrap();
         let out = package.join("out");
         fs::create_dir_all(&out).unwrap();
         let collected = collect_java(&package, &out);
-        assert!(matches!(collected, Collect::Empty(note) if note.contains("did not write a coverage report")));
+        assert!(
+            matches!(collected, Collect::Empty(note) if note.contains("did not write a coverage report"))
+        );
         assert!(!out.join("lines.json").exists());
         let _ = fs::remove_dir_all(&package);
     }
@@ -4320,7 +6015,11 @@ mod tests {
             return;
         }
         let package = temp("llvm");
-        fs::write(package.join("Cargo.toml"), "[package]\nname = \"t\"\nversion = \"0.0.0\"\n").unwrap();
+        fs::write(
+            package.join("Cargo.toml"),
+            "[package]\nname = \"t\"\nversion = \"0.0.0\"\n",
+        )
+        .unwrap();
         let out = package.join("out");
         fs::create_dir_all(&out).unwrap();
         let collected = collect_rust(&package, &out, Duration::from_secs(1));
@@ -4344,7 +6043,12 @@ mod tests {
     }
 
     fn git(repo: &Path, args: &[&str]) {
-        let status = Command::new("git").arg("-C").arg(repo).args(args).status().unwrap();
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .status()
+            .unwrap();
         assert!(status.success());
     }
 
@@ -4411,7 +6115,10 @@ mod tests {
         assert!(envelope.ok, "{}", envelope.summary);
         let body = one_result(&out);
         assert_eq!(body.get("outcome").and_then(Value::as_str), Some("killed"));
-        assert_eq!(body.get("direction").and_then(Value::as_str), Some("reverse"));
+        assert_eq!(
+            body.get("direction").and_then(Value::as_str),
+            Some("reverse")
+        );
         let _ = fs::remove_dir_all(&package);
     }
 
@@ -4420,12 +6127,20 @@ mod tests {
         let package = temp("history");
         let patches = js_mutant(&package, "return a && b;\n", "&&", "||");
         let first = package.join("first");
-        let envelope = run_with(&package, &patches, &first, &["--suite-command", "echo ok", "--no-confirm"]);
+        let envelope = run_with(
+            &package,
+            &patches,
+            &first,
+            &["--suite-command", "echo ok", "--no-confirm"],
+        );
         assert!(envelope.ok, "{}", envelope.summary);
         assert!(first.join("history.json").is_file());
-        let mut history = json::parse(&fs::read_to_string(first.join("history.json")).unwrap()).unwrap();
+        let mut history =
+            json::parse(&fs::read_to_string(first.join("history.json")).unwrap()).unwrap();
         if let Value::Object(entries) = &mut history {
-            if let Some((_, Value::Array(items))) = entries.iter_mut().find(|(key, _)| key == "entries") {
+            if let Some((_, Value::Array(items))) =
+                entries.iter_mut().find(|(key, _)| key == "entries")
+            {
                 if let Some(Value::Object(row)) = items.first_mut() {
                     if let Some((_, outcome)) = row.iter_mut().find(|(key, _)| key == "outcome") {
                         *outcome = Value::String("killed".into());
@@ -4439,7 +6154,13 @@ mod tests {
             &package,
             &patches,
             &second,
-            &["--suite-command", "echo ok", "--no-confirm", "--history", &first.display().to_string()],
+            &[
+                "--suite-command",
+                "echo ok",
+                "--no-confirm",
+                "--history",
+                &first.display().to_string(),
+            ],
         );
         assert!(again.ok, "{}", again.summary);
         let body = one_result(&second);
@@ -4469,7 +6190,11 @@ mod tests {
             ),
         )
         .unwrap();
-        fs::write(package.join("names.txt"), "tests/test_calc.py\ntests/test_other.py\n").unwrap();
+        fs::write(
+            package.join("names.txt"),
+            "tests/test_calc.py\ntests/test_other.py\n",
+        )
+        .unwrap();
         let out = package.join("out");
         let envelope = run_with(
             &package,
@@ -4496,22 +6221,53 @@ mod tests {
     fn a_failing_build_stops_the_baseline_and_a_mutant_that_no_longer_builds_is_unviable() {
         let package = temp("build");
         let patches = js_mutant(&package, "MARK\n", "MARK", "GONE");
-        fs::write(package.join("build.sh"), "#!/bin/sh\ncase \"$(cat src/a.js)\" in *MARK*) exit 0 ;; *) exit 1 ;; esac\n").unwrap();
+        fs::write(
+            package.join("build.sh"),
+            "#!/bin/sh\ncase \"$(cat src/a.js)\" in *MARK*) exit 0 ;; *) exit 1 ;; esac\n",
+        )
+        .unwrap();
         let failed = package.join("failed");
-        let stopped = run_with(&package, &patches, &failed, &["--suite-command", "echo ok", "--build", "false", "--no-confirm"]);
+        let stopped = run_with(
+            &package,
+            &patches,
+            &failed,
+            &[
+                "--suite-command",
+                "echo ok",
+                "--build",
+                "false",
+                "--no-confirm",
+            ],
+        );
         assert!(!stopped.ok, "{}", stopped.summary);
-        assert!(stopped.summary.contains("baseline build failed"), "{}", stopped.summary);
-        assert!(fs::read_dir(failed.join("results")).is_err() || fs::read_dir(failed.join("results")).unwrap().count() == 0);
+        assert!(
+            stopped.summary.contains("baseline build failed"),
+            "{}",
+            stopped.summary
+        );
+        assert!(
+            fs::read_dir(failed.join("results")).is_err()
+                || fs::read_dir(failed.join("results")).unwrap().count() == 0
+        );
         let out = package.join("out");
         let envelope = run_with(
             &package,
             &patches,
             &out,
-            &["--suite-command", "echo ok", "--build", "sh build.sh", "--no-confirm"],
+            &[
+                "--suite-command",
+                "echo ok",
+                "--build",
+                "sh build.sh",
+                "--no-confirm",
+            ],
         );
         assert!(envelope.ok, "{}", envelope.summary);
         let body = one_result(&out);
-        assert_eq!(body.get("outcome").and_then(Value::as_str), Some("unviable"));
+        assert_eq!(
+            body.get("outcome").and_then(Value::as_str),
+            Some("unviable")
+        );
         assert_eq!(body.get("cause").and_then(Value::as_str), Some("build"));
         let _ = fs::remove_dir_all(&package);
     }
@@ -4520,7 +6276,9 @@ mod tests {
 
     #[test]
     fn unset_removes_the_named_variable_before_the_suite() {
-        let _guard = UNSET_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        let _guard = UNSET_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         std::env::set_var("PROBATIO_UNSET_PROBE", "1");
         let package = temp("unset");
         let patches = js_mutant(&package, "return 1;\n", "1", "0");
@@ -4529,11 +6287,20 @@ mod tests {
             &package,
             &patches,
             &out,
-            &["--suite-command", "test -z \"$PROBATIO_UNSET_PROBE\" && echo ok", "--unset", "PROBATIO_UNSET_PROBE", "--no-confirm"],
+            &[
+                "--suite-command",
+                "test -z \"$PROBATIO_UNSET_PROBE\" && echo ok",
+                "--unset",
+                "PROBATIO_UNSET_PROBE",
+                "--no-confirm",
+            ],
         );
         std::env::remove_var("PROBATIO_UNSET_PROBE");
         assert!(envelope.ok, "{}", envelope.summary);
-        assert_eq!(one_result(&out).get("outcome").and_then(Value::as_str), Some("survived"));
+        assert_eq!(
+            one_result(&out).get("outcome").and_then(Value::as_str),
+            Some("survived")
+        );
         let _ = fs::remove_dir_all(&package);
     }
 
@@ -4542,12 +6309,35 @@ mod tests {
         let package = temp("agent");
         let patches = js_mutant(&package, "return 1;\n", "1", "0");
         let out = package.join("out");
-        let envelope = run_with(&package, &patches, &out, &["--suite-command", "echo ok", "--agent", "ada", "--no-confirm"]);
+        let envelope = run_with(
+            &package,
+            &patches,
+            &out,
+            &[
+                "--suite-command",
+                "echo ok",
+                "--agent",
+                "ada",
+                "--no-confirm",
+            ],
+        );
         assert!(envelope.ok, "{}", envelope.summary);
-        assert_eq!(one_result(&out).get("agent").and_then(Value::as_str), Some("ada"));
-        let refused = run_with(&package, &patches, &package.join("bad"), &["--suite-command", "echo ok", "--direction", "sideways"]);
+        assert_eq!(
+            one_result(&out).get("agent").and_then(Value::as_str),
+            Some("ada")
+        );
+        let refused = run_with(
+            &package,
+            &patches,
+            &package.join("bad"),
+            &["--suite-command", "echo ok", "--direction", "sideways"],
+        );
         assert!(!refused.ok, "{}", refused.summary);
-        assert!(refused.summary.contains("--direction"), "{}", refused.summary);
+        assert!(
+            refused.summary.contains("--direction"),
+            "{}",
+            refused.summary
+        );
         let _ = fs::remove_dir_all(&package);
     }
 
@@ -4568,7 +6358,11 @@ mod tests {
             "missing".into(),
         ]));
         assert!(!missing.ok, "{}", missing.summary);
-        assert!(missing.summary.contains("no tests in missing"), "{}", missing.summary);
+        assert!(
+            missing.summary.contains("no tests in missing"),
+            "{}",
+            missing.summary
+        );
         let repo = package.join("not-a-repo");
         fs::create_dir_all(&repo).unwrap();
         let patches = js_mutant(&package, "return 1;\n", "1", "0");
@@ -4576,16 +6370,30 @@ mod tests {
             &package,
             &patches,
             &package.join("repo-out"),
-            &["--suite-command", "echo ok", "--repo", &repo.display().to_string()],
+            &[
+                "--suite-command",
+                "echo ok",
+                "--repo",
+                &repo.display().to_string(),
+            ],
         );
         assert!(!bad_repo.ok, "{}", bad_repo.summary);
         assert!(bad_repo.summary.contains("git"), "{}", bad_repo.summary);
         git(&package, &["init"]);
         git_commit(&package, &["add", "."]);
         git_commit(&package, &["commit", "-m", "base"]);
-        let bad_commit = run_with(&package, &patches, &package.join("commit-out"), &["--suite-command", "echo ok", "--commit", "deadbeef"]);
+        let bad_commit = run_with(
+            &package,
+            &patches,
+            &package.join("commit-out"),
+            &["--suite-command", "echo ok", "--commit", "deadbeef"],
+        );
         assert!(!bad_commit.ok, "{}", bad_commit.summary);
-        assert!(bad_commit.summary.contains("does not resolve"), "{}", bad_commit.summary);
+        assert!(
+            bad_commit.summary.contains("does not resolve"),
+            "{}",
+            bad_commit.summary
+        );
         let _ = fs::remove_dir_all(&package);
     }
 
@@ -4606,9 +6414,24 @@ mod tests {
         }
         let patches = package.join("patches");
         fs::create_dir_all(&patches).unwrap();
-        fs::write(patches.join("mutants.json"), format!("{{\"mutants\":[{}]}}\n", rows.join(","))).unwrap();
+        fs::write(
+            patches.join("mutants.json"),
+            format!("{{\"mutants\":[{}]}}\n", rows.join(",")),
+        )
+        .unwrap();
         let out = package.join("out");
-        let envelope = run_with(&package, &patches, &out, &["--suite-command", "echo ok", "--max-minutes", "0", "--no-confirm"]);
+        let envelope = run_with(
+            &package,
+            &patches,
+            &out,
+            &[
+                "--suite-command",
+                "echo ok",
+                "--max-minutes",
+                "0",
+                "--no-confirm",
+            ],
+        );
         assert!(envelope.ok, "{}", envelope.summary);
         assert_eq!(fs::read_dir(out.join("results")).unwrap().count(), 1);
         let waiting = fs::read_to_string(out.join("not-started.txt")).unwrap();
@@ -4620,47 +6443,85 @@ mod tests {
     fn a_test_line_names_the_shell_failure_and_a_bad_pattern_is_refused() {
         let package = temp("script-line");
         let patches = js_mutant(&package, "return 1;\n", "1", "0");
-        fs::write(package.join(".probatio.json"), "{\"testLine\":\"^Testing .+$\"}\n").unwrap();
+        fs::write(
+            package.join(".probatio.json"),
+            "{\"testLine\":\"^Testing .+$\"}\n",
+        )
+        .unwrap();
         fs::write(
             package.join("suite.sh"),
             "#!/bin/sh\ntext=$(cat src/a.js)\ncase \"$text\" in\n*1*) printf '%s\\n' 'Testing one' ;;\n*) printf '%s\\n%s\\n' 'Testing one' 'Testing two'; exit 1 ;;\nesac\n",
         )
         .unwrap();
         let out = package.join("out");
-        let envelope = run_with(&package, &patches, &out, &["--suite-command", "sh suite.sh", "--no-confirm"]);
+        let envelope = run_with(
+            &package,
+            &patches,
+            &out,
+            &["--suite-command", "sh suite.sh", "--no-confirm"],
+        );
         assert!(envelope.ok, "{}", envelope.summary);
         let body = one_result(&out);
-        assert_eq!(body.get("outcome").and_then(Value::as_str), Some("killed"), "{body:?}");
+        assert_eq!(
+            body.get("outcome").and_then(Value::as_str),
+            Some("killed"),
+            "{body:?}"
+        );
         let killed = match body.get("killedBy") {
             Some(Value::Array(items)) => items.first().and_then(Value::as_str),
             _ => None,
         };
         assert_eq!(killed, Some("Testing two"));
         fs::write(package.join(".probatio.json"), "{\"testLine\":\"([\"}\n").unwrap();
-        let refused = run_with(&package, &patches, &package.join("bad"), &["--suite-command", "echo ok"]);
+        let refused = run_with(
+            &package,
+            &patches,
+            &package.join("bad"),
+            &["--suite-command", "echo ok"],
+        );
         assert!(!refused.ok, "{}", refused.summary);
-        assert!(refused.summary.contains(".probatio.json testLine"), "{}", refused.summary);
+        assert!(
+            refused.summary.contains(".probatio.json testLine"),
+            "{}",
+            refused.summary
+        );
         let _ = fs::remove_dir_all(&package);
     }
 
     #[test]
     fn node_commands_carry_concurrency_and_the_test_timeout() {
-        let command = node_test_command(Path::new("rep.mjs"), &["adds".into()], &["test/a.test.js".into()], 3, 60_000);
+        let command = node_test_command(
+            Path::new("rep.mjs"),
+            &["adds".into()],
+            &["test/a.test.js".into()],
+            3,
+            60_000,
+        );
         assert!(command.contains("--test-concurrency=3"), "{command}");
         assert!(command.contains("--test-timeout=60000"), "{command}");
         assert!(command.contains("test/a.test.js"), "{command}");
-        assert_eq!(with_concurrency(&command, 1).matches("--test-concurrency=1").count(), 1);
+        assert_eq!(
+            with_concurrency(&command, 1)
+                .matches("--test-concurrency=1")
+                .count(),
+            1
+        );
     }
 
     /// Windows node refused `--test-reporter='C:\...'`, every mutant exited 7, and each exit was
     /// counted as a kill. The reporter is a `file:` URL there, and a run with no report is an error.
     #[test]
     fn a_node_mutant_runs_the_reporter_and_a_missing_report_is_not_a_kill() {
-        let reporter = std::env::temp_dir().join("probatio dir").join("fail-reporter.mjs");
+        let reporter = std::env::temp_dir()
+            .join("probatio dir")
+            .join("fail-reporter.mjs");
         let command = node_test_command(&reporter, &[], &[], 1, 60_000);
         if cfg!(windows) {
             assert!(command.contains("--test-reporter='file:///"), "{command}");
-            assert!(command.contains("probatio%20dir/fail-reporter.mjs'"), "{command}");
+            assert!(
+                command.contains("probatio%20dir/fail-reporter.mjs'"),
+                "{command}"
+            );
         }
         let crashed = TimedRun {
             spawned: true,
@@ -4669,6 +6530,7 @@ mod tests {
             duration: Duration::from_millis(100),
             stdout: String::new(),
             stderr: "Error [ERR_UNSUPPORTED_ESM_URL_SCHEME]".into(),
+            lock_wait: Duration::ZERO,
         };
         assert!(score_timed(&crashed, true).kind == Verdict::Error);
         if Command::new("node").arg("--version").output().is_err() {
@@ -4676,7 +6538,11 @@ mod tests {
         }
         let package = temp("node-reporter");
         fs::create_dir_all(package.join("test")).unwrap();
-        fs::write(package.join("src/calc.js"), "export function both(a, b) { return a && b; }\n").unwrap();
+        fs::write(
+            package.join("src/calc.js"),
+            "export function both(a, b) { return a && b; }\n",
+        )
+        .unwrap();
         fs::write(package.join("package.json"), "{\"type\":\"module\"}\n").unwrap();
         fs::write(
             package.join("test/calc.test.js"),
@@ -4685,10 +6551,19 @@ mod tests {
         .unwrap();
         let patches = generate_into(&package);
         let out = package.join("out");
-        let envelope = run_with(&package, &patches, &out, &["--suite-command", "node --test", "--no-confirm"]);
+        let envelope = run_with(
+            &package,
+            &patches,
+            &out,
+            &["--suite-command", "node --test", "--no-confirm"],
+        );
         assert!(envelope.ok, "{}", envelope.summary);
         let body = one_result(&out);
-        assert_eq!(body.get("outcome").and_then(Value::as_str), Some("killed"), "{body:?}");
+        assert_eq!(
+            body.get("outcome").and_then(Value::as_str),
+            Some("killed"),
+            "{body:?}"
+        );
         let names = json::stringify_compact(body.get("killedBy").unwrap_or(&Value::Null));
         assert_eq!(names, r#"["test/calc.test.js::both"]"#);
         let _ = fs::remove_dir_all(&package);

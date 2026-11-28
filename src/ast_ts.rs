@@ -44,8 +44,12 @@ pub fn points(file: &str, text: &str) -> Vec<Mutant> {
             if let Some(span) = condition_before(&tokens, index, text) {
                 push(&mut found, file, text, span.0, span.1, "negate-ternary");
             }
-        } else if tokens[index].kind == Kind::Punct && word == "!" && is_prefix_not(&tokens, index) {
-            let end = tokens.get(index + 1).map(|tok| tok.start).unwrap_or(tokens[index].end);
+        } else if tokens[index].kind == Kind::Punct && word == "!" && is_prefix_not(&tokens, index)
+        {
+            let end = tokens
+                .get(index + 1)
+                .map(|tok| tok.start)
+                .unwrap_or(tokens[index].end);
             if end > tokens[index].start {
                 push(&mut found, file, text, tokens[index].start, end, "drop-not");
             }
@@ -61,7 +65,11 @@ fn is_script(file: &str) -> bool {
 }
 
 fn push(found: &mut Vec<Mutant>, file: &str, text: &str, start: usize, end: usize, op: &str) {
-    if start >= end || end > text.len() || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+    if start >= end
+        || end > text.len()
+        || !text.is_char_boundary(start)
+        || !text.is_char_boundary(end)
+    {
         return;
     }
     let original = &text[start..end];
@@ -101,7 +109,10 @@ fn is_prefix_not(tokens: &[Tok], index: usize) -> bool {
 
 fn is_operand_end(tok: &Tok) -> bool {
     matches!(tok.kind, Kind::Ident | Kind::Num | Kind::Str)
-        || matches!(tok.text.as_str(), ")" | "]" | "++" | "--" | "this" | "true" | "false" | "null" | "undefined")
+        || matches!(
+            tok.text.as_str(),
+            ")" | "]" | "++" | "--" | "this" | "true" | "false" | "null" | "undefined"
+        )
 }
 
 fn paren_inner(tokens: &[Tok], open_at: usize, text: &str) -> Option<(usize, usize)> {
@@ -204,7 +215,10 @@ fn expression_start(tokens: &[Tok], mut end: usize) -> Option<usize> {
 }
 
 fn is_prefix_op(tok: &Tok) -> bool {
-    matches!(tok.text.as_str(), "!" | "~" | "+" | "-" | "++" | "--" | "typeof" | "void" | "await" | "delete" | "new")
+    matches!(
+        tok.text.as_str(),
+        "!" | "~" | "+" | "-" | "++" | "--" | "typeof" | "void" | "await" | "delete" | "new"
+    )
 }
 
 fn is_binary(tok: &Tok) -> bool {
@@ -264,7 +278,11 @@ fn trimmed(text: &str, start: usize, end: usize) -> Option<(usize, usize)> {
     let trail = slice.len() - slice.trim_end().len();
     let from = start + lead;
     let to = end - trail;
-    if from >= to { None } else { Some((from, to)) }
+    if from >= to {
+        None
+    } else {
+        Some((from, to))
+    }
 }
 
 fn tokenize(text: &str, tsx: bool) -> Vec<Tok> {
@@ -280,11 +298,17 @@ fn tokenize(text: &str, tsx: bool) -> Vec<Tok> {
         }
         let rest = &text[index..];
         if rest.starts_with("//") {
-            index = text[index..].find('\n').map(|at| index + at).unwrap_or(text.len());
+            index = text[index..]
+                .find('\n')
+                .map(|at| index + at)
+                .unwrap_or(text.len());
             continue;
         }
         if rest.starts_with("/*") {
-            index = text[index + 2..].find("*/").map(|at| index + 2 + at + 2).unwrap_or(text.len());
+            index = text[index + 2..]
+                .find("*/")
+                .map(|at| index + 2 + at + 2)
+                .unwrap_or(text.len());
             continue;
         }
         let byte = bytes[index];
@@ -295,7 +319,12 @@ fn tokenize(text: &str, tsx: bool) -> Vec<Tok> {
         if byte == b'"' || byte == b'\'' || byte == b'`' {
             let end = scan_string(text, index);
             if type_skip == 0 {
-                tokens.push(Tok { kind: Kind::Str, start: index, end, text: text[index..end].to_string() });
+                tokens.push(Tok {
+                    kind: Kind::Str,
+                    start: index,
+                    end,
+                    text: text[index..end].to_string(),
+                });
             }
             index = end;
             continue;
@@ -319,7 +348,10 @@ fn tokenize(text: &str, tsx: bool) -> Vec<Tok> {
             index += 1;
             continue;
         }
-        if text[index..].starts_with("?.") || text[index..].starts_with("??") || text[index..].starts_with("?.") {
+        if text[index..].starts_with("?.")
+            || text[index..].starts_with("??")
+            || text[index..].starts_with("?.")
+        {
             let len = 2;
             if type_skip == 0 {
                 tokens.push(punct(text, index, len));
@@ -333,7 +365,10 @@ fn tokenize(text: &str, tsx: bool) -> Vec<Tok> {
                 end += 1;
             }
             let word = &text[index..end];
-            if type_skip == 0 && (word == "type" || word == "interface") && looks_like_type_decl(&tokens) {
+            if type_skip == 0
+                && (word == "type" || word == "interface")
+                && looks_like_type_decl(&tokens)
+            {
                 if word == "type" {
                     index = skip_type_alias(text, end);
                     continue;
@@ -342,19 +377,35 @@ fn tokenize(text: &str, tsx: bool) -> Vec<Tok> {
                 continue;
             }
             if type_skip == 0 {
-                let kind = if is_keyword(word) { Kind::Keyword } else { Kind::Ident };
-                tokens.push(Tok { kind, start: index, end, text: word.to_string() });
+                let kind = if is_keyword(word) {
+                    Kind::Keyword
+                } else {
+                    Kind::Ident
+                };
+                tokens.push(Tok {
+                    kind,
+                    start: index,
+                    end,
+                    text: word.to_string(),
+                });
             }
             index = end;
             continue;
         }
         if byte.is_ascii_digit() {
             let mut end = index + 1;
-            while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b'_' || bytes[end] == b'.') {
+            while end < bytes.len()
+                && (bytes[end].is_ascii_digit() || bytes[end] == b'_' || bytes[end] == b'.')
+            {
                 end += 1;
             }
             if type_skip == 0 {
-                tokens.push(Tok { kind: Kind::Num, start: index, end, text: text[index..end].to_string() });
+                tokens.push(Tok {
+                    kind: Kind::Num,
+                    start: index,
+                    end,
+                    text: text[index..end].to_string(),
+                });
             }
             index = end;
             continue;
@@ -377,15 +428,20 @@ fn looks_like_type_decl(tokens: &[Tok]) -> bool {
     let Some(prev) = tokens.last() else {
         return true;
     };
-    matches!(prev.text.as_str(), ";" | "}" | "{" | "export" | "declare" | "abstract")
-        || prev.kind == Kind::Keyword && prev.text == "export"
+    matches!(
+        prev.text.as_str(),
+        ";" | "}" | "{" | "export" | "declare" | "abstract"
+    ) || prev.kind == Kind::Keyword && prev.text == "export"
 }
 
 fn looks_jsx(tokens: &[Tok]) -> bool {
     let Some(prev) = tokens.last() else {
         return true;
     };
-    matches!(prev.text.as_str(), "(" | "[" | "{" | "=" | "," | ";" | "return" | "?" | ":" | "&&" | "||" | "=>")
+    matches!(
+        prev.text.as_str(),
+        "(" | "[" | "{" | "=" | "," | ";" | "return" | "?" | ":" | "&&" | "||" | "=>"
+    )
 }
 
 fn skip_jsx(text: &str, start: usize) -> usize {
@@ -394,7 +450,10 @@ fn skip_jsx(text: &str, start: usize) -> usize {
     let mut depth = 1;
     while index < bytes.len() {
         if text[index..].starts_with("//") {
-            index = text[index..].find('\n').map(|at| index + at).unwrap_or(text.len());
+            index = text[index..]
+                .find('\n')
+                .map(|at| index + at)
+                .unwrap_or(text.len());
             continue;
         }
         let byte = bytes[index];
@@ -511,11 +570,19 @@ fn scan_string(text: &str, start: usize) -> usize {
 }
 
 fn punct(text: &str, start: usize, len: usize) -> Tok {
-    Tok { kind: Kind::Punct, start, end: start + len, text: text[start..start + len].to_string() }
+    Tok {
+        kind: Kind::Punct,
+        start,
+        end: start + len,
+        text: text[start..start + len].to_string(),
+    }
 }
 
 fn punct_len(text: &str) -> usize {
-    let candidates = [">>>=", ">>=", "<<=", ">>>", "===", "!==", "==", "!=", "<=", ">=", "&&", "||", "??", "?.", "=>", "++", "--", "<<", ">>", "**", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="];
+    let candidates = [
+        ">>>=", ">>=", "<<=", ">>>", "===", "!==", "==", "!=", "<=", ">=", "&&", "||", "??", "?.",
+        "=>", "++", "--", "<<", ">>", "**", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
+    ];
     for candidate in candidates {
         if text.starts_with(candidate) {
             return candidate.len();
@@ -527,10 +594,40 @@ fn punct_len(text: &str) -> usize {
 fn is_keyword(word: &str) -> bool {
     matches!(
         word,
-        "if" | "else" | "while" | "for" | "do" | "return" | "function" | "class" | "const" | "let" | "var"
-            | "export" | "import" | "from" | "new" | "typeof" | "void" | "await" | "delete" | "in"
-            | "instanceof" | "true" | "false" | "null" | "undefined" | "this" | "as" | "type" | "interface"
-            | "switch" | "case" | "throw" | "try" | "catch" | "finally"
+        "if" | "else"
+            | "while"
+            | "for"
+            | "do"
+            | "return"
+            | "function"
+            | "class"
+            | "const"
+            | "let"
+            | "var"
+            | "export"
+            | "import"
+            | "from"
+            | "new"
+            | "typeof"
+            | "void"
+            | "await"
+            | "delete"
+            | "in"
+            | "instanceof"
+            | "true"
+            | "false"
+            | "null"
+            | "undefined"
+            | "this"
+            | "as"
+            | "type"
+            | "interface"
+            | "switch"
+            | "case"
+            | "throw"
+            | "try"
+            | "catch"
+            | "finally"
     )
 }
 
@@ -553,18 +650,26 @@ mod tests {
         let ops: Vec<_> = found.iter().map(|item| item.op.as_str()).collect();
         assert!(ops.contains(&"negate-condition"), "{ops:?}");
         assert!(ops.contains(&"drop-not"), "{ops:?}");
-        assert_eq!(ops.iter().filter(|op| **op == "negate-ternary").count(), 2, "{ops:?}");
+        assert_eq!(
+            ops.iter().filter(|op| **op == "negate-ternary").count(),
+            2,
+            "{ops:?}"
+        );
         let dropped = found.iter().find(|item| item.op == "drop-not").unwrap();
         assert_eq!(dropped.original, "!");
         assert_eq!(dropped.replacement, "");
-        let negated = found.iter().find(|item| item.op == "negate-condition").unwrap();
+        let negated = found
+            .iter()
+            .find(|item| item.op == "negate-condition")
+            .unwrap();
         assert_eq!(negated.original, "a && n > 0");
         assert_eq!(negated.replacement, "!(a && n > 0)");
     }
 
     #[test]
     fn a_comment_and_a_string_are_not_conditions() {
-        let text = "const s = \"if (a)\";\n// if (b)\nfunction f(a: boolean) { if (a) return 1; }\n";
+        let text =
+            "const s = \"if (a)\";\n// if (b)\nfunction f(a: boolean) { if (a) return 1; }\n";
         let found = points("src/gate.ts", text);
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].original, "a");

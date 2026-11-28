@@ -10,10 +10,32 @@
 /// Directory names that hold tests or benchmarks, in any supported language.
 const TEST_DIRS: &[&str] = &["tests", "test", "benches", "__tests__", "__mocks__"];
 
+/// Folders of programs that are not the library and that no test is expected to cover: Rust
+/// `examples/`, and the same name in other layouts.
+const EXAMPLE_DIRS: &[&str] = &["examples", "example"];
+
+/// True when `rel` is inside an examples folder. A survivor there is not a gap in the library's
+/// tests (two of five survivors on one run were in `examples/headless.rs`), so a diff leaves
+/// these out by default, as it does test code.
+pub fn is_example_path(rel: &str) -> bool {
+    let parts: Vec<&str> = rel
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    parts
+        .split_last()
+        .is_some_and(|(_, dirs)| dirs.iter().any(|dir| EXAMPLE_DIRS.contains(dir)))
+}
+
 /// True when `rel` (a path inside the package, `/` or `\` separated) is a test or bench file.
 pub fn is_test_path(rel: &str) -> bool {
-    let parts: Vec<&str> = rel.split(['/', '\\']).filter(|part| !part.is_empty() && *part != ".").collect();
-    let Some((name, dirs)) = parts.split_last() else { return false };
+    let parts: Vec<&str> = rel
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    let Some((name, dirs)) = parts.split_last() else {
+        return false;
+    };
     if dirs.iter().any(|dir| TEST_DIRS.contains(dir)) {
         return true;
     }
@@ -26,11 +48,21 @@ pub fn is_test_path(rel: &str) -> bool {
     match ext.as_str() {
         "rs" => stem == "tests" || stem_lower.ends_with("_test") || stem_lower.ends_with("_tests"),
         "go" => stem_lower.ends_with("_test"),
-        "py" => stem_lower.starts_with("test_") || stem_lower.ends_with("_test") || stem_lower == "conftest",
-        "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" => lower.contains(".test.") || lower.contains(".spec."),
-        "java" | "cs" | "swift" | "kt" => stem.ends_with("Test") || stem.ends_with("Tests") || stem.ends_with("IT"),
+        "py" => {
+            stem_lower.starts_with("test_")
+                || stem_lower.ends_with("_test")
+                || stem_lower == "conftest"
+        }
+        "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" => {
+            lower.contains(".test.") || lower.contains(".spec.")
+        }
+        "java" | "cs" | "swift" | "kt" => {
+            stem.ends_with("Test") || stem.ends_with("Tests") || stem.ends_with("IT")
+        }
         "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" => {
-            stem_lower.starts_with("test_") || stem_lower.ends_with("_test") || stem_lower.ends_with("_tests")
+            stem_lower.starts_with("test_")
+                || stem_lower.ends_with("_test")
+                || stem_lower.ends_with("_tests")
         }
         _ => false,
     }
@@ -44,7 +76,13 @@ pub fn test_ranges(rel: &str, text: &str) -> Vec<(u32, u32)> {
     }
     let code = crate::operators::code_mask(rel, text);
     let bytes = text.as_bytes();
-    let line_of = |offset: usize| text[..offset.min(text.len())].bytes().filter(|byte| *byte == b'\n').count() as u32 + 1;
+    let line_of = |offset: usize| {
+        text[..offset.min(text.len())]
+            .bytes()
+            .filter(|byte| *byte == b'\n')
+            .count() as u32
+            + 1
+    };
     let mut ranges: Vec<(u32, u32)> = Vec::new();
     let mut index = 0;
     while index < bytes.len() {
@@ -58,8 +96,13 @@ pub fn test_ranges(rel: &str, text: &str) -> Vec<(u32, u32)> {
             index += 1;
             continue;
         }
-        let Some(close) = matching(bytes, &code, open, b'[', b']') else { break };
-        let attribute: String = text[open + 1..close].chars().filter(|ch| !ch.is_whitespace()).collect();
+        let Some(close) = matching(bytes, &code, open, b'[', b']') else {
+            break;
+        };
+        let attribute: String = text[open + 1..close]
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
         if !is_test_attribute(&attribute) {
             index = close + 1;
             continue;
@@ -77,11 +120,16 @@ pub fn test_ranges(rel: &str, text: &str) -> Vec<(u32, u32)> {
 
 /// How many lines the ranges cover.
 pub fn line_count(ranges: &[(u32, u32)]) -> usize {
-    ranges.iter().map(|(start, end)| (end - start + 1) as usize).sum()
+    ranges
+        .iter()
+        .map(|(start, end)| (end - start + 1) as usize)
+        .sum()
 }
 
 pub fn in_ranges(ranges: &[(u32, u32)], line: u32) -> bool {
-    ranges.iter().any(|(start, end)| line >= *start && line <= *end)
+    ranges
+        .iter()
+        .any(|(start, end)| line >= *start && line <= *end)
 }
 
 /// `test`, `tokio::test`, `bench`, `rstest`, `test_case(..)`, `wasm_bindgen_test`, `cfg(test)`, and
@@ -96,13 +144,20 @@ fn is_test_attribute(attribute: &str) -> bool {
         if args == "test" {
             return true;
         }
-        if let Some(list) = args.strip_prefix("all(").and_then(|rest| rest.strip_suffix(')')) {
+        if let Some(list) = args
+            .strip_prefix("all(")
+            .and_then(|rest| rest.strip_suffix(')'))
+        {
             return top_level(list).contains(&"test");
         }
         return false;
     }
     let last = path.rsplit("::").next().unwrap_or(path);
-    last == "test" || last == "bench" || last == "rstest" || last.starts_with("test_") || last.ends_with("_test")
+    last == "test"
+        || last == "bench"
+        || last == "rstest"
+        || last.starts_with("test_")
+        || last.ends_with("_test")
 }
 
 /// Comma-separated items of a cfg list, split only at depth 0.
@@ -164,7 +219,10 @@ fn item_end(bytes: &[u8], code: &[bool], from: usize) -> usize {
             b'(' | b'[' => depth += 1,
             b')' | b']' => depth -= 1,
             b';' if depth == 0 => return at,
-            b'{' if depth == 0 => return matching(bytes, code, at, b'{', b'}').unwrap_or(bytes.len().saturating_sub(1)),
+            b'{' if depth == 0 => {
+                return matching(bytes, code, at, b'{', b'}')
+                    .unwrap_or(bytes.len().saturating_sub(1))
+            }
             _ => {}
         }
         at += 1;
@@ -196,7 +254,15 @@ mod tests {
         ] {
             assert!(is_test_path(path), "{path}");
         }
-        for path in ["src/lib.rs", "src/testing.rs", "src/contest.py", "src/attest.go", "src/Contest.java", "src/latest.ts", "src/protest.rs"] {
+        for path in [
+            "src/lib.rs",
+            "src/testing.rs",
+            "src/contest.py",
+            "src/attest.go",
+            "src/Contest.java",
+            "src/latest.ts",
+            "src/protest.rs",
+        ] {
             assert!(!is_test_path(path), "{path}");
         }
     }
@@ -236,6 +302,9 @@ mod more;
         assert_eq!(line_count(&ranges), 9 + 2 + 3 + 2);
         assert!(!in_ranges(&ranges, 2) && in_ranges(&ranges, 11) && !in_ranges(&ranges, 23));
         assert_eq!(test_ranges("src/lib.py", text), vec![]);
-        assert_eq!(test_ranges("src/m.rs", "#![cfg(test)]\nfn a() {}\nfn b() {}\n"), vec![(1, 4)]);
+        assert_eq!(
+            test_ranges("src/m.rs", "#![cfg(test)]\nfn a() {}\nfn b() {}\n"),
+            vec![(1, 4)]
+        );
     }
 }

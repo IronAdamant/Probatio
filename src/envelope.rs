@@ -18,7 +18,12 @@ pub struct Envelope {
 }
 
 impl Envelope {
-    pub fn new(ok: bool, command: &str, summary: impl Into<String>, next: impl Into<String>) -> Envelope {
+    pub fn new(
+        ok: bool,
+        command: &str,
+        summary: impl Into<String>,
+        next: impl Into<String>,
+    ) -> Envelope {
         Envelope {
             ok,
             command: command.to_string(),
@@ -39,7 +44,10 @@ impl Envelope {
             ("schemaVersion".to_string(), Value::Int(SCHEMA_VERSION)),
             ("ok".to_string(), Value::Bool(self.ok)),
             ("command".to_string(), Value::String(self.command.clone())),
-            ("summary".to_string(), Value::String(scrub(&self.summary, home))),
+            (
+                "summary".to_string(),
+                Value::String(scrub(&self.summary, home)),
+            ),
             ("next".to_string(), Value::String(scrub(&self.next, home))),
             (
                 "nextCall".to_string(),
@@ -47,7 +55,12 @@ impl Envelope {
                     None => Value::Null,
                     Some(argv) => Value::object(vec![(
                         "argv",
-                        Value::Array(slash_paths(argv, cfg!(windows)).into_iter().map(Value::String).collect()),
+                        Value::Array(
+                            slash_paths(argv, cfg!(windows))
+                                .into_iter()
+                                .map(Value::String)
+                                .collect(),
+                        ),
                     )]),
                 },
             ),
@@ -78,7 +91,10 @@ pub fn slash_paths(argv: &[String], windows: bool) -> Vec<String> {
     let mut out = Vec::with_capacity(argv.len());
     let mut previous = "";
     for arg in argv {
-        let command_text = matches!(previous, "--suite-command" | "--build" | "--test-name-pattern");
+        let command_text = matches!(
+            previous,
+            "--suite-command" | "--build" | "--test-name-pattern"
+        );
         if windows && !command_text && looks_like_windows_path(arg) {
             out.push(arg.replace('\\', "/"));
         } else {
@@ -91,14 +107,19 @@ pub fn slash_paths(argv: &[String], windows: bool) -> Vec<String> {
 
 fn looks_like_windows_path(text: &str) -> bool {
     let bytes = text.as_bytes();
-    let drive = bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/');
+    let drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
     drive || text.starts_with(".\\") || text.starts_with("..\\")
 }
 
 /// The home folder to scrub. Windows sets `USERPROFILE`, and `HOME` only under Git Bash or MSYS.
 pub fn home_dir() -> String {
     match std::env::var("HOME") {
-        Ok(home) if !home.is_empty() && (cfg!(not(windows)) || Path::new(&home).is_absolute()) => home,
+        Ok(home) if !home.is_empty() && (cfg!(not(windows)) || Path::new(&home).is_absolute()) => {
+            home
+        }
         _ if cfg!(windows) => std::env::var("USERPROFILE").unwrap_or_default(),
         _ => String::new(),
     }
@@ -130,7 +151,12 @@ fn scrub_value(value: &Value, home: &str, keep: bool) -> Value {
     }
     match value {
         Value::String(text) => Value::String(scrub(text, home)),
-        Value::Array(items) => Value::Array(items.iter().map(|item| scrub_value(item, home, false)).collect()),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| scrub_value(item, home, false))
+                .collect(),
+        ),
         Value::Object(entries) => Value::Object(
             entries
                 .iter()
@@ -160,12 +186,23 @@ pub fn render_text(envelope: &Envelope, human: bool) -> String {
     let next = value.get("next").and_then(Value::as_str).unwrap_or("");
     let mut lines = vec![summary.to_string(), next.to_string()];
     if let Some(Value::Array(items)) = value.get("nextCall").and_then(|item| item.get("argv")) {
-        let words = items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ");
+        let words = items
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" ");
         if !words.is_empty() {
             lines.push(format!("next call: probatio {words}"));
         }
     }
-    format!("{}\n", lines.into_iter().filter(|line| !line.is_empty()).collect::<Vec<_>>().join("\n"))
+    format!(
+        "{}\n",
+        lines
+            .into_iter()
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    )
 }
 
 pub fn emit(envelope: &Envelope) -> i32 {
@@ -179,7 +216,11 @@ pub fn emit_with(envelope: &Envelope, human: bool) -> i32 {
         return 1;
     }
     drop(stdout);
-    if envelope.ok { 0 } else { 1 }
+    if envelope.ok {
+        0
+    } else {
+        1
+    }
 }
 
 pub fn read_text(path: &Path) -> Option<String> {
@@ -235,7 +276,12 @@ mod tests {
     #[test]
     fn home_is_scrubbed_outside_next_call() {
         let mut envelope = Envelope::new(false, "mutate.run", "see /Users/ada/proj", "next");
-        envelope.next_call = Some(vec!["mutate".into(), "run".into(), "--package".into(), "/Users/ada/proj".into()]);
+        envelope.next_call = Some(vec![
+            "mutate".into(),
+            "run".into(),
+            "--package".into(),
+            "/Users/ada/proj".into(),
+        ]);
         let rendered = envelope.render("/Users/ada");
         assert!(rendered.contains("~/proj"));
         assert!(rendered.contains("\"/Users/ada/proj\""));
@@ -244,10 +290,21 @@ mod tests {
 
     #[test]
     fn a_windows_next_call_uses_forward_slashes_and_leaves_the_suite_alone() {
-        let argv: Vec<String> = ["mutate", "run", "--package", r"C:/work\app", "--out", r"C:\work\app\.probatio\run", "--suite-command", r"C:\py\python.exe -c 'print(1)'", "--tests", r".\names.txt"]
-            .iter()
-            .map(|item| item.to_string())
-            .collect();
+        let argv: Vec<String> = [
+            "mutate",
+            "run",
+            "--package",
+            r"C:/work\app",
+            "--out",
+            r"C:\work\app\.probatio\run",
+            "--suite-command",
+            r"C:\py\python.exe -c 'print(1)'",
+            "--tests",
+            r".\names.txt",
+        ]
+        .iter()
+        .map(|item| item.to_string())
+        .collect();
         let slashed = slash_paths(&argv, true);
         assert_eq!(slashed[3], "C:/work/app");
         assert_eq!(slashed[5], "C:/work/app/.probatio/run");
@@ -259,9 +316,15 @@ mod tests {
     #[test]
     fn a_suite_command_keeps_its_home_path() {
         let envelope = Envelope::new(false, "mutate.run", "red in /Users/ada/proj", "next")
-            .with_extra("suiteCommand", Value::String("sh '/Users/ada/proj/run.sh'".into()));
+            .with_extra(
+                "suiteCommand",
+                Value::String("sh '/Users/ada/proj/run.sh'".into()),
+            );
         let rendered = envelope.render("/Users/ada");
-        assert!(rendered.contains("sh '/Users/ada/proj/run.sh'"), "{rendered}");
+        assert!(
+            rendered.contains("sh '/Users/ada/proj/run.sh'"),
+            "{rendered}"
+        );
         assert!(rendered.contains("red in ~/proj"), "{rendered}");
     }
 }

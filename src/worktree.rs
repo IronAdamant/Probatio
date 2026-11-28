@@ -11,7 +11,9 @@ pub fn leftover_paths(list_porcelain: &str, run_id: &str) -> Vec<String> {
     let needle = worktree_name(run_id);
     let mut paths = Vec::new();
     for line in list_porcelain.lines() {
-        let Some(path) = line.strip_prefix("worktree ") else { continue };
+        let Some(path) = line.strip_prefix("worktree ") else {
+            continue;
+        };
         if path.contains(&needle) {
             paths.push(path.to_string());
         }
@@ -51,7 +53,16 @@ pub fn add_at(repo: &Path, dest: &Path, commit: &str, overlay: bool) -> Result<(
     if dest.exists() {
         let _ = std::fs::remove_dir_all(dest);
     }
-    git(repo, &["worktree", "add", "--detach", &dest.display().to_string(), commit])?;
+    git(
+        repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            &dest.display().to_string(),
+            commit,
+        ],
+    )?;
     if overlay {
         overlay_working_tree(repo, dest)?;
     }
@@ -60,9 +71,14 @@ pub fn add_at(repo: &Path, dest: &Path, commit: &str, overlay: bool) -> Result<(
 
 pub fn resolve_commit(repo: &Path, commit: &str) -> Result<String, String> {
     let spec = format!("{commit}^{{commit}}");
-    let sha = git(repo, &["rev-parse", "--verify", &spec]).map_err(|_| "that commit does not resolve".to_string())?;
+    let sha = git(repo, &["rev-parse", "--verify", &spec])
+        .map_err(|_| "that commit does not resolve".to_string())?;
     let sha = sha.trim().to_string();
-    if sha.is_empty() { Err("that commit does not resolve".into()) } else { Ok(sha) }
+    if sha.is_empty() {
+        Err("that commit does not resolve".into())
+    } else {
+        Ok(sha)
+    }
 }
 
 /// HEAD is the checkout. Generate read the working tree, so the worktree has to match it
@@ -103,7 +119,9 @@ fn prune_extras(src_root: &Path, dest_root: &Path, dir: &Path) -> Result<(), Str
             continue;
         }
         let path = entry.path();
-        let relative = path.strip_prefix(dest_root).map_err(|error| error.to_string())?;
+        let relative = path
+            .strip_prefix(dest_root)
+            .map_err(|error| error.to_string())?;
         let source = src_root.join(relative);
         if !source.exists() {
             if path.is_dir() {
@@ -125,9 +143,13 @@ fn prune_extras(src_root: &Path, dest_root: &Path, dir: &Path) -> Result<(), Str
 /// copy is deleted, so no delete can follow the link into the package.
 pub fn unlink_links(dir: &Path) {
     fn walk(dir: &Path, depth: usize) {
-        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
         for entry in entries.flatten() {
-            let Ok(kind) = entry.file_type() else { continue };
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
             let path = entry.path();
             if kind.is_symlink() {
                 if entry.file_name() == "node_modules" {
@@ -146,7 +168,10 @@ pub fn unlink_links(dir: &Path) {
 
 pub fn remove_worktree(repo: &Path, dest: &Path) {
     unlink_links(dest);
-    let _ = git(repo, &["worktree", "remove", "--force", &dest.display().to_string()]);
+    let _ = git(
+        repo,
+        &["worktree", "remove", "--force", &dest.display().to_string()],
+    );
     let _ = git(repo, &["worktree", "prune"]);
 }
 
@@ -155,7 +180,11 @@ pub fn remove_worktree(repo: &Path, dest: &Path) {
 pub fn toplevel(path: &Path) -> Option<PathBuf> {
     let text = git(path, &["rev-parse", "--show-toplevel"]).ok()?;
     let text = text.trim();
-    if text.is_empty() { None } else { Some(PathBuf::from(text)) }
+    if text.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(text))
+    }
 }
 
 /// The package a call gets when it names none: the top of the git checkout that holds `cwd`.
@@ -165,8 +194,14 @@ pub fn default_package(cwd: &Path) -> Option<PathBuf> {
 }
 
 pub fn is_git_repo(path: &Path) -> bool {
-    git(path, &["rev-parse", "--is-inside-work-tree"]).ok().as_deref() == Some("true\n")
-        || git(path, &["rev-parse", "--is-inside-work-tree"]).ok().as_deref() == Some("true")
+    git(path, &["rev-parse", "--is-inside-work-tree"])
+        .ok()
+        .as_deref()
+        == Some("true\n")
+        || git(path, &["rev-parse", "--is-inside-work-tree"])
+            .ok()
+            .as_deref()
+            == Some("true")
 }
 
 fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
@@ -214,10 +249,21 @@ mod tests {
         let run_id = "abc123";
         let dest = std::env::temp_dir().join(worktree_name(run_id));
         let _ = fs::remove_dir_all(&dest);
-        git_ok(&root, &["worktree", "add", "--detach", &dest.display().to_string(), "HEAD"]);
+        git_ok(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                &dest.display().to_string(),
+                "HEAD",
+            ],
+        );
         assert!(dest.join("keep.txt").exists());
         let removed = remove_leftovers(&root, run_id).unwrap();
-        assert!(removed.iter().any(|path| path.contains(&worktree_name(run_id))));
+        assert!(removed
+            .iter()
+            .any(|path| path.contains(&worktree_name(run_id))));
         assert!(!dest.exists());
         let listed = git(&root, &["worktree", "list", "--porcelain"]).unwrap();
         assert!(leftover_paths(&listed, run_id).is_empty());

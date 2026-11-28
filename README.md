@@ -42,13 +42,13 @@ mutate_diff {"package": "/work/relatum"}
      survivors: [{"file": "src/grammar.rs", "line": 46, "column": 50, "original": "==", "replacement": "!="}]
 ```
 
-`package` is the project you edited; it defaults to the git root of the server's working directory, so `mutate_diff {}` scores the checkout the server started in. Line numbers are your working-tree lines at the time of the call. `since` is `HEAD` by default (uncommitted edits). `since: "main"` scores this branch's own changes: it diffs from the merge-base of `main` and HEAD, so lines that only changed on `main` are left out, even after `main` was merged into the branch. A range works too: `main..HEAD` starts at `main` itself, `main...HEAD` at the merge-base. Test code is not mutated: `tests/`, `benches/`, test files (`*_test.go`, `test_*.py`, `*.test.ts`, `FooTest.java`, ...), and Rust `#[cfg(test)]` and `#[test]` items. `testLinesSkipped` counts the changed lines left out, and `includeTests: true` mutates them too. `paths` limits the call to the changed files under those prefixes or globs (from the package, such as `["src/storage", "src/**/*.py"]`), so a diff that also holds other people's files spends nothing on them; `pathLinesSkipped` counts the changed lines it left out. A mutant that does not build is listed under `unbuildable`, never as a survivor.
+`package` is the project you edited; it defaults to the git root of the server's working directory, so `mutate_diff {}` scores the checkout the server started in. Line numbers are your working-tree lines at the time of the call. `since` is `HEAD` by default (uncommitted edits). `since: "main"` scores this branch's own changes: it diffs from the merge-base of `main` and HEAD, so lines that only changed on `main` are left out, even after `main` was merged into the branch. A range works too: `main..HEAD` starts at `main` itself, `main...HEAD` at the merge-base. Test code is not mutated: `tests/`, `benches/`, test files (`*_test.go`, `test_*.py`, `*.test.ts`, `FooTest.java`, ...), and Rust `#[cfg(test)]` and `#[test]` items. `testLinesSkipped` counts the changed lines left out, and `includeTests: true` mutates them too. Example programs (`examples/`) are left out the same way (`exampleLinesSkipped`). `paths` limits the call to the changed files under those prefixes or globs (from the package, such as `["src/storage", "src/**/*.py"]`), so a diff that also holds other people's files spends nothing on them; `pathLinesSkipped` counts the changed lines it left out. A mutant that does not build is listed under `unbuildable`, never as a survivor.
 
 On a large package, ask first what a run costs. `estimate: true` scores nothing; it times the suite twice in a mutant tree (or reads the last run's cost) and says how many mutants there are and how long one call and all of them would take. With a line map (one the baseline writes, below, or `lineMap`) one call scores every mutant, each with only the tests that ran its line, and stops starting mutants after 10 minutes. Without one, a call scores 30, spread across the changed files; `serial: true` scores them all, each with the whole suite. `maxMutants` sets the most per call either way. When some have no result, `nextCall` is the same call with `continue: true`, which scores the rest without rerunning the first. `maxMinutes` caps a call's time, and `lowPriority: true` runs the suites and builds below normal priority, so a run can go on beside other work on one machine (the numbers are an illustration):
 
 ```text
 mutate_diff {"package": "/work/game/crates/engine", "since": "main", "estimate": true}
-  -> "... 293 mutants, 293 still to score. One call scores 30 (maxMutants 30): about 22 min. All of them: about 3 h 20 min in 10 calls. One mutant costs about 41s (tree check)."
+  -> "... 293 mutants, 293 still to score. One call scores 30 (maxMutants 30): about 22 min. All of them: about 3 h 20 min in 10 calls. One mutant costs about 41s (from one suite run in a mutant tree; no mutant scored yet, ...). Builds: 30 for this call (...). Clock for each suite run: 123 s (...); nextCall carries it."
 mutate_diff {"package": "/work/game/crates/engine", "since": "main", "maxMinutes": 20, "lowPriority": true}
 mutate_diff {"package": "/work/game/crates/engine", "since": "main", "maxMinutes": 20, "lowPriority": true, "continue": true}
 ```
@@ -60,16 +60,20 @@ mutate_patch {"package": "/work/game/crates/engine", "patch": "<git diff HEAD~1 
   -> "Killed: library::lock_is_released failed with the diff applied and passed without it."
 ```
 
-Calls that run tests are jobs, so none is cut off by a client's idle timeout (Claude Code's is 30 minutes). The call waits `waitSeconds` (default 20, at most 600). If the run ends by then, the reply is its result. If not, the reply has a `job_id` and the progress so far (with `etaSeconds` once the baseline is known), and the run goes on. Wait about 100 seconds per call: a client may cut a longer one off (Claude Code cut a 600 s wait at 120 s):
+A call that runs tests answers once, when the run ends (up to six hours). Claude Code moves a long call to the background and tells the agent when it returns, so the result, or the failure, arrives without being asked for. Every answer has `status` (`completed`, `failed`, `running`, `cancelled`, or `not_found`) and a one-line `summary`; a failed run's summary starts `Failed:` and ends with `Next:` and the step to take. `waitSeconds` gives an early answer with a `job_id`; `job_status` with that id then waits for the end (start it once; do not poll), and `waitSeconds: 0` reads progress:
 
 ```text
+mutate_diff {"package": "/work/game/crates/audio", "since": "main"}
+  -> (when the run ends) {"status": "completed", "summary": "...", "survivors": [...], "evidence": "probatio:.probatio/diff/crates/audio/run#survivors"}
 mutate_diff {"package": "/work/game/crates/audio", "since": "main", "waitSeconds": 0}
   -> {"status": "running", "job_id": "job-18a...", "progress": {"phase": "baseline", "total": 12, ...}}
-job_status  {"job_id": "job-18a...", "waitSeconds": 100}
-  -> the mutate_diff result, as soon as the run ends ("status": "completed"), or the progress so far
+job_status  {"job_id": "job-18a..."}
+  -> the mutate_diff result when the run ends
 cancel_job  {"job_id": "job-18a..."}
   -> stops the run and every process under it, and removes its mutant tree
 ```
+
+Each suite run's clock, with no `timeoutMs`, is three times the last measured baseline (never under 120 s), and each answer says which clock it used in `clock`. A wait on another cargo's build lock does not count against it. Mutants go most suspicious first: `first` (files or `file:line`), then each changed Rust function with its body replaced by a default (when no test fails, "these tests cannot fail"), then lines in functions no test names. Each survivor has `says`, a sentence a reviewer can paste: "`<` became `<=` at src/fuel.rs:25 and no test noticed: the boundary value itself is not tested." Examples (`examples/`) are left out like test code. `cargo test {module}` in the suite command runs only the mutated module's tests per mutant.
 
 `job_status` also answers after the job ended, and from a new server after a restart (each job has a record in the cache folder). Output goes to `.probatio/` at the project root (the top of the git checkout), never inside a workspace member, and that folder ignores itself, so it is not committed by accident. `PROBATIO_DIR` moves it.
 

@@ -5,7 +5,7 @@ This list is the difference between the last TypeScript program and the Rust bin
 | | |
 | --- | --- |
 | TypeScript | Commit `c5cd175` (full hash `c5cd1755146082282332a2f6098981917c5bc03a`). npm package `probatio` 0.3.0. Branch `typescript-legacy` points at that commit. |
-| Rust | Crate 0.9.0 on `main`. The MCP server reports that version. |
+| Rust | Crate 0.10.0 on `main`. The MCP server reports that version. |
 
 Evidence used: `src/` and `schemas/` at `c5cd175`, the same paths in this tree, pull requests 2, 3, and 5, `CHANGELOG.md`, and the benchmark notes in `README.md`. Pull request 2 is the parity pass. A row there marked fixed is listed here only when this tree still differs from `c5cd175`. Pull request 1 fixed a Rust baseline check for dash (`: not found`). The TypeScript runner already treated that phrase as a missing tool, so it is not a difference.
 
@@ -20,7 +20,7 @@ No row is marked **bug fixed from TypeScript**. Fixes recorded in the changelog 
 
 ## Install and platforms
 
-| Item | Mark | TypeScript 0.3.0 | Rust 0.9.0 |
+| Item | Mark | TypeScript 0.3.0 | Rust 0.10.0 |
 | --- | --- | --- | --- |
 | npm package contents | intentional change | `dist/` (compiled TypeScript) and `schemas/`. Dependency `typescript`. `engines.node` is `>=22.6`. | `bin/probatio.js` and `README.md`. No `typescript` dependency. `engines.node` is `>=18`, and that bound is only for the launcher. |
 | What `probatio` runs | intentional change | `node dist/cli.js`. | The launcher spawns the binary from the matching platform package. `cargo build` writes the same binary. |
@@ -110,6 +110,8 @@ The six envelope fields are the same: `schemaVersion` (2), `ok`, `command`, `sum
 | `mutate_diff` | intentional change | First in the `core` group: the lines changed since `since`, scored in one call, with `survivors` returned. TypeScript had no MCP equivalent. |
 | Jobs (0.8.0) | intentional change | Every tool call that runs a command is a job. The call waits `waitSeconds` (default 20, at most 600): a run that ends by then answers with its envelope plus `job_id` and `status: "completed"`; one that does not answers with `job_id`, `status: "running"`, and `progress` (`phase`, `done`, `total`, `killed`, `survived`, and the other outcomes so far), and keeps running. `job_status` (`job_id`, `waitSeconds` default 60) waits again or reads progress, and returns the final envelope after the run ends, also from a new server, from `<cache>/jobs/<job_id>.json`. `cancel_job` stops the run and removes its mutant trees. Both are in `core`. TypeScript held the call until the run ended, so a long run hit the client's idle timeout and its reply was lost. |
 | 0.9.0 tools and arguments | intentional change | `mutate_patch` (group `core`: `package`, `patch`, `tests`, `reverse`, `suiteCommand`, `timeoutMs`, `confirm`, `lowPriority`). `mutate_diff` gains `continue`, `estimate`, `maxMinutes`, `lowPriority`, and `workers`; `mutate_run` gains `lowPriority`. A running job's `progress` gains `etaSeconds`. The descriptions, the `initialize` instructions, and a running job's `next` recommend `waitSeconds` about 100, because a client may cut a longer call off; the cap stays 600. |
+| 0.10.0 jobs | intentional change | A call with no `waitSeconds` answers when its run ends (up to six hours; the host backgrounds a long call and says when it returns); `job_status` waits to the end by default, `waitSeconds: 0` reads progress, and the 600 s cap is now six hours. `status` is one of `running`, `completed`, `failed`, `cancelled`, `not_found`: `error` and `lost` became `failed`, an envelope with `ok` false is `failed` with a `Failed: ... Next: ...` summary, and an unknown `job_id` is a `not_found` answer instead of a tool error. A job past six hours (`PROBATIO_JOB_LIMIT_SECONDS`) is stopped. |
+| 0.10.0 tools and answers | intentional change | `mutate_diff` gains `first`. Answers gain `clock`, `buildLock`, `order`, `says` per survivor, `testsCannotFail`, `resultFile`, `evidence`, `exampleLinesSkipped`; the estimate gains `figure`, `clock`, `builds`, and its `nextCall` carries `--timeout-ms`. The default clock is three times the last measured baseline, at least 120000. `examples/` is skipped like test code. Rust diffs gain `body-to-default` mutants, scored first. `readOnlyHint` on `mutate_tally`, `job_status`, `schema`. `probatio ready --json` is new. |
 | Protocol versions | same | `2024-11-05`, `2025-03-26`, `2025-06-18`. Anything else is answered as `2024-11-05`. |
 | `ping`, cancel, bad JSON | same | `ping` is answered while a call runs. `notifications/cancelled` kills that call's process group and drops the reply. A line that is not JSON is skipped. An unknown method is `method not found: ...`. |
 | Server version | intentional change | `serverInfo.version` is the crate version (`CARGO_PKG_VERSION`). TypeScript read `version` from `package.json` (0.3.0 at that commit). |

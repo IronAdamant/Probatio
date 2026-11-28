@@ -16,7 +16,12 @@ pub enum Value {
 
 impl Value {
     pub fn object(entries: Vec<(&str, Value)>) -> Value {
-        Value::Object(entries.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+        Value::Object(
+            entries
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+        )
     }
 
     pub fn get(&self, key: &str) -> Option<&Value> {
@@ -173,7 +178,10 @@ fn format_float(number: f64) -> String {
 }
 
 pub fn parse(input: &str) -> Result<Value, String> {
-    let mut parser = Parser { bytes: input.as_bytes(), index: 0 };
+    let mut parser = Parser {
+        bytes: input.as_bytes(),
+        index: 0,
+    };
     parser.skip();
     let value = parser.value()?;
     parser.skip();
@@ -297,11 +305,16 @@ impl<'a> Parser<'a> {
                 self.index += 1;
             }
         }
-        let text = std::str::from_utf8(&self.bytes[start..self.index]).map_err(|_| "bad number".to_string())?;
+        let text = std::str::from_utf8(&self.bytes[start..self.index])
+            .map_err(|_| "bad number".to_string())?;
         if float {
-            text.parse::<f64>().map(Value::Float).map_err(|_| "bad number".into())
+            text.parse::<f64>()
+                .map(Value::Float)
+                .map_err(|_| "bad number".into())
         } else {
-            text.parse::<i64>().map(Value::Int).map_err(|_| "bad number".into())
+            text.parse::<i64>()
+                .map(Value::Int)
+                .map_err(|_| "bad number".into())
         }
     }
 
@@ -323,7 +336,10 @@ impl<'a> Parser<'a> {
                         b'r' => raw.push(b'\r'),
                         b't' => raw.push(b'\t'),
                         b'u' => {
-                            let hex = self.bytes.get(self.index..self.index + 4).ok_or("bad unicode")?;
+                            let hex = self
+                                .bytes
+                                .get(self.index..self.index + 4)
+                                .ok_or("bad unicode")?;
                             self.index += 4;
                             let text = std::str::from_utf8(hex).map_err(|_| "bad unicode")?;
                             let code = u32::from_str_radix(text, 16).map_err(|_| "bad unicode")?;
@@ -343,10 +359,24 @@ impl<'a> Parser<'a> {
 
 /// Read the five envelope fields. Extra keys are ignored by the caller.
 pub fn envelope_fields(value: &Value) -> Result<(i64, bool, String, String, Value), String> {
-    let version = value.get("schemaVersion").and_then(Value::as_int).ok_or("missing schemaVersion")?;
-    let ok = value.get("ok").and_then(Value::as_bool).ok_or("missing ok")?;
-    let summary = value.get("summary").and_then(Value::as_str).ok_or("missing summary")?.to_string();
-    let next = value.get("next").and_then(Value::as_str).ok_or("missing next")?.to_string();
+    let version = value
+        .get("schemaVersion")
+        .and_then(Value::as_int)
+        .ok_or("missing schemaVersion")?;
+    let ok = value
+        .get("ok")
+        .and_then(Value::as_bool)
+        .ok_or("missing ok")?;
+    let summary = value
+        .get("summary")
+        .and_then(Value::as_str)
+        .ok_or("missing summary")?
+        .to_string();
+    let next = value
+        .get("next")
+        .and_then(Value::as_str)
+        .ok_or("missing next")?
+        .to_string();
     let next_call = value.get("nextCall").cloned().ok_or("missing nextCall")?;
     Ok((version, ok, summary, next, next_call))
 }

@@ -29,22 +29,54 @@ pub fn load(package: &Path) -> Vec<Recorded> {
         latest.push((record.id.clone(), status.to_string(), record));
     };
     for decision in memory::load_state(&dir).decisions {
-        put(&decision.status, Recorded { id: decision.id, file: Some(decision.file), line: Some(decision.line), hash: Some(decision.hash), reason: decision.reason });
+        put(
+            &decision.status,
+            Recorded {
+                id: decision.id,
+                file: Some(decision.file),
+                line: Some(decision.line),
+                hash: Some(decision.hash),
+                reason: decision.reason,
+            },
+        );
     }
     for finding in memory::load_findings(&dir) {
-        put(&finding.status, Recorded { id: finding.id, file: finding.file, line: finding.line, hash: finding.hash, reason: finding.reason });
+        put(
+            &finding.status,
+            Recorded {
+                id: finding.id,
+                file: finding.file,
+                line: finding.line,
+                hash: finding.hash,
+                reason: finding.reason,
+            },
+        );
     }
-    latest.into_iter().filter(|(_, status, _)| status == "equivalent").map(|(_, _, record)| record).collect()
+    latest
+        .into_iter()
+        .filter(|(_, status, _)| status == "equivalent")
+        .map(|(_, _, record)| record)
+        .collect()
 }
 
 /// The record for a survivor: same id, or same file and line whose text still hashes the same.
-pub fn find<'a>(recorded: &'a [Recorded], package: &Path, id: &str, file: &str, line: i64) -> Option<&'a Recorded> {
+pub fn find<'a>(
+    recorded: &'a [Recorded],
+    package: &Path,
+    id: &str,
+    file: &str,
+    line: i64,
+) -> Option<&'a Recorded> {
     if let Some(record) = recorded.iter().find(|record| record.id == id) {
         return Some(record);
     }
     let text = memory::read_source_line(&package.join(file), line)?;
     let hash = memory::line_hash(&text);
-    recorded.iter().find(|record| record.file.as_deref() == Some(file) && record.line == Some(line) && record.hash.as_deref() == Some(hash.as_str()))
+    recorded.iter().find(|record| {
+        record.file.as_deref() == Some(file)
+            && record.line == Some(line)
+            && record.hash.as_deref() == Some(hash.as_str())
+    })
 }
 
 /// The `findings add` call that records one survivor as equivalent.
@@ -58,7 +90,11 @@ pub fn record_hint(package: &Path, id: &str, file: &str, line: i64) -> String {
 }
 
 fn quote(text: &str) -> String {
-    if text.contains([' ', '\'', '"']) { format!("\"{text}\"") } else { text.to_string() }
+    if text.contains([' ', '\'', '"']) {
+        format!("\"{text}\"")
+    } else {
+        text.to_string()
+    }
 }
 
 #[cfg(test)]
@@ -74,7 +110,11 @@ mod tests {
         let dir = crate::testdir::TempDir::new("equiv");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("src")).unwrap();
-        fs::write(dir.join("src/a.rs"), "fn f(n: u32) -> bool {\n    n > 0\n}\n").unwrap();
+        fs::write(
+            dir.join("src/a.rs"),
+            "fn f(n: u32) -> bool {\n    n > 0\n}\n",
+        )
+        .unwrap();
         let state = dir.join(".probatio");
         let line = memory::read_source_line(&dir.join("src/a.rs"), 2).unwrap();
         let finding = |id: &str, status: &str, file: Option<&str>| memory::Finding {
@@ -91,13 +131,35 @@ mod tests {
         memory::append_finding(&state, &finding("m3", "equivalent", None)).unwrap();
         memory::append_finding(&state, &finding("m3", "open", None)).unwrap();
         let recorded = load(&dir);
-        assert_eq!(recorded.iter().map(|record| record.id.as_str()).collect::<Vec<_>>(), ["m1", "m2"]);
-        assert_eq!(find(&recorded, &dir, "m1", "src/b.rs", 9).map(|record| record.id.as_str()), Some("m1"));
-        assert_eq!(find(&recorded, &dir, "other-id", "src/a.rs", 2).map(|record| record.id.as_str()), Some("m2"));
+        assert_eq!(
+            recorded
+                .iter()
+                .map(|record| record.id.as_str())
+                .collect::<Vec<_>>(),
+            ["m1", "m2"]
+        );
+        assert_eq!(
+            find(&recorded, &dir, "m1", "src/b.rs", 9).map(|record| record.id.as_str()),
+            Some("m1")
+        );
+        assert_eq!(
+            find(&recorded, &dir, "other-id", "src/a.rs", 2).map(|record| record.id.as_str()),
+            Some("m2")
+        );
         assert!(find(&recorded, &dir, "m3", "src/a.rs", 1).is_none());
-        fs::write(dir.join("src/a.rs"), "fn f(n: u32) -> bool {\n    n >= 1\n}\n").unwrap();
-        assert!(find(&recorded, &dir, "other-id", "src/a.rs", 2).is_none(), "an edited line keeps no label");
+        fs::write(
+            dir.join("src/a.rs"),
+            "fn f(n: u32) -> bool {\n    n >= 1\n}\n",
+        )
+        .unwrap();
+        assert!(
+            find(&recorded, &dir, "other-id", "src/a.rs", 2).is_none(),
+            "an edited line keeps no label"
+        );
         let hint = record_hint(&dir, "m9", "src/a.rs", 2);
-        assert!(hint.contains("--status equivalent --id m9 --file src/a.rs --line 2"), "{hint}");
+        assert!(
+            hint.contains("--status equivalent --id m9 --file src/a.rs --line 2"),
+            "{hint}"
+        );
     }
 }

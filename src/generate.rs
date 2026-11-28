@@ -28,23 +28,33 @@ pub fn generate(flags: &Flags) -> Envelope {
     }
     let per_file = match flags.parse_int("per-file") {
         Ok(value) => value.map(|item| item as usize),
-        Err(message) => return Envelope::new(false, command, message, "Fix the command and run it again."),
+        Err(message) => {
+            return Envelope::new(false, command, message, "Fix the command and run it again.")
+        }
     };
     let skip = match flags.int("skip", 0) {
         Ok(value) => value as usize,
-        Err(message) => return Envelope::new(false, command, message, "Fix the command and run it again."),
+        Err(message) => {
+            return Envelope::new(false, command, message, "Fix the command and run it again.")
+        }
     };
     let seed = match flags.int("seed", DEFAULT_SEED) {
         Ok(value) => value,
-        Err(message) => return Envelope::new(false, command, message, "Fix the command and run it again."),
+        Err(message) => {
+            return Envelope::new(false, command, message, "Fix the command and run it again.")
+        }
     };
     let limit = match flags.parse_int("max-mutants") {
         Ok(value) => value.map(|item| item as usize),
-        Err(message) => return Envelope::new(false, command, message, "Fix the command and run it again."),
+        Err(message) => {
+            return Envelope::new(false, command, message, "Fix the command and run it again.")
+        }
     };
     let max_minutes = match flags.parse_int("max-minutes") {
         Ok(value) => value,
-        Err(message) => return Envelope::new(false, command, message, "Fix the command and run it again."),
+        Err(message) => {
+            return Envelope::new(false, command, message, "Fix the command and run it again.")
+        }
     };
     let wide = match flags.get("operators") {
         None | Some("core") => false,
@@ -60,7 +70,9 @@ pub fn generate(flags: &Flags) -> Envelope {
     };
     let operators = if wide { "wide" } else { "core" };
     let started = Instant::now();
-    let over = |minutes: Option<u64>| minutes.is_some_and(|limit| started.elapsed().as_secs() >= limit.saturating_mul(60));
+    let over = |minutes: Option<u64>| {
+        minutes.is_some_and(|limit| started.elapsed().as_secs() >= limit.saturating_mul(60))
+    };
     if over(max_minutes) {
         return budget_envelope(command, 0, 0, true, operators);
     }
@@ -71,12 +83,20 @@ pub fn generate(flags: &Flags) -> Envelope {
     let commit = flags.get("commit").unwrap_or("HEAD");
     let walked = walk_sources(&root, over(max_minutes));
     let mut files = walked.files;
-    files.retain(|file| !skip_files.iter().any(|name| file.file_name().and_then(|item| item.to_str()) == Some(name.as_str())));
+    files.retain(|file| {
+        !skip_files
+            .iter()
+            .any(|name| file.file_name().and_then(|item| item.to_str()) == Some(name.as_str()))
+    });
     let mut rng = Rng::new(seed as u32);
     let mut chosen: Vec<(Mutant, String)> = Vec::new();
     let mut files_visited = 0usize;
     let mut budget_hit = walked.stopped || over(max_minutes);
-    let mut source = if working_tree { "working-tree" } else { "commit" };
+    let mut source = if working_tree {
+        "working-tree"
+    } else {
+        "commit"
+    };
     let mut reader = Reader::new(&package, commit, working_tree);
     let include_tests = flags.bool("include-tests", false);
     let mut test_lines_skipped = 0usize;
@@ -112,7 +132,11 @@ pub fn generate(flags: &Flags) -> Envelope {
             test_lines_skipped += loaded.text.lines().count();
             continue;
         }
-        let ranges = if include_tests { Vec::new() } else { crate::testcode::test_ranges(&rel, &loaded.text) };
+        let ranges = if include_tests {
+            Vec::new()
+        } else {
+            crate::testcode::test_ranges(&rel, &loaded.text)
+        };
         test_lines_skipped += crate::testcode::line_count(&ranges);
         let mut points = operators::scan(&rel, &loaded.text, wide);
         points.retain(|point| !crate::testcode::in_ranges(&ranges, point.line));
@@ -126,9 +150,18 @@ pub fn generate(flags: &Flags) -> Envelope {
             chosen.push((point, loaded.text.clone()));
         }
     }
-    let capped: Vec<(Mutant, String)> = if let Some(limit) = limit { chosen.into_iter().take(limit).collect() } else { chosen };
+    let capped: Vec<(Mutant, String)> = if let Some(limit) = limit {
+        chosen.into_iter().take(limit).collect()
+    } else {
+        chosen
+    };
     if let Err(message) = write_batch(&out, &capped, seed, operators) {
-        return Envelope::new(false, command, message, "The out directory could not be written.");
+        return Envelope::new(
+            false,
+            command,
+            message,
+            "The out directory could not be written.",
+        );
     }
     let bounded = limit.is_some_and(|limit| capped.len() >= limit);
     let skipped_note = if test_lines_skipped > 0 {
@@ -137,7 +170,10 @@ pub fn generate(flags: &Flags) -> Envelope {
         String::new()
     };
     let summary = if budget_hit {
-        format!("Stopped by the time budget after {files_visited} files. {} mutants written.", capped.len())
+        format!(
+            "Stopped by the time budget after {files_visited} files. {} mutants written.",
+            capped.len()
+        )
     } else if bounded {
         format!(
             "{} mutants in {files_visited} files. No string-literal mutant. Bounded by --max-mutants {}.",
@@ -145,7 +181,10 @@ pub fn generate(flags: &Flags) -> Envelope {
             limit.unwrap_or(0)
         )
     } else {
-        format!("{} mutants in {files_visited} files. No string-literal mutant.", capped.len())
+        format!(
+            "{} mutants in {files_visited} files. No string-literal mutant.",
+            capped.len()
+        )
     };
     let summary = format!("{summary}{skipped_note}");
     let suite = discover_label(&package, flags.get("tests-dir").unwrap_or("tests"));
@@ -165,7 +204,11 @@ pub fn generate(flags: &Flags) -> Envelope {
     if source == "working-tree" && !capped.is_empty() {
         next.push_str(" These patches match the working tree. mutate run scores the commit, so commit the files before mutate run.");
     }
-    let shown: Vec<Value> = capped.iter().take(10).map(|(mutant, _)| shown_mutant(mutant)).collect();
+    let shown: Vec<Value> = capped
+        .iter()
+        .take(10)
+        .map(|(mutant, _)| shown_mutant(mutant))
+        .collect();
     let mut envelope = Envelope::new(true, command, summary, next)
         .with_extra("mutantCount", Value::Int(capped.len() as i64))
         .with_extra("operators", Value::String(operators.into()))
@@ -175,7 +218,15 @@ pub fn generate(flags: &Flags) -> Envelope {
         .with_extra("testLinesSkipped", Value::Int(test_lines_skipped as i64))
         .with_extra("mutants", Value::Array(shown))
         .with_extra("rest", Value::Int(capped.len().saturating_sub(10) as i64))
-        .with_extra("full", Value::String(out.join("mutants").join("mutants.json").display().to_string()))
+        .with_extra(
+            "full",
+            Value::String(
+                out.join("mutants")
+                    .join("mutants.json")
+                    .display()
+                    .to_string(),
+            ),
+        )
         .with_extra("source", Value::String(source.into()));
     if !capped.is_empty() {
         let mut argv = vec![
@@ -201,7 +252,13 @@ pub fn generate(flags: &Flags) -> Envelope {
     envelope
 }
 
-fn budget_envelope(command: &str, files: usize, mutants: usize, hit: bool, operators: &str) -> Envelope {
+fn budget_envelope(
+    command: &str,
+    files: usize,
+    mutants: usize,
+    hit: bool,
+    operators: &str,
+) -> Envelope {
     Envelope::new(
         true,
         command,
@@ -229,13 +286,24 @@ struct Reader {
     commit: String,
     /// `None` reads the working tree: `--working-tree`, no git, or not a git checkout.
     package: Option<PathBuf>,
-    batch: Option<(std::process::Child, std::io::BufReader<std::process::ChildStdout>)>,
+    batch: Option<(
+        std::process::Child,
+        std::io::BufReader<std::process::ChildStdout>,
+    )>,
 }
 
 impl Reader {
     fn new(package: &Path, commit: &str, working_tree: bool) -> Reader {
-        let package = if working_tree { None } else { Some(package.to_path_buf()) };
-        Reader { commit: commit.to_string(), package, batch: None }
+        let package = if working_tree {
+            None
+        } else {
+            Some(package.to_path_buf())
+        };
+        Reader {
+            commit: commit.to_string(),
+            package,
+            batch: None,
+        }
     }
 
     fn read(&mut self, package: &Path, file: &Path) -> Result<Loaded, String> {
@@ -244,10 +312,16 @@ impl Reader {
         };
         let rel = crate::run_options::git_relative(&root, file);
         match self.blob(&root, &format!("{}:./{rel}", self.commit)) {
-            Blob::Found(bytes) => Ok(Loaded { text: String::from_utf8_lossy(&bytes).into_owned(), source: "commit" }),
+            Blob::Found(bytes) => Ok(Loaded {
+                text: String::from_utf8_lossy(&bytes).into_owned(),
+                source: "commit",
+            }),
             Blob::Missing => {
                 let shown = rel_to(package, file);
-                Err(format!("{shown} is not in {}. Pass --working-tree to read the checkout.", self.commit))
+                Err(format!(
+                    "{shown} is not in {}. Pass --working-tree to read the checkout.",
+                    self.commit
+                ))
             }
             Blob::NoRepo => {
                 self.package = None;
@@ -268,13 +342,24 @@ impl Reader {
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
                 .spawn();
-            let Ok(mut child) = spawned else { return Blob::NoRepo };
-            let Some(stdout) = child.stdout.take() else { return Blob::NoRepo };
+            let Ok(mut child) = spawned else {
+                return Blob::NoRepo;
+            };
+            let Some(stdout) = child.stdout.take() else {
+                return Blob::NoRepo;
+            };
             self.batch = Some((child, std::io::BufReader::new(stdout)));
         }
-        let Some((child, stdout)) = self.batch.as_mut() else { return Blob::NoRepo };
-        let Some(stdin) = child.stdin.as_mut() else { return Blob::NoRepo };
-        if writeln!(stdin, "{spec}").and_then(|_| stdin.flush()).is_err() {
+        let Some((child, stdout)) = self.batch.as_mut() else {
+            return Blob::NoRepo;
+        };
+        let Some(stdin) = child.stdin.as_mut() else {
+            return Blob::NoRepo;
+        };
+        if writeln!(stdin, "{spec}")
+            .and_then(|_| stdin.flush())
+            .is_err()
+        {
             return Blob::NoRepo;
         }
         let mut header = String::new();
@@ -287,7 +372,9 @@ impl Reader {
         if kind != Some("blob") {
             return Blob::Missing;
         }
-        let Some(size) = size.and_then(|text| text.parse::<usize>().ok()) else { return Blob::Missing };
+        let Some(size) = size.and_then(|text| text.parse::<usize>().ok()) else {
+            return Blob::Missing;
+        };
         let mut bytes = vec![0; size + 1];
         if stdout.read_exact(&mut bytes).is_err() {
             return Blob::NoRepo;
@@ -305,7 +392,10 @@ enum Blob {
 
 fn disk(file: &Path) -> Result<Loaded, String> {
     let text = fs::read_to_string(file).map_err(|error| error.to_string())?;
-    Ok(Loaded { text, source: "working-tree" })
+    Ok(Loaded {
+        text,
+        source: "working-tree",
+    })
 }
 
 impl Drop for Reader {
@@ -317,7 +407,6 @@ impl Drop for Reader {
     }
 }
 
-
 struct Walk {
     files: Vec<PathBuf>,
     stopped: bool,
@@ -325,14 +414,30 @@ struct Walk {
 
 fn walk_sources(root: &Path, already_over: bool) -> Walk {
     if already_over {
-        return Walk { files: Vec::new(), stopped: true };
+        return Walk {
+            files: Vec::new(),
+            stopped: true,
+        };
     }
     if !root.exists() {
-        return Walk { files: Vec::new(), stopped: false };
+        return Walk {
+            files: Vec::new(),
+            stopped: false,
+        };
     }
     if root.is_file() {
-        let name = root.file_name().and_then(|item| item.to_str()).unwrap_or("");
-        return Walk { files: if operators::kind_of(name) { vec![root.to_path_buf()] } else { Vec::new() }, stopped: false };
+        let name = root
+            .file_name()
+            .and_then(|item| item.to_str())
+            .unwrap_or("");
+        return Walk {
+            files: if operators::kind_of(name) {
+                vec![root.to_path_buf()]
+            } else {
+                Vec::new()
+            },
+            stopped: false,
+        };
     }
     let mut files = Vec::new();
     let mut stopped = false;
@@ -348,11 +453,14 @@ fn walk_sources(root: &Path, already_over: bool) -> Walk {
         for entry in entries {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if name.starts_with('.') || name == "node_modules" || name == "target" || name == "dist" {
+            if name.starts_with('.') || name == "node_modules" || name == "target" || name == "dist"
+            {
                 continue;
             }
             let path = entry.path();
-            let Ok(file_type) = entry.file_type() else { continue };
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
             if file_type.is_symlink() {
                 continue;
             }
@@ -371,11 +479,20 @@ fn walk_sources(root: &Path, already_over: bool) -> Walk {
 }
 
 /// `mutants.json` under `out` and `out/mutants`, for a caller that chose its own mutants.
-pub fn write_mutants(out: &Path, mutants: &[(Mutant, String)], operators: &str) -> Result<(), String> {
+pub fn write_mutants(
+    out: &Path,
+    mutants: &[(Mutant, String)],
+    operators: &str,
+) -> Result<(), String> {
     write_batch(out, mutants, DEFAULT_SEED, operators)
 }
 
-fn write_batch(out: &Path, mutants: &[(Mutant, String)], seed: u64, operators: &str) -> Result<(), String> {
+fn write_batch(
+    out: &Path,
+    mutants: &[(Mutant, String)],
+    seed: u64,
+    operators: &str,
+) -> Result<(), String> {
     crate::diffscope::ignore_own_output(out);
     let dir = out.join("mutants");
     if dir.exists() {
@@ -385,7 +502,13 @@ fn write_batch(out: &Path, mutants: &[(Mutant, String)], seed: u64, operators: &
     let mut rows = Vec::new();
     for (mutant, text) in mutants {
         let patch_name = format!("{}.patch", mutant.id);
-        let diff = unified_diff(&mutant.file, text, mutant.start, mutant.end, &mutant.replacement);
+        let diff = unified_diff(
+            &mutant.file,
+            text,
+            mutant.start,
+            mutant.end,
+            &mutant.replacement,
+        );
         fs::write(dir.join(&patch_name), diff).map_err(|error| error.to_string())?;
         rows.push(mutant_value(mutant, &patch_name));
     }
@@ -430,12 +553,14 @@ fn unified_diff(rel: &str, before: &str, start: usize, end: usize, replacement: 
     let old_lines: Vec<&str> = before.split('\n').collect();
     let new_lines: Vec<&str> = after.split('\n').collect();
     let mut first = 0;
-    while first < old_lines.len() && first < new_lines.len() && old_lines[first] == new_lines[first] {
+    while first < old_lines.len() && first < new_lines.len() && old_lines[first] == new_lines[first]
+    {
         first += 1;
     }
     let mut old_last = old_lines.len();
     let mut new_last = new_lines.len();
-    while old_last > first && new_last > first && old_lines[old_last - 1] == new_lines[new_last - 1] {
+    while old_last > first && new_last > first && old_lines[old_last - 1] == new_lines[new_last - 1]
+    {
         old_last -= 1;
         new_last -= 1;
     }
@@ -498,7 +623,12 @@ fn dir_has_results(dir: &Path) -> bool {
         return true;
     }
     let results = dir.join("results");
-    fs::read_dir(results).ok().is_some_and(|mut entries| entries.any(|item| item.ok().is_some_and(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))))
+    fs::read_dir(results).ok().is_some_and(|mut entries| {
+        entries.any(|item| {
+            item.ok()
+                .is_some_and(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+        })
+    })
 }
 
 fn discover_label(package: &Path, tests_dir: &str) -> String {
@@ -506,11 +636,19 @@ fn discover_label(package: &Path, tests_dir: &str) -> String {
 }
 
 fn rel_to(package: &Path, file: &Path) -> String {
-    file.strip_prefix(package).unwrap_or(file).to_string_lossy().replace('\\', "/")
+    file.strip_prefix(package)
+        .unwrap_or(file)
+        .to_string_lossy()
+        .replace('\\', "/")
 }
 
 fn missing(command: &str, message: &str) -> Envelope {
-    Envelope::new(false, command, message.to_string(), "Pass the missing flag and run the command again.")
+    Envelope::new(
+        false,
+        command,
+        message.to_string(),
+        "Pass the missing flag and run the command again.",
+    )
 }
 
 struct Rng {
@@ -556,20 +694,35 @@ mod tests {
         )
         .unwrap();
         let out = root.join("out");
-        let args = vec!["--package".into(), root.display().to_string(), "--out".into(), out.display().to_string()];
+        let args = vec![
+            "--package".into(),
+            root.display().to_string(),
+            "--out".into(),
+            out.display().to_string(),
+        ];
         let envelope = generate(&Flags::parse(&args));
         assert!(envelope.ok, "{}", envelope.summary);
         let value = json::parse(&envelope.render("")).unwrap();
         json::envelope_fields(&value).unwrap();
-        assert!(envelope.summary.contains("No string-literal mutant"), "{}", envelope.summary);
+        assert!(
+            envelope.summary.contains("No string-literal mutant"),
+            "{}",
+            envelope.summary
+        );
         let text = fs::read_to_string(out.join("mutants.json")).unwrap();
         let value = json::parse(&text).unwrap();
         let mutants = value.get("mutants").unwrap();
         match mutants {
             Value::Array(items) => {
                 assert_eq!(items.len(), 1);
-                assert_eq!(items[0].get("op").and_then(Value::as_str), Some("and-to-or"));
-                assert_eq!(items[0].get("file").and_then(Value::as_str), Some("src/A.java"));
+                assert_eq!(
+                    items[0].get("op").and_then(Value::as_str),
+                    Some("and-to-or")
+                );
+                assert_eq!(
+                    items[0].get("file").and_then(Value::as_str),
+                    Some("src/A.java")
+                );
                 let patch = items[0].get("patch").and_then(Value::as_str).unwrap();
                 assert!(out.join("mutants").join(patch).is_file(), "{patch}");
             }
@@ -589,7 +742,12 @@ mod tests {
         )
         .unwrap();
         let out = root.join("out");
-        let args = vec!["--package".into(), root.display().to_string(), "--out".into(), out.display().to_string()];
+        let args = vec![
+            "--package".into(),
+            root.display().to_string(),
+            "--out".into(),
+            out.display().to_string(),
+        ];
         let envelope = generate(&Flags::parse(&args));
         let value = json::parse(&envelope.render("")).unwrap();
         let (version, ok, summary, next, _next_call) = json::envelope_fields(&value).unwrap();
@@ -623,7 +781,11 @@ mod tests {
         ];
         let envelope = generate(&Flags::parse(&args));
         assert!(envelope.ok, "{}", envelope.summary);
-        assert!(envelope.summary.contains("--max-mutants"), "{}", envelope.summary);
+        assert!(
+            envelope.summary.contains("--max-mutants"),
+            "{}",
+            envelope.summary
+        );
         assert!(envelope.summary.contains('2'), "{}", envelope.summary);
         assert!(envelope.next.contains("--max-mutants"), "{}", envelope.next);
         let text = fs::read_to_string(out.join("mutants.json")).unwrap();
@@ -640,13 +802,41 @@ mod tests {
         let root = crate::testdir::TempDir::new("gen-git");
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("src")).unwrap();
-        let _ = Command::new("git").arg("-C").arg(&root).args(["init"]).output();
-        let _ = Command::new("git").arg("-C").arg(&root).args(["config", "user.email", "a@b.c"]).output();
-        let _ = Command::new("git").arg("-C").arg(&root).args(["config", "user.name", "A"]).output();
-        fs::write(root.join("src/A.java"), "class A { boolean f(boolean a, boolean b) { return a && b; } }\n").unwrap();
-        let _ = Command::new("git").arg("-C").arg(&root).args(["add", "src/A.java"]).output();
-        let _ = Command::new("git").arg("-C").arg(&root).args(["commit", "-m", "add"]).output();
-        fs::write(root.join("src/A.java"), "class A { boolean f(boolean a, boolean b) { return a || b; } }\n").unwrap();
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["init"])
+            .output();
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["config", "user.email", "a@b.c"])
+            .output();
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["config", "user.name", "A"])
+            .output();
+        fs::write(
+            root.join("src/A.java"),
+            "class A { boolean f(boolean a, boolean b) { return a && b; } }\n",
+        )
+        .unwrap();
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["add", "src/A.java"])
+            .output();
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["commit", "-m", "add"])
+            .output();
+        fs::write(
+            root.join("src/A.java"),
+            "class A { boolean f(boolean a, boolean b) { return a || b; } }\n",
+        )
+        .unwrap();
         let out = root.join("out");
         let envelope = generate(&Flags::parse(&[
             "--package".into(),
@@ -657,7 +847,11 @@ mod tests {
         assert!(envelope.ok, "{}", envelope.summary);
         let text = fs::read_to_string(out.join("mutants/mutants.json")).unwrap();
         assert!(text.contains("&&"), "commit text was not used: {text}");
-        fs::write(root.join("src/B.java"), "class B { boolean f(boolean a, boolean b) { return a && b; } }\n").unwrap();
+        fs::write(
+            root.join("src/B.java"),
+            "class B { boolean f(boolean a, boolean b) { return a && b; } }\n",
+        )
+        .unwrap();
         let bad = generate(&Flags::parse(&[
             "--package".into(),
             root.display().to_string(),

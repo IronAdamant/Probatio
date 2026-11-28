@@ -13,32 +13,67 @@ pub fn verify(flags: &Flags) -> Envelope {
     let command = "verify-change";
     let package = match flags.need("package") {
         Ok(value) => PathBuf::from(value),
-        Err(message) => return Envelope::new(false, command, message, "Pass the missing flag and run the command again."),
+        Err(message) => {
+            return Envelope::new(
+                false,
+                command,
+                message,
+                "Pass the missing flag and run the command again.",
+            )
+        }
     };
     let out = match flags.need("out") {
         Ok(value) => PathBuf::from(value),
-        Err(message) => return Envelope::new(false, command, message, "Pass the missing flag and run the command again."),
+        Err(message) => {
+            return Envelope::new(
+                false,
+                command,
+                message,
+                "Pass the missing flag and run the command again.",
+            )
+        }
     };
     let base = flags.get("base").unwrap_or("HEAD").to_string();
     let commit = flags.get("commit").unwrap_or("HEAD").to_string();
     let max_mutants = flags.int("max-mutants", 4).unwrap_or(4) as usize;
-    let max_tests = flags.parse_int("max-tests").unwrap_or(None).map(|value| value as usize);
+    let max_tests = flags
+        .parse_int("max-tests")
+        .unwrap_or(None)
+        .map(|value| value as usize);
     let wide = flags.get("operators") == Some("wide");
     let repo = if let Some(path) = flags.get("repo") {
         let path = PathBuf::from(path);
         if !path.is_dir() || git(&path, &["rev-parse", "--is-inside-work-tree"]).is_err() {
-            return Envelope::new(false, command, "repo is not a git repository", "Pass --repo as the git root.");
+            return Envelope::new(
+                false,
+                command,
+                "repo is not a git repository",
+                "Pass --repo as the git root.",
+            );
         }
         Some(path)
     } else {
         git_root(&package)
     };
     let Some(repo) = repo else {
-        return baseline_only(flags, &package, &out, "package is not inside a git repository. Pass --repo.");
+        return baseline_only(
+            flags,
+            &package,
+            &out,
+            "package is not inside a git repository. Pass --repo.",
+        );
     };
     let diff = git(&repo, &["diff", "-U0", "--no-renames", &base, &commit]);
-    let names = git(&repo, &["diff", "--name-only", "--no-renames", &base, &commit]).unwrap_or_default();
-    let changed: Vec<String> = names.lines().filter(|line| !line.trim().is_empty()).map(|line| line.trim().to_string()).collect();
+    let names = git(
+        &repo,
+        &["diff", "--name-only", "--no-renames", &base, &commit],
+    )
+    .unwrap_or_default();
+    let changed: Vec<String> = names
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| line.trim().to_string())
+        .collect();
     let status = git(&repo, &["status", "--porcelain"]).unwrap_or_default();
     if !status.trim().is_empty() && (base == commit || changed.is_empty()) {
         return Envelope::new(
@@ -50,13 +85,18 @@ pub fn verify(flags: &Flags) -> Envelope {
     }
     let diff = match diff {
         Ok(text) => text,
-        Err(message) => return Envelope::new(false, command, message, "Fix the git diff and run again."),
+        Err(message) => {
+            return Envelope::new(false, command, message, "Fix the git diff and run again.")
+        }
     };
     let ranges = parse_ranges(&diff);
     let mut chosen: Vec<(Mutant, String)> = Vec::new();
     let mut package_files = Vec::new();
     for (file, lines) in &ranges {
-        let rel = file.strip_prefix("a/").or_else(|| file.strip_prefix("b/")).unwrap_or(file);
+        let rel = file
+            .strip_prefix("a/")
+            .or_else(|| file.strip_prefix("b/"))
+            .unwrap_or(file);
         if !operators::kind_of(rel) {
             continue;
         }
@@ -74,7 +114,12 @@ pub fn verify(flags: &Flags) -> Envelope {
     if let Some(max_tests) = max_tests {
         package_files.truncate(max_tests);
     }
-    chosen.sort_by(|a, b| a.0.file.cmp(&b.0.file).then(a.0.line.cmp(&b.0.line)).then(a.0.op.cmp(&b.0.op)));
+    chosen.sort_by(|a, b| {
+        a.0.file
+            .cmp(&b.0.file)
+            .then(a.0.line.cmp(&b.0.line))
+            .then(a.0.op.cmp(&b.0.op))
+    });
     let not_run = chosen.len().saturating_sub(max_mutants);
     chosen.truncate(max_mutants);
     let patches = out.join("mutants");
@@ -92,14 +137,25 @@ pub fn verify(flags: &Flags) -> Envelope {
             ("replacement", Value::String(mutant.replacement.clone())),
         ]));
     }
-    let _ = fs::write(patches.join("mutants.json"), json::stringify(&Value::object(vec![("mutants", Value::Array(written.clone()))])));
+    let _ = fs::write(
+        patches.join("mutants.json"),
+        json::stringify(&Value::object(vec![(
+            "mutants",
+            Value::Array(written.clone()),
+        )])),
+    );
     if chosen.is_empty() {
-        return Envelope::new(true, command, "0 mutants on the changed lines. No mutant was introduced.", "Nothing was mutated.")
-            .with_extra("affected", Value::Array(Vec::new()))
-            .with_extra("ran", Value::Int(0))
-            .with_extra("caught", Value::Int(0))
-            .with_extra("missed", Value::Int(0))
-            .with_extra("goldenContract", Value::Array(Vec::new()));
+        return Envelope::new(
+            true,
+            command,
+            "0 mutants on the changed lines. No mutant was introduced.",
+            "Nothing was mutated.",
+        )
+        .with_extra("affected", Value::Array(Vec::new()))
+        .with_extra("ran", Value::Int(0))
+        .with_extra("caught", Value::Int(0))
+        .with_extra("missed", Value::Int(0))
+        .with_extra("goldenContract", Value::Array(Vec::new()));
     }
     let mut run_flags = vec![
         "--package".into(),
@@ -127,14 +183,25 @@ pub fn verify(flags: &Flags) -> Envelope {
         return Envelope::new(false, command, report.summary, report.next);
     }
     let (caught, missed) = count_run(&out.join("run"));
-    Envelope::new(true, command, format!("{} ran, {caught} caught, {missed} missed.", chosen.len()), "A kill is an assertion the suite already had.")
-        .with_extra("affected", Value::Array(package_files.into_iter().map(Value::String).collect()))
-        .with_extra("ran", Value::Int(chosen.len() as i64))
-        .with_extra("caught", Value::Int(caught))
-        .with_extra("missed", Value::Int(missed))
-        .with_extra("notRun", Value::Int(not_run as i64))
-        .with_extra("goldenContract", Value::Array(Vec::new()))
-        .with_extra("operators", Value::String(if wide { "wide" } else { "core" }.into()))
+    Envelope::new(
+        true,
+        command,
+        format!("{} ran, {caught} caught, {missed} missed.", chosen.len()),
+        "A kill is an assertion the suite already had.",
+    )
+    .with_extra(
+        "affected",
+        Value::Array(package_files.into_iter().map(Value::String).collect()),
+    )
+    .with_extra("ran", Value::Int(chosen.len() as i64))
+    .with_extra("caught", Value::Int(caught))
+    .with_extra("missed", Value::Int(missed))
+    .with_extra("notRun", Value::Int(not_run as i64))
+    .with_extra("goldenContract", Value::Array(Vec::new()))
+    .with_extra(
+        "operators",
+        Value::String(if wide { "wide" } else { "core" }.into()),
+    )
 }
 
 fn baseline_only(flags: &Flags, package: &Path, out: &Path, git_note: &str) -> Envelope {
@@ -142,21 +209,41 @@ fn baseline_only(flags: &Flags, package: &Path, out: &Path, git_note: &str) -> E
         return Envelope::new(false, "verify-change", "No suite was run.", git_note);
     };
     let timeout = flags.int("timeout-ms", 120_000).unwrap_or(120_000).max(1);
-    let timed = crate::process::run_shell(suite, Some(package), std::time::Duration::from_millis(timeout));
+    let timed = crate::process::run_shell(
+        suite,
+        Some(package),
+        std::time::Duration::from_millis(timeout),
+    );
     if !timed.spawned || timed.timed_out || timed.status != Some(0) {
-        return Envelope::new(false, "verify-change", "The baseline suite failed. No mutant was introduced.", "Start from a green suite.");
+        return Envelope::new(
+            false,
+            "verify-change",
+            "The baseline suite failed. No mutant was introduced.",
+            "Start from a green suite.",
+        );
     }
     let _ = fs::create_dir_all(out);
-    Envelope::new(true, "verify-change", "The baseline suite passed. No mutant was introduced.", "Pass --base and --commit with a diff to score mutants.")
+    Envelope::new(
+        true,
+        "verify-change",
+        "The baseline suite passed. No mutant was introduced.",
+        "Pass --base and --commit with a diff to score mutants.",
+    )
 }
 
 fn count_run(out: &Path) -> (i64, i64) {
-    let Ok(entries) = fs::read_dir(out.join("results")) else { return (0, 0) };
+    let Ok(entries) = fs::read_dir(out.join("results")) else {
+        return (0, 0);
+    };
     let mut caught = 0i64;
     let mut missed = 0i64;
     for entry in entries.flatten() {
-        let Ok(text) = fs::read_to_string(entry.path()) else { continue };
-        let Ok(value) = json::parse(&text) else { continue };
+        let Ok(text) = fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let Ok(value) = json::parse(&text) else {
+            continue;
+        };
         match value.get("outcome").and_then(Value::as_str) {
             Some("killed") => caught += 1,
             Some("survived") => missed += 1,
@@ -181,9 +268,19 @@ fn parse_ranges(diff: &str) -> Vec<(String, Vec<u32>)> {
             }
         } else if let Some(rest) = line.strip_prefix("@@ ") {
             if let Some(plus) = rest.split_once('+') {
-                let digits: String = plus.1.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+                let digits: String = plus
+                    .1
+                    .chars()
+                    .take_while(|ch| ch.is_ascii_digit())
+                    .collect();
                 if let Ok(start) = digits.parse::<u32>() {
-                    let count = plus.1.split(',').nth(1).and_then(|item| item.split_whitespace().next()).and_then(|item| item.parse::<u32>().ok()).unwrap_or(1);
+                    let count = plus
+                        .1
+                        .split(',')
+                        .nth(1)
+                        .and_then(|item| item.split_whitespace().next())
+                        .and_then(|item| item.parse::<u32>().ok())
+                        .unwrap_or(1);
                     if let Some(row) = rows.iter_mut().find(|(known, _)| known == &file) {
                         for line_no in start..start.saturating_add(count.max(1)) {
                             row.1.push(line_no);
@@ -197,7 +294,12 @@ fn parse_ranges(diff: &str) -> Vec<(String, Vec<u32>)> {
 }
 
 fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git").arg("-C").arg(repo).args(args).output().map_err(|error| error.to_string())?;
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .map_err(|error| error.to_string())?;
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
@@ -206,7 +308,9 @@ fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 fn git_root(path: &Path) -> Option<PathBuf> {
-    git(path, &["rev-parse", "--show-toplevel"]).ok().map(|text| PathBuf::from(text.trim()))
+    git(path, &["rev-parse", "--show-toplevel"])
+        .ok()
+        .map(|text| PathBuf::from(text.trim()))
 }
 
 #[cfg(test)]
@@ -218,14 +322,24 @@ mod tests {
         let root = crate::testdir::TempDir::new("verify");
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("src")).unwrap();
-        let git = |args: &[&str]| { let _ = Command::new("git").arg("-C").arg(&root).args(args).status(); };
+        let git = |args: &[&str]| {
+            let _ = Command::new("git").arg("-C").arg(&root).args(args).status();
+        };
         git(&["init"]);
         git(&["config", "user.email", "a@b.c"]);
         git(&["config", "user.name", "A"]);
-        fs::write(root.join("src/a.js"), "export function f(a, b) { return a && b; }\n").unwrap();
+        fs::write(
+            root.join("src/a.js"),
+            "export function f(a, b) { return a && b; }\n",
+        )
+        .unwrap();
         git(&["add", "."]);
         git(&["commit", "-m", "base"]);
-        fs::write(root.join("src/a.js"), "export function f(a, b) { return a || b; }\n").unwrap();
+        fs::write(
+            root.join("src/a.js"),
+            "export function f(a, b) { return a || b; }\n",
+        )
+        .unwrap();
         let envelope = verify(&Flags::parse(&[
             "--package".into(),
             root.display().to_string(),
@@ -233,7 +347,11 @@ mod tests {
             root.join("out").display().to_string(),
         ]));
         assert!(!envelope.ok, "{}", envelope.summary);
-        assert!(envelope.summary.contains("uncommitted"), "{}", envelope.summary);
+        assert!(
+            envelope.summary.contains("uncommitted"),
+            "{}",
+            envelope.summary
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -51,7 +51,11 @@ pub fn cache_root() -> PathBuf {
     if cfg!(test) {
         return std::env::temp_dir().join("probatio-test-cache");
     }
-    let env = |key: &str| std::env::var_os(key).filter(|value| !value.is_empty()).map(PathBuf::from);
+    let env = |key: &str| {
+        std::env::var_os(key)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
     let base = if cfg!(windows) {
         env("LOCALAPPDATA")
     } else if cfg!(target_os = "macos") {
@@ -121,7 +125,8 @@ pub struct Slot {
 /// another live run holds is skipped. Stale slots and leftovers are swept once the locks are held.
 pub fn acquire(source: &Path, git: bool, count: usize) -> Result<Vec<Slot>, String> {
     let key_dir = cache_root().join(key_for(source));
-    fs::create_dir_all(&key_dir).map_err(|error| format!("{} could not be created: {error}", key_dir.display()))?;
+    fs::create_dir_all(&key_dir)
+        .map_err(|error| format!("{} could not be created: {error}", key_dir.display()))?;
     let _ = fs::write(key_dir.join("source.txt"), source.display().to_string());
     let mut slots = Vec::new();
     for index in 0..MAX_SLOTS {
@@ -130,7 +135,9 @@ pub fn acquire(source: &Path, git: bool, count: usize) -> Result<Vec<Slot>, Stri
         }
         let dir = key_dir.join(index.to_string());
         let _ = fs::create_dir_all(&dir);
-        let Some(lock) = take_lock(&dir) else { continue };
+        let Some(lock) = take_lock(&dir) else {
+            continue;
+        };
         let _ = fs::write(dir.join("used"), "");
         slots.push(Slot {
             tree: dir.join("t"),
@@ -156,7 +163,13 @@ pub fn acquire(source: &Path, git: bool, count: usize) -> Result<Vec<Slot>, Stri
 /// operating system releases it when the process ends, however it ends, so a slot whose lock can
 /// be taken is free, and a slot left by a killed run is free again at once.
 fn take_lock(dir: &Path) -> Option<fs::File> {
-    let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("lock")).ok()?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("lock"))
+        .ok()?;
     file.try_lock().ok()?;
     Some(file)
 }
@@ -167,36 +180,62 @@ impl Slot {
     /// top of the tree) to copy even though git ignores them. Then every dirty file gets the
     /// current time.
     pub fn prepare(&mut self, extra: &[String]) -> Result<(), String> {
-        if fs::symlink_metadata(&self.tree).is_ok() || self.git && registered(&self.source, &self.tree) {
+        if fs::symlink_metadata(&self.tree).is_ok()
+            || self.git && registered(&self.source, &self.tree)
+        {
             remove_tree(&self.source, &self.tree, self.git);
         }
         if fs::symlink_metadata(&self.tree).is_ok() {
             // A process the last suite left behind still holds the old tree. Build beside it; the
             // sweep removes it once nothing holds it. Only the first build here is a full one.
-            let free = (1..8).map(|n| self.dir.join(format!("t{n}"))).find(|other| remove_tree(&self.source, other, self.git));
+            let free = (1..8)
+                .map(|n| self.dir.join(format!("t{n}")))
+                .find(|other| remove_tree(&self.source, other, self.git));
             match free {
                 Some(other) => self.tree = other,
                 None => return Err(format!("{} is held by another process; end it, or set PROBATIO_CACHE_DIR to another folder", self.tree.display())),
             }
         }
-        let mut files = if self.git { git_files(&self.source)? } else { walk_files(&self.source) };
+        let mut files = if self.git {
+            git_files(&self.source)?
+        } else {
+            walk_files(&self.source)
+        };
         for rel in extra {
             let path = self.source.join(rel);
             if path.is_dir() {
-                files.extend(walk_all(&path).into_iter().map(|inner| format!("{}/{inner}", rel.trim_end_matches('/'))));
+                files.extend(
+                    walk_all(&path)
+                        .into_iter()
+                        .map(|inner| format!("{}/{inner}", rel.trim_end_matches('/'))),
+                );
             } else if path.is_file() {
                 files.push(rel.clone());
             }
         }
         files.sort();
         files.dedup();
-        self.longest = files.iter().max_by_key(|rel| rel.chars().count()).cloned().unwrap_or_default();
+        self.longest = files
+            .iter()
+            .max_by_key(|rel| rel.chars().count())
+            .cloned()
+            .unwrap_or_default();
         if let Some(refusal) = path_limit_refusal(&self.tree, &self.longest, cfg!(windows)) {
             return Err(refusal);
         }
         if self.git {
-            git(&self.source, &["worktree", "add", "--detach", "--no-checkout", &self.tree.display().to_string(), "HEAD"])
-                .map_err(|error| format!("git worktree add failed: {error}"))?;
+            git(
+                &self.source,
+                &[
+                    "worktree",
+                    "add",
+                    "--detach",
+                    "--no-checkout",
+                    &self.tree.display().to_string(),
+                    "HEAD",
+                ],
+            )
+            .map_err(|error| format!("git worktree add failed: {error}"))?;
             // Fill the index from HEAD without touching files, so git in the tree sees your edits.
             let _ = git(&self.tree, &["reset", "-q"]);
         } else {
@@ -239,9 +278,18 @@ impl Slot {
     pub fn checkout(&mut self, commit: &str) -> Result<(), String> {
         remove_tree(&self.source, &self.tree, self.git);
         self.manifest.clear();
-        git(&self.source, &["worktree", "add", "--detach", &self.tree.display().to_string(), commit])
-            .map(|_| ())
-            .map_err(|error| format!("git worktree add failed: {error}"))
+        git(
+            &self.source,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                &self.tree.display().to_string(),
+                commit,
+            ],
+        )
+        .map(|_| ())
+        .map_err(|error| format!("git worktree add failed: {error}"))
     }
 
     /// Note a file a mutant is about to edit, before the edit, so a crash still leaves the record.
@@ -252,7 +300,10 @@ impl Slot {
             return;
         }
         dirty.push(rel);
-        let _ = fs::write(self.dir.join("dirty.txt"), format!("{}\n", dirty.join("\n")));
+        let _ = fs::write(
+            self.dir.join("dirty.txt"),
+            format!("{}\n", dirty.join("\n")),
+        );
     }
 
     fn dirty(&self) -> Vec<String> {
@@ -297,7 +348,8 @@ impl Slot {
             return Ok(());
         };
         if let Some(parent) = to.parent() {
-            fs::create_dir_all(parent).map_err(|error| format!("{} could not be created: {error}", parent.display()))?;
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("{} could not be created: {error}", parent.display()))?;
         }
         if meta.file_type().is_symlink() {
             // A tracked symlink stays a link to the same target, as a checkout would make it.
@@ -312,9 +364,14 @@ impl Slot {
             return Ok(());
         }
         clear_readonly(&to);
-        fs::copy(&from, &to).map_err(|error| format!("{rel} could not be copied into the mutant tree: {error}"))?;
+        fs::copy(&from, &to)
+            .map_err(|error| format!("{rel} could not be copied into the mutant tree: {error}"))?;
         clear_readonly(&to);
-        let when = if keep_mtime { meta.modified().unwrap_or_else(|_| SystemTime::now()) } else { SystemTime::now() };
+        let when = if keep_mtime {
+            meta.modified().unwrap_or_else(|_| SystemTime::now())
+        } else {
+            SystemTime::now()
+        };
         set_mtime(&to, when);
         self.record(rel);
         Ok(())
@@ -322,13 +379,17 @@ impl Slot {
 
     /// Write a snapshot file into the tree with the current time.
     fn restore(&mut self, rel: &str) -> Result<(), String> {
-        let Some(bytes) = self.snapshot.get(rel) else { return Ok(()) };
+        let Some(bytes) = self.snapshot.get(rel) else {
+            return Ok(());
+        };
         let to = self.tree.join(rel);
         if let Some(parent) = to.parent() {
-            fs::create_dir_all(parent).map_err(|error| format!("{} could not be created: {error}", parent.display()))?;
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("{} could not be created: {error}", parent.display()))?;
         }
         clear_readonly(&to);
-        fs::write(&to, bytes).map_err(|error| format!("{rel} could not be restored in the mutant tree: {error}"))?;
+        fs::write(&to, bytes)
+            .map_err(|error| format!("{rel} could not be restored in the mutant tree: {error}"))?;
         set_mtime(&to, SystemTime::now());
         self.record(rel);
         Ok(())
@@ -341,20 +402,32 @@ impl Slot {
     }
 
     fn remove_extras(&mut self, dir: &Path, prefix: &str) {
-        let Ok(entries) = fs::read_dir(dir) else { return };
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if prefix.is_empty() && name == ".git" {
                 continue;
             }
-            let Ok(kind) = entry.file_type() else { continue };
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
             if kind.is_symlink() || (kind.is_dir() && name == "node_modules") {
                 continue;
             }
-            let rel = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
+            let rel = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
             if kind.is_dir() {
                 self.remove_extras(&entry.path(), &rel);
-                if !self.manifest.keys().any(|known| known.starts_with(&format!("{rel}/"))) {
+                if !self
+                    .manifest
+                    .keys()
+                    .any(|known| known.starts_with(&format!("{rel}/")))
+                {
                     let _ = remove_dir_robust(&entry.path());
                 }
             } else if !self.manifest.contains_key(&rel) {
@@ -377,14 +450,31 @@ impl Drop for Slot {
 /// and are not copied. An embedded checkout, such as another worktree inside this one, is not
 /// part of this checkout and is skipped.
 fn git_files(root: &Path) -> Result<Vec<String>, String> {
-    let list = |args: &[&str]| git(root, args).map_err(|error| format!("git ls-files failed: {error}"));
+    let list =
+        |args: &[&str]| git(root, args).map_err(|error| format!("git ls-files failed: {error}"));
     let tracked = list(&["ls-files", "-z", "--cached"])?;
     let untracked = list(&["ls-files", "-z", "--others", "--exclude-standard"])?;
-    let keep = |rel: &&str| !rel.is_empty() && !rel.ends_with('/') && !rel.split('/').any(|part| part == ".probatio" || part == ".git");
+    let keep = |rel: &&str| {
+        !rel.is_empty()
+            && !rel.ends_with('/')
+            && !rel
+                .split('/')
+                .any(|part| part == ".probatio" || part == ".git")
+    };
     // An untracked `node_modules`, `target`, or `dist` that git was not told to ignore is still
     // installed packages or build output: `node_modules` is linked in, and the rest is not source.
-    let mut files: Vec<String> = tracked.split('\0').filter(keep).map(str::to_string).collect();
-    files.extend(untracked.split('\0').filter(keep).filter(|rel| !rel.split('/').any(crate::runner::skipped_in_copy)).map(str::to_string));
+    let mut files: Vec<String> = tracked
+        .split('\0')
+        .filter(keep)
+        .map(str::to_string)
+        .collect();
+    files.extend(
+        untracked
+            .split('\0')
+            .filter(keep)
+            .filter(|rel| !rel.split('/').any(crate::runner::skipped_in_copy))
+            .map(str::to_string),
+    );
     files.sort();
     files.dedup();
     Ok(files)
@@ -402,14 +492,22 @@ fn walk_all(root: &Path) -> Vec<String> {
 
 fn walk_with(root: &Path, skip: bool) -> Vec<String> {
     fn walk(dir: &Path, prefix: &str, skip: bool, out: &mut Vec<String>) {
-        let Ok(entries) = fs::read_dir(dir) else { return };
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if name == ".git" || (skip && crate::runner::skipped_in_copy(&name)) {
                 continue;
             }
-            let Ok(kind) = entry.file_type() else { continue };
-            let rel = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let rel = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
             if kind.is_dir() {
                 walk(&entry.path(), &rel, skip, out);
             } else if kind.is_file() {
@@ -432,7 +530,11 @@ fn link_like(from: &Path, target: &Path, to: &Path) {
     }
     #[cfg(windows)]
     {
-        let made = if from.is_dir() { std::os::windows::fs::symlink_dir(target, to) } else { std::os::windows::fs::symlink_file(target, to) };
+        let made = if from.is_dir() {
+            std::os::windows::fs::symlink_dir(target, to)
+        } else {
+            std::os::windows::fs::symlink_file(target, to)
+        };
         if made.is_err() && from.is_file() {
             let _ = fs::copy(from, to);
         }
@@ -445,7 +547,12 @@ fn link_like(from: &Path, target: &Path, to: &Path) {
 
 fn stat(path: &Path) -> Option<(u64, SystemTime)> {
     let meta = fs::symlink_metadata(path).ok()?;
-    meta.is_file().then(|| (meta.len(), meta.modified().unwrap_or(SystemTime::UNIX_EPOCH)))
+    meta.is_file().then(|| {
+        (
+            meta.len(),
+            meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+        )
+    })
 }
 
 fn set_mtime(path: &Path, when: SystemTime) {
@@ -467,14 +574,27 @@ fn clear_readonly(path: &Path) {
 
 /// True when git lists `tree` as a worktree of `repo`.
 fn registered(repo: &Path, tree: &Path) -> bool {
-    let Ok(list) = git(repo, &["worktree", "list", "--porcelain"]) else { return false };
+    let Ok(list) = git(repo, &["worktree", "list", "--porcelain"]) else {
+        return false;
+    };
     let want = normal(tree);
-    list.lines().filter_map(|line| line.strip_prefix("worktree ")).any(|path| normal(Path::new(path)) == want)
+    list.lines()
+        .filter_map(|line| line.strip_prefix("worktree "))
+        .any(|path| normal(Path::new(path)) == want)
 }
 
 fn normal(path: &Path) -> String {
-    let text = path.display().to_string().replace('\\', "/").trim_end_matches('/').to_string();
-    if cfg!(windows) { text.to_ascii_lowercase() } else { text }
+    let text = path
+        .display()
+        .to_string()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string();
+    if cfg!(windows) {
+        text.to_ascii_lowercase()
+    } else {
+        text
+    }
 }
 
 /// Remove a mutant tree: its links first, then `git worktree remove --force`, then a delete that
@@ -483,7 +603,10 @@ fn normal(path: &Path) -> String {
 pub fn remove_tree(repo: &Path, tree: &Path, git_tree: bool) -> bool {
     crate::worktree::unlink_links(tree);
     if git_tree {
-        let _ = git(repo, &["worktree", "remove", "--force", &tree.display().to_string()]);
+        let _ = git(
+            repo,
+            &["worktree", "remove", "--force", &tree.display().to_string()],
+        );
     }
     let gone = remove_dir_robust(tree);
     if git_tree {
@@ -515,9 +638,13 @@ pub fn remove_dir_robust(path: &Path) -> bool {
 
 fn clear_readonly_tree(dir: &Path) {
     clear_readonly(dir);
-    let Ok(entries) = fs::read_dir(dir) else { return };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
     for entry in entries.flatten() {
-        let Ok(kind) = entry.file_type() else { continue };
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
         if kind.is_symlink() {
             continue;
         }
@@ -542,17 +669,30 @@ pub fn sweep(source: &Path) -> Vec<String> {
             let name = key.file_name().to_string_lossy().into_owned();
             // Only checkout keys (8 hex digits, or 16 in the 0.8 layout); `jobs/` and anything else
             // is left alone.
-            if !key_dir.is_dir() || !(name.len() == 8 || name.len() == 16) || !name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            if !key_dir.is_dir()
+                || !(name.len() == 8 || name.len() == 16)
+                || !name.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
                 continue;
             }
             let old_layout = name.len() == 16;
             let mine = key.file_name().to_string_lossy() == own;
-            let recorded = fs::read_to_string(key_dir.join("source.txt")).ok().map(PathBuf::from);
-            let repo = if mine { Some(source.to_path_buf()) } else { recorded.clone() };
+            let recorded = fs::read_to_string(key_dir.join("source.txt"))
+                .ok()
+                .map(PathBuf::from);
+            let repo = if mine {
+                Some(source.to_path_buf())
+            } else {
+                recorded.clone()
+            };
             let mut live = false;
             // A checkout's folder that has no slot stamp yet is as new as the folder itself.
-            let mut newest = fs::metadata(&key_dir).and_then(|meta| meta.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
-            let Ok(slots) = fs::read_dir(&key_dir) else { continue };
+            let mut newest = fs::metadata(&key_dir)
+                .and_then(|meta| meta.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            let Ok(slots) = fs::read_dir(&key_dir) else {
+                continue;
+            };
             for slot in slots.flatten() {
                 let dir = slot.path();
                 if !dir.is_dir() {
@@ -567,7 +707,13 @@ pub fn sweep(source: &Path) -> Vec<String> {
                     newest = newest.max(used);
                 }
                 let trees = fs::read_dir(&dir)
-                    .map(|entries| entries.flatten().filter(|entry| is_tree_name(&entry.file_name().to_string_lossy())).map(|entry| entry.path()).collect::<Vec<_>>())
+                    .map(|entries| {
+                        entries
+                            .flatten()
+                            .filter(|entry| is_tree_name(&entry.file_name().to_string_lossy()))
+                            .map(|entry| entry.path())
+                            .collect::<Vec<_>>()
+                    })
                     .unwrap_or_default();
                 for tree in trees {
                     let git_tree = tree.join(".git").exists();
@@ -595,23 +741,37 @@ pub fn sweep(source: &Path) -> Vec<String> {
 
 /// A slot's tree: `t`, `t1` to `t7`, or 0.8's `tree` and `tree-<n>`.
 fn is_tree_name(name: &str) -> bool {
-    name.starts_with("tree") || name.strip_prefix('t').is_some_and(|rest| rest.bytes().all(|byte| byte.is_ascii_digit()))
+    name.starts_with("tree")
+        || name
+            .strip_prefix('t')
+            .is_some_and(|rest| rest.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 /// 0.7 left `probatio-<16 hex>-<n>` worktrees, `probatio-copy-<16 hex>-m<12 hex>` copies, and
 /// `probatio-cargo-<16 hex>-<n>` target directories in the temp folder when it was killed.
 fn sweep_legacy(temp: &Path) -> Vec<String> {
     let mut removed = Vec::new();
-    let Ok(entries) = fs::read_dir(temp) else { return removed };
+    let Ok(entries) = fs::read_dir(temp) else {
+        return removed;
+    };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(kind) = legacy_kind(&name) else { continue };
+        let Some(kind) = legacy_kind(&name) else {
+            continue;
+        };
         let path = entry.path();
-        let age = fs::metadata(&path).and_then(|meta| meta.modified()).ok().and_then(|when| SystemTime::now().duration_since(when).ok());
+        let age = fs::metadata(&path)
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|when| SystemTime::now().duration_since(when).ok());
         if age.is_none_or(|age| age < STALE_LEGACY) {
             continue;
         }
-        let common = if kind == Legacy::Worktree { common_dir_of(&path) } else { None };
+        let common = if kind == Legacy::Worktree {
+            common_dir_of(&path)
+        } else {
+            None
+        };
         if remove_dir_robust(&path) {
             if let Some(common) = common {
                 let _ = Command::new("git")
@@ -637,7 +797,9 @@ enum Legacy {
 }
 
 fn legacy_kind(name: &str) -> Option<Legacy> {
-    let hex = |text: &str, len: usize| text.len() == len && text.bytes().all(|byte| byte.is_ascii_hexdigit());
+    let hex = |text: &str, len: usize| {
+        text.len() == len && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+    };
     let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
     let rest = name.strip_prefix("probatio-")?;
     if let Some(rest) = rest.strip_prefix("cargo-") {
@@ -646,7 +808,8 @@ fn legacy_kind(name: &str) -> Option<Legacy> {
     }
     if let Some(rest) = rest.strip_prefix("copy-") {
         let (id, mutant) = rest.split_once('-')?;
-        return (hex(id, 16) && mutant.starts_with('m') && hex(&mutant[1..], 12)).then_some(Legacy::Copy);
+        return (hex(id, 16) && mutant.starts_with('m') && hex(&mutant[1..], 12))
+            .then_some(Legacy::Copy);
     }
     let (id, slot) = rest.rsplit_once('-')?;
     (hex(id, 16) && digits(slot)).then_some(Legacy::Worktree)
@@ -681,11 +844,28 @@ mod tests {
 
     #[test]
     fn legacy_names_are_known_and_others_are_not() {
-        assert_eq!(legacy_kind("probatio-aeb1b487cedf6ca1-0"), Some(Legacy::Worktree));
-        assert_eq!(legacy_kind("probatio-cargo-9b4927f54689f310-0"), Some(Legacy::Target));
-        assert_eq!(legacy_kind("probatio-copy-9b4927f54689f310-m0123456789ab"), Some(Legacy::Copy));
+        assert_eq!(
+            legacy_kind("probatio-aeb1b487cedf6ca1-0"),
+            Some(Legacy::Worktree)
+        );
+        assert_eq!(
+            legacy_kind("probatio-cargo-9b4927f54689f310-0"),
+            Some(Legacy::Target)
+        );
+        assert_eq!(
+            legacy_kind("probatio-copy-9b4927f54689f310-m0123456789ab"),
+            Some(Legacy::Copy)
+        );
         // A test's own folder is never taken for a run's leftover, whatever its age.
-        for name in ["probatio-test-cli-tokens-10104-3", "probatio-test-timeout-2976-43", "probatio-cli-tokens-10104", "probatio-diff-19824", "probatio-grec-42768-0", "probatio-bench-js", "probatio-cache"] {
+        for name in [
+            "probatio-test-cli-tokens-10104-3",
+            "probatio-test-timeout-2976-43",
+            "probatio-cli-tokens-10104",
+            "probatio-diff-19824",
+            "probatio-grec-42768-0",
+            "probatio-bench-js",
+            "probatio-cache",
+        ] {
             assert_eq!(legacy_kind(name), None, "{name}");
         }
     }
@@ -698,17 +878,39 @@ mod tests {
         let key = key_for(Path::new("/some/checkout"));
         assert_eq!(key.len(), 8);
         assert!(key.bytes().all(|byte| byte.is_ascii_hexdigit()));
-        let tree = PathBuf::from("C:\\Users\\someone\\AppData\\Local\\probatio").join(&key).join("0").join("t");
+        let tree = PathBuf::from("C:\\Users\\someone\\AppData\\Local\\probatio")
+            .join(&key)
+            .join("0")
+            .join("t");
         assert_eq!(path_chars(&tree), 52);
         assert_eq!(path_chars(Path::new(r"\\?\C:\a")), 4);
         let near = "a/".repeat(102) + "b.rs";
         assert_eq!(52 + 1 + near.len(), 261);
-        let refusal = path_limit_refusal(&tree, &near, true).expect("261 characters is past the limit");
-        assert!(refusal.contains("261 characters") && refusal.contains("PROBATIO_CACHE_DIR"), "{refusal}");
-        assert!(path_limit_refusal(&tree, &near[1..], true).is_some(), "260 characters is the limit");
-        assert!(path_limit_refusal(&tree, &near[2..], true).is_none(), "259 characters fit");
-        assert!(path_limit_refusal(&tree, &near, false).is_none(), "the limit is Windows only");
-        assert!(is_tree_name("t") && is_tree_name("t3") && is_tree_name("tree-2") && !is_tree_name("b") && !is_tree_name("target"));
+        let refusal =
+            path_limit_refusal(&tree, &near, true).expect("261 characters is past the limit");
+        assert!(
+            refusal.contains("261 characters") && refusal.contains("PROBATIO_CACHE_DIR"),
+            "{refusal}"
+        );
+        assert!(
+            path_limit_refusal(&tree, &near[1..], true).is_some(),
+            "260 characters is the limit"
+        );
+        assert!(
+            path_limit_refusal(&tree, &near[2..], true).is_none(),
+            "259 characters fit"
+        );
+        assert!(
+            path_limit_refusal(&tree, &near, false).is_none(),
+            "the limit is Windows only"
+        );
+        assert!(
+            is_tree_name("t")
+                && is_tree_name("t3")
+                && is_tree_name("tree-2")
+                && !is_tree_name("b")
+                && !is_tree_name("target")
+        );
     }
 
     /// A slot's lock is held while its file is open and free once it is closed, which is what
@@ -740,8 +942,17 @@ mod tests {
     }
 
     fn git_ok(dir: &Path, args: &[&str]) {
-        let output = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
-        assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     fn mtime(path: &Path) -> SystemTime {
@@ -766,7 +977,19 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink("src/a.rs", repo.join("link.rs")).unwrap();
         git_ok(&repo, &["add", "."]);
-        git_ok(&repo, &["-c", "user.email=a@b.c", "-c", "user.name=a", "commit", "-q", "-m", "init"]);
+        git_ok(
+            &repo,
+            &[
+                "-c",
+                "user.email=a@b.c",
+                "-c",
+                "user.name=a",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ],
+        );
         fs::write(repo.join("big/cache.bin"), "ignored\n").unwrap();
         fs::write(repo.join("new.rs"), "untracked\n").unwrap();
         let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
@@ -782,7 +1005,11 @@ mod tests {
         assert!(tree.join("new.rs").is_file() && tree.join(".git").exists());
         assert!(!tree.join("big").exists(), "an ignored folder was copied");
         #[cfg(unix)]
-        assert_eq!(fs::read_link(tree.join("link.rs")).unwrap(), Path::new("src/a.rs"), "a tracked symlink is a link in the tree");
+        assert_eq!(
+            fs::read_link(tree.join("link.rs")).unwrap(),
+            Path::new("src/a.rs"),
+            "a tracked symlink is a link in the tree"
+        );
 
         slot.mark_dirty("src/a.rs");
         fs::write(tree.join("src/a.rs"), "MUTATED\n").unwrap();
@@ -797,9 +1024,15 @@ mod tests {
 
         let mut again = acquire(&repo, true, 1).unwrap();
         again[0].prepare(&["big".to_string()]).unwrap();
-        assert!(again[0].tree.join("big/cache.bin").is_file(), "a folder named in copy was not copied");
+        assert!(
+            again[0].tree.join("big/cache.bin").is_file(),
+            "a folder named in copy was not copied"
+        );
         let tree = again[0].tree.clone();
-        assert!(mtime(&tree.join("src/a.rs")) > old, "a file a mutant edited kept its old mtime");
+        assert!(
+            mtime(&tree.join("src/a.rs")) > old,
+            "a file a mutant edited kept its old mtime"
+        );
         assert_eq!(mtime(&tree.join("keep.txt")), old);
         drop(again);
         let _ = fs::remove_dir_all(&repo);

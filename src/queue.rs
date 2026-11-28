@@ -10,7 +10,9 @@ pub fn safe_file_part(value: &str) -> bool {
     !value.is_empty()
         && value != "."
         && value != ".."
-        && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
 pub fn seed(root: &Path, ids: &[String]) -> Result<Vec<String>, String> {
@@ -35,7 +37,13 @@ pub fn seed(root: &Path, ids: &[String]) -> Result<Vec<String>, String> {
     Ok(written)
 }
 
-pub fn claim(root: &Path, id: &str, agent: &str, now: u64, lease_ms: u64) -> Result<(bool, String), String> {
+pub fn claim(
+    root: &Path,
+    id: &str,
+    agent: &str,
+    now: u64,
+    lease_ms: u64,
+) -> Result<(bool, String), String> {
     if !safe_file_part(id) || !safe_file_part(agent) {
         return Ok((false, "agent and id must be a single file name.".into()));
     }
@@ -66,7 +74,11 @@ pub fn reap(root: &Path, now: u64) -> Result<Vec<String>, String> {
         return Ok(Vec::new());
     }
     fs::create_dir_all(&queue).map_err(|error| error.to_string())?;
-    let mut names = fs::read_dir(&claimed).map_err(|error| error.to_string())?.filter_map(|item| item.ok()).map(|item| item.file_name()).collect::<Vec<_>>();
+    let mut names = fs::read_dir(&claimed)
+        .map_err(|error| error.to_string())?
+        .filter_map(|item| item.ok())
+        .map(|item| item.file_name())
+        .collect::<Vec<_>>();
     names.sort();
     let mut returned = Vec::new();
     for name in names {
@@ -75,13 +87,21 @@ pub fn reap(root: &Path, now: u64) -> Result<Vec<String>, String> {
             continue;
         }
         let file = claimed.join(name.as_ref());
-        let Ok(text) = fs::read_to_string(&file) else { continue };
-        let Ok(value) = json::parse(&text) else { continue };
-        let Some(until) = value.get("leasedUntil").and_then(Value::as_int) else { continue };
+        let Ok(text) = fs::read_to_string(&file) else {
+            continue;
+        };
+        let Ok(value) = json::parse(&text) else {
+            continue;
+        };
+        let Some(until) = value.get("leasedUntil").and_then(Value::as_int) else {
+            continue;
+        };
         if until > now as i64 {
             continue;
         }
-        let Some(id) = value.get("id").and_then(Value::as_str) else { continue };
+        let Some(id) = value.get("id").and_then(Value::as_str) else {
+            continue;
+        };
         if !safe_file_part(id) {
             continue;
         }

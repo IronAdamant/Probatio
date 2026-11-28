@@ -21,20 +21,47 @@ pub struct Build<'a> {
 }
 
 pub fn build(request: &Build) -> Envelope {
-    let Build { package, out, commit, src, tests_dir, max_lines, max_commits, repo: repo_flag } = *request;
+    let Build {
+        package,
+        out,
+        commit,
+        src,
+        tests_dir,
+        max_lines,
+        max_commits,
+        repo: repo_flag,
+    } = *request;
     let repo = if let Some(path) = repo_flag {
         if !path.is_dir() || git(path, &["rev-parse", "--is-inside-work-tree"]).is_err() {
-            return Envelope::new(false, "ledger.build", "repo is not a git repository", "Pass --repo as the git root.");
+            return Envelope::new(
+                false,
+                "ledger.build",
+                "repo is not a git repository",
+                "Pass --repo as the git root.",
+            );
         }
         path.to_path_buf()
     } else if let Some(root) = git_root(package) {
         root
     } else {
-        return Envelope::new(false, "ledger.build", "package is not inside a git repository. Pass --repo.", "Fix the command and run it again.");
+        return Envelope::new(
+            false,
+            "ledger.build",
+            "package is not inside a git repository. Pass --repo.",
+            "Fix the command and run it again.",
+        );
     };
-    let resolved = git(&repo, &["rev-parse", "--verify", &format!("{commit}^{{commit}}")]);
+    let resolved = git(
+        &repo,
+        &["rev-parse", "--verify", &format!("{commit}^{{commit}}")],
+    );
     let Ok(sha) = resolved else {
-        return Envelope::new(false, "ledger.build", "that commit does not resolve", "Pass a commit that exists.");
+        return Envelope::new(
+            false,
+            "ledger.build",
+            "that commit does not resolve",
+            "Pass a commit that exists.",
+        );
     };
     let sha = sha.trim().to_string();
     let mut args = vec!["rev-list".to_string(), "--no-merges".into(), sha.clone()];
@@ -53,32 +80,81 @@ pub fn build(request: &Build) -> Envelope {
             continue;
         }
         scanned += 1;
-        let stat = git(&repo, &["diff", "--numstat", &format!("{commit_id}^"), commit_id, "--", src, tests_dir]).unwrap_or_default();
-        let lines = stat.lines().filter_map(|line| line.split('\t').next().and_then(|item| item.parse::<usize>().ok())).sum::<usize>();
+        let stat = git(
+            &repo,
+            &[
+                "diff",
+                "--numstat",
+                &format!("{commit_id}^"),
+                commit_id,
+                "--",
+                src,
+                tests_dir,
+            ],
+        )
+        .unwrap_or_default();
+        let lines = stat
+            .lines()
+            .filter_map(|line| {
+                line.split('\t')
+                    .next()
+                    .and_then(|item| item.parse::<usize>().ok())
+            })
+            .sum::<usize>();
         let subject = git(&repo, &["log", "-1", "--format=%s", commit_id]).unwrap_or_default();
         let date = git(&repo, &["log", "-1", "--format=%aI", commit_id]).unwrap_or_default();
         let id = commit_id.chars().take(7).collect::<String>();
         if lines > max_lines {
             skipped += 1;
-            entries.push(entry(&id, commit_id, date.trim(), subject.trim(), "skipped", lines, &format!("src diff is {lines} lines, over the {max_lines} line cap")));
+            entries.push(entry(
+                &id,
+                commit_id,
+                date.trim(),
+                subject.trim(),
+                "skipped",
+                lines,
+                &format!("src diff is {lines} lines, over the {max_lines} line cap"),
+            ));
             continue;
         }
         if lines == 0 {
             continue;
         }
-        let bug = git(&repo, &["diff", "-R", &format!("{commit_id}^"), commit_id, "--", src]).unwrap_or_default();
+        let bug = git(
+            &repo,
+            &["diff", "-R", &format!("{commit_id}^"), commit_id, "--", src],
+        )
+        .unwrap_or_default();
         if bug.trim().is_empty() {
             continue;
         }
         if apply_check(&repo, &bug) {
             clean += 1;
             let patch = format!("{id}.patch");
-            let body = format!("# probatio-mutant direction=forward meaning=apply-to-introduce-the-bug\n{bug}");
+            let body = format!(
+                "# probatio-mutant direction=forward meaning=apply-to-introduce-the-bug\n{bug}"
+            );
             let _ = fs::write(out.join(&patch), body);
-            entries.push(entry_patch(&id, commit_id, date.trim(), subject.trim(), "clean", lines, &patch));
+            entries.push(entry_patch(
+                &id,
+                commit_id,
+                date.trim(),
+                subject.trim(),
+                "clean",
+                lines,
+                &patch,
+            ));
         } else {
             hand += 1;
-            entries.push(entry(&id, commit_id, date.trim(), subject.trim(), "hand", lines, "patch does not apply"));
+            entries.push(entry(
+                &id,
+                commit_id,
+                date.trim(),
+                subject.trim(),
+                "hand",
+                lines,
+                "patch does not apply",
+            ));
         }
     }
     let value = Value::object(vec![
@@ -100,15 +176,38 @@ pub fn build(request: &Build) -> Envelope {
     .with_extra("skipped", Value::Int(skipped))
     .with_extra("commitsScanned", Value::Int(scanned))
     .with_extra("commit", Value::String(sha))
-    .with_extra("full", Value::String(out.join("ledger.json").display().to_string()))
+    .with_extra(
+        "full",
+        Value::String(out.join("ledger.json").display().to_string()),
+    )
 }
 
-pub fn check(package: &Path, ledger_dir: &Path, out: &Path, update: bool, message: &str, timeout_ms: u64, extra: &[String]) -> Envelope {
-    let ledger_file = if ledger_dir.is_file() { ledger_dir.to_path_buf() } else { ledger_dir.join("ledger.json") };
-    let Ok(text) = fs::read_to_string(&ledger_file) else {
-        return Envelope::new(false, "ledger.check", format!("No ledger.json in {}.", ledger_dir.display()), "Run probatio ledger build first.");
+pub fn check(
+    package: &Path,
+    ledger_dir: &Path,
+    out: &Path,
+    update: bool,
+    message: &str,
+    timeout_ms: u64,
+    extra: &[String],
+) -> Envelope {
+    let ledger_file = if ledger_dir.is_file() {
+        ledger_dir.to_path_buf()
+    } else {
+        ledger_dir.join("ledger.json")
     };
-    if text.lines().any(|line| line.trim() == "red") || text.contains("\"status\": \"red\"") || text.contains("\"status\":\"red\"") {
+    let Ok(text) = fs::read_to_string(&ledger_file) else {
+        return Envelope::new(
+            false,
+            "ledger.check",
+            format!("No ledger.json in {}.", ledger_dir.display()),
+            "Run probatio ledger build first.",
+        );
+    };
+    if text.lines().any(|line| line.trim() == "red")
+        || text.contains("\"status\": \"red\"")
+        || text.contains("\"status\":\"red\"")
+    {
         return Envelope::new(
             false,
             "ledger.check",
@@ -117,31 +216,57 @@ pub fn check(package: &Path, ledger_dir: &Path, out: &Path, update: bool, messag
         );
     }
     let Ok(value) = json::parse(&text) else {
-        return Envelope::new(false, "ledger.check", "ledger.json is not JSON.", "Rebuild the ledger.");
+        return Envelope::new(
+            false,
+            "ledger.check",
+            "ledger.json is not JSON.",
+            "Rebuild the ledger.",
+        );
     };
     let Some(Value::Array(entries)) = value.get("entries") else {
-        return Envelope::new(false, "ledger.check", "The ledger has no bug that applies.", "Rebuild the ledger, or write a hand-made mutant for a fix.");
+        return Envelope::new(
+            false,
+            "ledger.check",
+            "The ledger has no bug that applies.",
+            "Rebuild the ledger, or write a hand-made mutant for a fix.",
+        );
     };
     let parent = ledger_file.parent().unwrap_or(ledger_dir);
     let guarded: Vec<&Value> = entries
         .iter()
         .filter(|item| {
             let status = item.get("status").and_then(Value::as_str).unwrap_or("");
-            (status == "clean" || status == "handmade") && item.get("patch").and_then(Value::as_str).is_some()
+            (status == "clean" || status == "handmade")
+                && item.get("patch").and_then(Value::as_str).is_some()
         })
         .collect();
     if guarded.is_empty() {
-        return Envelope::new(false, "ledger.check", "The ledger has no bug that applies.", "Rebuild the ledger, or write a hand-made mutant for a fix.");
+        return Envelope::new(
+            false,
+            "ledger.check",
+            "The ledger has no bug that applies.",
+            "Rebuild the ledger, or write a hand-made mutant for a fix.",
+        );
     }
     let patch_dir = out.join("patches");
     let _ = fs::remove_dir_all(out);
     let _ = fs::create_dir_all(&patch_dir);
     let mut rows = Vec::new();
     for item in &guarded {
-        let Some(patch) = item.get("patch").and_then(Value::as_str) else { continue };
+        let Some(patch) = item.get("patch").and_then(Value::as_str) else {
+            continue;
+        };
         let source = parent.join(patch);
         if !source.is_file() {
-            return Envelope::new(false, "ledger.check", format!("{patch} is listed in ledger.json and is not in {}.", parent.display()), "Restore the patch or rebuild the ledger.");
+            return Envelope::new(
+                false,
+                "ledger.check",
+                format!(
+                    "{patch} is listed in ledger.json and is not in {}.",
+                    parent.display()
+                ),
+                "Restore the patch or rebuild the ledger.",
+            );
         }
         let _ = fs::copy(&source, patch_dir.join(patch));
         rows.push(mutant_from_patch(&source, item));
@@ -165,7 +290,12 @@ pub fn check(package: &Path, ledger_dir: &Path, out: &Path, update: bool, messag
     args.extend_from_slice(extra);
     let report = crate::runner::run(&crate::args::Flags::parse(&args));
     if !report.ok {
-        return Envelope::new(false, "ledger.check", format!("The ledger run did not score: {}", report.summary), report.next);
+        return Envelope::new(
+            false,
+            "ledger.check",
+            format!("The ledger run did not score: {}", report.summary),
+            report.next,
+        );
     }
     let allowed = golden_changes(message);
     let mut regressed = Vec::new();
@@ -176,12 +306,20 @@ pub fn check(package: &Path, ledger_dir: &Path, out: &Path, update: bool, messag
     for item in &guarded {
         let id = item.get("id").and_then(Value::as_str).unwrap_or("");
         let patch = item.get("patch").and_then(Value::as_str).unwrap_or("");
-        let patch_id = Path::new(patch).file_stem().and_then(|item| item.to_str()).unwrap_or(id);
+        let patch_id = Path::new(patch)
+            .file_stem()
+            .and_then(|item| item.to_str())
+            .unwrap_or(id);
         let result_path = run_out.join("results").join(format!("{patch_id}.json"));
         let outcome = fs::read_to_string(&result_path)
             .ok()
             .and_then(|text| json::parse(&text).ok())
-            .and_then(|value| value.get("outcome").and_then(Value::as_str).map(str::to_string))
+            .and_then(|value| {
+                value
+                    .get("outcome")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
             .unwrap_or_else(|| "missing".into());
         if outcome == "killed" {
             killed += 1;
@@ -190,7 +328,14 @@ pub fn check(package: &Path, ledger_dir: &Path, out: &Path, update: bool, messag
         let recorded = fs::read_to_string(&golden_file)
             .ok()
             .and_then(|text| json::parse(&text).ok())
-            .and_then(|value| value.get("rows").and_then(|rows| rows.get(id)).and_then(|row| row.get("outcome")).and_then(Value::as_str).map(str::to_string));
+            .and_then(|value| {
+                value
+                    .get("rows")
+                    .and_then(|rows| rows.get(id))
+                    .and_then(|row| row.get("outcome"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            });
         let regression = recorded.as_deref() == Some("killed") && outcome != "killed";
         if recorded.is_none() {
             unrecorded.push(id.to_string());
@@ -200,10 +345,16 @@ pub fn check(package: &Path, ledger_dir: &Path, out: &Path, update: bool, messag
             changed.push(id.to_string());
         }
         let differs = recorded.as_deref() != Some(outcome.as_str());
-        if differs && recorded.is_some() && !regression && !allowed.iter().any(|(name, _)| name == id) {
+        if differs
+            && recorded.is_some()
+            && !regression
+            && !allowed.iter().any(|(name, _)| name == id)
+        {
             unauthorized.push(id.to_string());
         }
-        let refresh = update && !regression && (recorded.is_none() || !differs || allowed.iter().any(|(name, _)| name == id));
+        let refresh = update
+            && !regression
+            && (recorded.is_none() || !differs || allowed.iter().any(|(name, _)| name == id));
         if refresh {
             let body = Value::object(vec![(
                 "rows",
@@ -220,7 +371,12 @@ pub fn check(package: &Path, ledger_dir: &Path, out: &Path, update: bool, messag
             let _ = fs::write(&golden_file, json::stringify(&body));
         }
     }
-    let ok = regressed.is_empty() && if update { unauthorized.is_empty() } else { changed.is_empty() && unrecorded.is_empty() };
+    let ok = regressed.is_empty()
+        && if update {
+            unauthorized.is_empty()
+        } else {
+            changed.is_empty() && unrecorded.is_empty()
+        };
     let mut parts = vec![format!("{killed} of {} ledger bugs caught.", guarded.len())];
     if !regressed.is_empty() {
         parts.push(format!("Regressed: {}.", regressed.join(", ")));
@@ -245,9 +401,18 @@ pub fn check(package: &Path, ledger_dir: &Path, out: &Path, update: bool, messag
     Envelope::new(ok, "ledger.check", parts.join(" "), next)
         .with_extra("caught", Value::Int(killed))
         .with_extra("total", Value::Int(guarded.len() as i64))
-        .with_extra("regressed", Value::Array(regressed.into_iter().map(Value::String).collect()))
-        .with_extra("changed", Value::Array(changed.into_iter().map(Value::String).collect()))
-        .with_extra("unrecorded", Value::Array(unrecorded.into_iter().map(Value::String).collect()))
+        .with_extra(
+            "regressed",
+            Value::Array(regressed.into_iter().map(Value::String).collect()),
+        )
+        .with_extra(
+            "changed",
+            Value::Array(changed.into_iter().map(Value::String).collect()),
+        )
+        .with_extra(
+            "unrecorded",
+            Value::Array(unrecorded.into_iter().map(Value::String).collect()),
+        )
 }
 
 fn reason(outcome: &str) -> &'static str {
@@ -265,7 +430,11 @@ fn reason(outcome: &str) -> &'static str {
 }
 
 fn mutant_from_patch(path: &Path, item: &Value) -> Value {
-    let id = path.file_stem().and_then(|name| name.to_str()).unwrap_or("m").to_string();
+    let id = path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or("m")
+        .to_string();
     let file = item
         .get("files")
         .and_then(|value| match value {
@@ -285,11 +454,27 @@ fn mutant_from_patch(path: &Path, item: &Value) -> Value {
         ("op", Value::String("ledger".into())),
         ("original", Value::String(String::new())),
         ("replacement", Value::String(String::new())),
-        ("patch", Value::String(path.file_name().and_then(|name| name.to_str()).unwrap_or("").into())),
+        (
+            "patch",
+            Value::String(
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("")
+                    .into(),
+            ),
+        ),
     ])
 }
 
-fn entry(id: &str, commit: &str, date: &str, subject: &str, status: &str, lines: usize, reason: &str) -> Value {
+fn entry(
+    id: &str,
+    commit: &str,
+    date: &str,
+    subject: &str,
+    status: &str,
+    lines: usize,
+    reason: &str,
+) -> Value {
     Value::object(vec![
         ("id", Value::String(id.into())),
         ("commit", Value::String(commit.into())),
@@ -303,7 +488,15 @@ fn entry(id: &str, commit: &str, date: &str, subject: &str, status: &str, lines:
     ])
 }
 
-fn entry_patch(id: &str, commit: &str, date: &str, subject: &str, status: &str, lines: usize, patch: &str) -> Value {
+fn entry_patch(
+    id: &str,
+    commit: &str,
+    date: &str,
+    subject: &str,
+    status: &str,
+    lines: usize,
+    patch: &str,
+) -> Value {
     Value::object(vec![
         ("id", Value::String(id.into())),
         ("commit", Value::String(commit.into())),
@@ -319,9 +512,14 @@ fn entry_patch(id: &str, commit: &str, date: &str, subject: &str, status: &str, 
 
 fn apply_check(repo: &Path, diff: &str) -> bool {
     let mut child = Command::new("git");
-    child.arg("-C").arg(repo).args(["apply", "--check", "--whitespace=nowarn", "-"]);
+    child
+        .arg("-C")
+        .arg(repo)
+        .args(["apply", "--check", "--whitespace=nowarn", "-"]);
     child.stdin(std::process::Stdio::piped());
-    let Ok(mut child) = child.spawn() else { return false };
+    let Ok(mut child) = child.spawn() else {
+        return false;
+    };
     if let Some(mut stdin) = child.stdin.take() {
         use std::io::Write;
         let _ = stdin.write_all(diff.as_bytes());
@@ -330,7 +528,12 @@ fn apply_check(repo: &Path, diff: &str) -> bool {
 }
 
 fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git").arg("-C").arg(repo).args(args).output().map_err(|error| error.to_string())?;
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .map_err(|error| error.to_string())?;
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
@@ -339,7 +542,9 @@ fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 fn git_root(path: &Path) -> Option<PathBuf> {
-    git(path, &["rev-parse", "--show-toplevel"]).ok().map(|text| PathBuf::from(text.trim()))
+    git(path, &["rev-parse", "--show-toplevel"])
+        .ok()
+        .map(|text| PathBuf::from(text.trim()))
 }
 
 #[cfg(test)]
@@ -353,28 +558,58 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("src")).unwrap();
         let git = |args: &[&str]| {
-            Command::new("git").arg("-C").arg(&root).args(args).status().unwrap();
+            Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .status()
+                .unwrap();
         };
         git(&["init"]);
         git(&["config", "user.email", "a@b.c"]);
         git(&["config", "user.name", "A"]);
-        fs::write(root.join("src/a.js"), "export function f(a, b) { return a && b; }\n").unwrap();
+        fs::write(
+            root.join("src/a.js"),
+            "export function f(a, b) { return a && b; }\n",
+        )
+        .unwrap();
         git(&["add", "."]);
         git(&["commit", "-m", "base"]);
-        fs::write(root.join("src/a.js"), "export function f(a, b) { return a || b; }\n").unwrap();
+        fs::write(
+            root.join("src/a.js"),
+            "export function f(a, b) { return a || b; }\n",
+        )
+        .unwrap();
         git(&["add", "."]);
         git(&["commit", "-m", "swap"]);
         let out = root.join("ledger");
-        let envelope = build(&Build { package: &root, out: &out, commit: "HEAD", src: "src", tests_dir: "tests", max_lines: 300, max_commits: None, repo: None });
+        let envelope = build(&Build {
+            package: &root,
+            out: &out,
+            commit: "HEAD",
+            src: "src",
+            tests_dir: "tests",
+            max_lines: 300,
+            max_commits: None,
+            repo: None,
+        });
         assert!(envelope.ok, "{}", envelope.summary);
-        assert!(envelope.summary.contains("reverse cleanly"), "{}", envelope.summary);
+        assert!(
+            envelope.summary.contains("reverse cleanly"),
+            "{}",
+            envelope.summary
+        );
         assert!(out.join("ledger.json").is_file());
         let red = root.join("red.json");
         let body = "{\n  \"status\": \"red\"\n}\n";
         fs::write(&red, body).unwrap();
         let refused = check(&root, &red, &root.join("check"), false, "", 5_000, &[]);
         assert!(!refused.ok);
-        assert!(refused.summary.contains("back in reach"), "{}", refused.summary);
+        assert!(
+            refused.summary.contains("back in reach"),
+            "{}",
+            refused.summary
+        );
         assert_eq!(fs::read_to_string(&red).unwrap(), body);
         let _ = fs::remove_dir_all(&root);
     }

@@ -43,13 +43,23 @@ fn env_path(key: &str, default: PathBuf) -> PathBuf {
 fn setup() -> Setup {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let tmp = std::env::temp_dir();
-    let exe = if cfg!(windows) { "probatio.exe" } else { "probatio" };
+    let exe = if cfg!(windows) {
+        "probatio.exe"
+    } else {
+        "probatio"
+    };
     Setup {
         rust: env_path("RUST_BIN", root.join("target").join("release").join(exe)),
         node: std::env::var("TS_NODE").unwrap_or_else(|_| "node".into()),
-        ts: env_path("TS_CLI", tmp.join("probatio-ts").join("dist").join("cli.js")),
+        ts: env_path(
+            "TS_CLI",
+            tmp.join("probatio-ts").join("dist").join("cli.js"),
+        ),
         oss: env_path("BENCH_OSS", tmp.join("itsdangerous")),
-        out: env_path("BENCH_OUT", root.join("scripts").join("benchmark_results.md")),
+        out: env_path(
+            "BENCH_OUT",
+            root.join("scripts").join("benchmark_results.md"),
+        ),
         root,
         tmp,
     }
@@ -66,12 +76,18 @@ fn machine(setup: &Setup) -> String {
     let mem = first_line_value("/proc/meminfo", "MemTotal").unwrap_or_else(|| "unknown".into());
     // Git Bash has a `uname` on Windows that names the MSYS runtime, so Windows asks `ver`.
     let release = if cfg!(windows) {
-        command_text("cmd", &["/C", "ver"]).map(|text| text.trim_start_matches("Microsoft Windows").trim().to_string())
+        command_text("cmd", &["/C", "ver"]).map(|text| {
+            text.trim_start_matches("Microsoft Windows")
+                .trim()
+                .to_string()
+        })
     } else {
         command_text("uname", &["-r"])
     }
     .unwrap_or_else(|| "unknown".into());
-    let cores = thread::available_parallelism().map(|count| count.get()).unwrap_or(0);
+    let cores = thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(0);
     format!(
         "{} {release} {}, {cores} cores, {cpu}, {mem}. Rust binary {}. TypeScript cli {} under {}.",
         os_name(),
@@ -93,7 +109,10 @@ fn os_name() -> &'static str {
 
 fn command_text(program: &str, args: &[&str]) -> Option<String> {
     let output = Command::new(program).args(args).output().ok()?;
-    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 /// Highest VmHWM, in kilobytes, of this pid and its children.
@@ -106,16 +125,26 @@ fn peak_rss(pid: u32) -> u64 {
             continue;
         }
         seen.push(current);
-        let Ok(text) = fs::read_to_string(format!("/proc/{current}/status")) else { continue };
+        let Ok(text) = fs::read_to_string(format!("/proc/{current}/status")) else {
+            continue;
+        };
         for line in text.lines() {
             if let Some(rest) = line.strip_prefix("VmHWM:") {
-                if let Some(kb) = rest.split_whitespace().next().and_then(|value| value.parse::<u64>().ok()) {
+                if let Some(kb) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|value| value.parse::<u64>().ok())
+                {
                     best = best.max(kb);
                 }
             }
         }
-        let kids = fs::read_to_string(format!("/proc/{current}/task/{current}/children")).unwrap_or_default();
-        stack.extend(kids.split_whitespace().filter_map(|item| item.parse::<u32>().ok()));
+        let kids = fs::read_to_string(format!("/proc/{current}/task/{current}/children"))
+            .unwrap_or_default();
+        stack.extend(
+            kids.split_whitespace()
+                .filter_map(|item| item.parse::<u32>().ok()),
+        );
     }
     best
 }
@@ -138,9 +167,16 @@ fn windows_peak_kb(child: &std::process::Child) -> u64 {
         peak_pagefile_usage: usize,
     }
     extern "system" {
-        fn K32GetProcessMemoryInfo(process: *mut std::ffi::c_void, counters: *mut Counters, cb: u32) -> i32;
+        fn K32GetProcessMemoryInfo(
+            process: *mut std::ffi::c_void,
+            counters: *mut Counters,
+            cb: u32,
+        ) -> i32;
     }
-    let mut counters = Counters { cb: std::mem::size_of::<Counters>() as u32, ..Counters::default() };
+    let mut counters = Counters {
+        cb: std::mem::size_of::<Counters>() as u32,
+        ..Counters::default()
+    };
     let ok = unsafe { K32GetProcessMemoryInfo(child.as_raw_handle(), &mut counters, counters.cb) };
     if ok == 0 {
         0
@@ -158,13 +194,25 @@ fn windows_peak_kb(_child: &std::process::Child) -> u64 {
 fn time_command(argv: &[String], cwd: &Path, env: &[(String, String)]) -> (i32, f64, u64, String) {
     let start = Instant::now();
     let mut command = Command::new(&argv[0]);
-    command.args(&argv[1..]).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    command
+        .args(&argv[1..])
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     for (key, value) in env {
         command.env(key, value);
     }
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(error) => return (127, start.elapsed().as_secs_f64() * 1000.0, 0, error.to_string()),
+        Err(error) => {
+            return (
+                127,
+                start.elapsed().as_secs_f64() * 1000.0,
+                0,
+                error.to_string(),
+            )
+        }
     };
     let drain = |pipe: Option<Box<dyn Read + Send>>| {
         thread::spawn(move || {
@@ -177,8 +225,18 @@ fn time_command(argv: &[String], cwd: &Path, env: &[(String, String)]) -> (i32, 
             text
         })
     };
-    let out = drain(child.stdout.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>));
-    let err = drain(child.stderr.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>));
+    let out = drain(
+        child
+            .stdout
+            .take()
+            .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
+    );
+    let err = drain(
+        child
+            .stderr
+            .take()
+            .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
+    );
     let mut rss = 0;
     let status = loop {
         if let Ok(Some(status)) = child.try_wait() {
@@ -189,7 +247,11 @@ fn time_command(argv: &[String], cwd: &Path, env: &[(String, String)]) -> (i32, 
     };
     rss = rss.max(windows_peak_kb(&child));
     let elapsed = start.elapsed().as_secs_f64() * 1000.0;
-    let text = format!("{}{}", out.join().unwrap_or_default(), err.join().unwrap_or_default());
+    let text = format!(
+        "{}{}",
+        out.join().unwrap_or_default(),
+        err.join().unwrap_or_default()
+    );
     (status.code().unwrap_or(0), elapsed, rss, text)
 }
 
@@ -201,11 +263,21 @@ fn median_row(samples: &[f64]) -> String {
     } else {
         (ordered[ordered.len() / 2 - 1] + ordered[ordered.len() / 2]) / 2.0
     };
-    format!("{:.0} ({:.0}-{:.0})", mid, ordered[0], ordered[ordered.len() - 1])
+    format!(
+        "{:.0} ({:.0}-{:.0})",
+        mid,
+        ordered[0],
+        ordered[ordered.len() - 1]
+    )
 }
 
 fn git(path: &Path, args: &[&str]) {
-    let status = Command::new("git").args(args).current_dir(path).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    let status = Command::new("git")
+        .args(args)
+        .current_dir(path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
     if !status.is_ok_and(|status| status.success()) {
         panic!("git {args:?} failed in {}", path.display());
     }
@@ -228,7 +300,10 @@ fn write(path: &Path, text: &str) {
 fn prepare_js(path: &Path) {
     fs::create_dir_all(path.join("src")).unwrap();
     fs::create_dir_all(path.join("test")).unwrap();
-    write(&path.join("package.json"), "{\"scripts\":{\"test\":\"node --test\"}}\n");
+    write(
+        &path.join("package.json"),
+        "{\"scripts\":{\"test\":\"node --test\"}}\n",
+    );
     write(
         &path.join("src").join("calc.js"),
         "export function clamp(n, lo, hi) {\n  if (n < lo) return lo;\n  if (n > hi) return hi;\n  return n;\n}\n\
@@ -274,15 +349,26 @@ fn repeat(argv: &[String], cwd: &Path, env: &[(String, String)]) -> (String, Str
     let mut last = String::new();
     let mut code = 0;
     for index in 0..RUNS {
-        let fresh: Vec<String> = argv.iter().map(|item| item.replace("{run}", &index.to_string())).collect();
+        let fresh: Vec<String> = argv
+            .iter()
+            .map(|item| item.replace("{run}", &index.to_string()))
+            .collect();
         let (exit, elapsed, peak, text) = time_command(&fresh, cwd, env);
         code = exit;
         times.push(elapsed);
         rss.push(peak);
         last = text;
     }
-    let note = if code != 0 { format!(" last exit {code}") } else { String::new() };
-    (median_row(&times) + &note, rss.iter().max().copied().unwrap_or(0).to_string(), last)
+    let note = if code != 0 {
+        format!(" last exit {code}")
+    } else {
+        String::new()
+    };
+    (
+        median_row(&times) + &note,
+        rss.iter().max().copied().unwrap_or(0).to_string(),
+        last,
+    )
 }
 
 fn on_path(program: &str) -> bool {
@@ -290,9 +376,19 @@ fn on_path(program: &str) -> bool {
     if candidate.components().count() > 1 {
         return candidate.is_file();
     }
-    let Some(path) = std::env::var_os("PATH") else { return false };
-    let suffixes: &[&str] = if cfg!(windows) { &["", ".exe", ".cmd", ".bat"] } else { &[""] };
-    std::env::split_paths(&path).any(|dir| suffixes.iter().any(|suffix| dir.join(format!("{program}{suffix}")).is_file()))
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    let suffixes: &[&str] = if cfg!(windows) {
+        &["", ".exe", ".cmd", ".bat"]
+    } else {
+        &[""]
+    };
+    std::env::split_paths(&path).any(|dir| {
+        suffixes
+            .iter()
+            .any(|suffix| dir.join(format!("{program}{suffix}")).is_file())
+    })
 }
 
 struct Report {
@@ -311,10 +407,18 @@ fn main() {
     let py = setup.tmp.join("probatio-bench-py");
     prepare_js(&js);
     prepare_py(&py);
-    let mut report = Report { rows: Vec::new(), notes: Vec::new() };
-    let mut add = |name: &str, ts_argv: Option<Vec<String>>, rs_argv: Option<Vec<String>>, cwd: &Path, env: &[(String, String)]| {
+    let mut report = Report {
+        rows: Vec::new(),
+        notes: Vec::new(),
+    };
+    let mut add = |name: &str,
+                   ts_argv: Option<Vec<String>>,
+                   rs_argv: Option<Vec<String>>,
+                   cwd: &Path,
+                   env: &[(String, String)]| {
         let (mut ts_cell, mut rs_cell) = ("not run".to_string(), "not run".to_string());
-        let (mut ts_rss, mut rs_rss, mut ts_out, mut rs_out) = (String::new(), String::new(), String::new(), String::new());
+        let (mut ts_rss, mut rs_rss, mut ts_out, mut rs_out) =
+            (String::new(), String::new(), String::new(), String::new());
         if let Some(argv) = &ts_argv {
             if setup.ts.is_file() && on_path(&setup.node) {
                 let mut full = vec![setup.node.clone(), setup.ts.display().to_string()];
@@ -333,51 +437,122 @@ fn main() {
                 rs_cell = "Rust binary not built".into();
             }
         }
-        report.rows.push([name.to_string(), ts_cell, rs_cell, ts_rss, rs_rss]);
+        report
+            .rows
+            .push([name.to_string(), ts_cell, rs_cell, ts_rss, rs_rss]);
         report.notes.push((name.to_string(), ts_out, rs_out));
     };
 
-    add("startup schema", Some(strings(&["schema"])), Some(strings(&["schema"])), &setup.root, &[]);
+    add(
+        "startup schema",
+        Some(strings(&["schema"])),
+        Some(strings(&["schema"])),
+        &setup.root,
+        &[],
+    );
     let js_s = js.display().to_string();
     let py_s = py.display().to_string();
     let generate = |package: &str, out: String| {
-        Some(vec!["mutate".into(), "generate".into(), "--package".into(), package.to_string(), "--out".into(), out, "--src".into(), "src".into()])
+        Some(vec![
+            "mutate".into(),
+            "generate".into(),
+            "--package".into(),
+            package.to_string(),
+            "--out".into(),
+            out,
+            "--src".into(),
+            "src".into(),
+        ])
     };
-    add("generate JS sample", generate(&js_s, tmp("pb-js-ts-{run}")), generate(&js_s, tmp("pb-js-rs-{run}")), &js, &[]);
-    add("generate Python sample", generate(&py_s, tmp("pb-py-ts-{run}")), generate(&py_s, tmp("pb-py-rs-{run}")), &py, &[]);
+    add(
+        "generate JS sample",
+        generate(&js_s, tmp("pb-js-ts-{run}")),
+        generate(&js_s, tmp("pb-js-rs-{run}")),
+        &js,
+        &[],
+    );
+    add(
+        "generate Python sample",
+        generate(&py_s, tmp("pb-py-ts-{run}")),
+        generate(&py_s, tmp("pb-py-rs-{run}")),
+        &py,
+        &[],
+    );
 
     // The timed generate above already wrote the patches each run reads.
     let run = |package: &str, patches: String, out: String, extra: &[&str]| {
-        let mut argv = vec!["mutate".to_string(), "run".into(), "--package".into(), package.to_string(), "--patches".into(), patches, "--out".into(), out];
+        let mut argv = vec![
+            "mutate".to_string(),
+            "run".into(),
+            "--package".into(),
+            package.to_string(),
+            "--patches".into(),
+            patches,
+            "--out".into(),
+            out,
+        ];
         argv.extend(extra.iter().map(|item| item.to_string()));
         Some(argv)
     };
     let mutants = |name: &str| format!("{}{}mutants", tmp(name), std::path::MAIN_SEPARATOR);
     add(
         "run JS sample, no confirm",
-        run(&js_s, mutants("pb-js-ts-{run}"), tmp("pb-js-ts-run-{run}"), &["--no-confirm"]),
-        run(&js_s, mutants("pb-js-rs-{run}"), tmp("pb-js-rs-run-{run}"), &["--no-confirm", "--timeout-ms", "60000"]),
+        run(
+            &js_s,
+            mutants("pb-js-ts-{run}"),
+            tmp("pb-js-ts-run-{run}"),
+            &["--no-confirm"],
+        ),
+        run(
+            &js_s,
+            mutants("pb-js-rs-{run}"),
+            tmp("pb-js-rs-run-{run}"),
+            &["--no-confirm", "--timeout-ms", "60000"],
+        ),
         &js,
         &[],
     );
     add(
         "run Python sample, no confirm",
-        run(&py_s, mutants("pb-py-ts-{run}"), tmp("pb-py-ts-run-{run}"), &["--no-confirm", "--tests-dir", "tests"]),
-        run(&py_s, mutants("pb-py-rs-{run}"), tmp("pb-py-rs-run-{run}"), &["--no-confirm", "--timeout-ms", "60000"]),
+        run(
+            &py_s,
+            mutants("pb-py-ts-{run}"),
+            tmp("pb-py-ts-run-{run}"),
+            &["--no-confirm", "--tests-dir", "tests"],
+        ),
+        run(
+            &py_s,
+            mutants("pb-py-rs-{run}"),
+            tmp("pb-py-rs-run-{run}"),
+            &["--no-confirm", "--timeout-ms", "60000"],
+        ),
         &py,
         &[],
     );
     add(
         "run Python sample, workers 4, no confirm",
-        run(&py_s, mutants("pb-py-ts-{run}"), tmp("pb-py-ts-w-{run}"), &["--no-confirm", "--workers", "4", "--tests-dir", "tests"]),
-        run(&py_s, mutants("pb-py-rs-{run}"), tmp("pb-py-rs-w-{run}"), &["--no-confirm", "--workers", "4", "--timeout-ms", "60000"]),
+        run(
+            &py_s,
+            mutants("pb-py-ts-{run}"),
+            tmp("pb-py-ts-w-{run}"),
+            &["--no-confirm", "--workers", "4", "--tests-dir", "tests"],
+        ),
+        run(
+            &py_s,
+            mutants("pb-py-rs-{run}"),
+            tmp("pb-py-rs-w-{run}"),
+            &["--no-confirm", "--workers", "4", "--timeout-ms", "60000"],
+        ),
         &py,
         &[],
     );
 
     let oss = setup.oss.clone();
     if oss.is_dir() && oss.join("src").is_dir() {
-        let env = vec![("PYTHONPATH".to_string(), oss.join("src").display().to_string())];
+        let env = vec![(
+            "PYTHONPATH".to_string(),
+            oss.join("src").display().to_string(),
+        )];
         let oss_s = oss.display().to_string();
         add(
             "generate itsdangerous src",
@@ -388,13 +563,41 @@ fn main() {
         );
         add(
             "run itsdangerous, max 20 mutants, no confirm",
-            run(&oss_s, mutants("pb-oss-ts-{run}"), tmp("pb-oss-ts-run-{run}"), &["--no-confirm", "--max-mutants", "20", "--tests-dir", "tests"]),
-            run(&oss_s, mutants("pb-oss-rs-{run}"), tmp("pb-oss-rs-run-{run}"), &["--no-confirm", "--max-mutants", "20", "--timeout-ms", "120000"]),
+            run(
+                &oss_s,
+                mutants("pb-oss-ts-{run}"),
+                tmp("pb-oss-ts-run-{run}"),
+                &[
+                    "--no-confirm",
+                    "--max-mutants",
+                    "20",
+                    "--tests-dir",
+                    "tests",
+                ],
+            ),
+            run(
+                &oss_s,
+                mutants("pb-oss-rs-{run}"),
+                tmp("pb-oss-rs-run-{run}"),
+                &[
+                    "--no-confirm",
+                    "--max-mutants",
+                    "20",
+                    "--timeout-ms",
+                    "120000",
+                ],
+            ),
             &oss,
             &env,
         );
     } else {
-        report.rows.push(["itsdangerous".into(), "checkout missing".into(), "checkout missing".into(), String::new(), String::new()]);
+        report.rows.push([
+            "itsdangerous".into(),
+            "checkout missing".into(),
+            "checkout missing".into(),
+            String::new(),
+            String::new(),
+        ]);
     }
 
     let mut lines = vec![
@@ -408,7 +611,9 @@ fn main() {
         "| --- | --- | --- | --- | --- |".into(),
     ];
     for [name, ts_cell, rs_cell, ts_rss, rs_rss] in &report.rows {
-        lines.push(format!("| {name} | {ts_cell} | {rs_cell} | {ts_rss} | {rs_rss} |"));
+        lines.push(format!(
+            "| {name} | {ts_cell} | {rs_cell} | {ts_rss} | {rs_rss} |"
+        ));
     }
     lines.push(String::new());
     lines.push("## What the runs printed".into());

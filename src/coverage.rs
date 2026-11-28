@@ -15,7 +15,9 @@ use crate::json::{self, Value};
 
 /// JSON text of a choosing line map, when `text` is one of the reports above.
 pub fn normalize(text: &str) -> Option<String> {
-    let hits = legacy_hits(text).or_else(|| hit_lines(text)).or_else(|| go_profile(text))?;
+    let hits = legacy_hits(text)
+        .or_else(|| hit_lines(text))
+        .or_else(|| go_profile(text))?;
     if hits.is_empty() {
         return None;
     }
@@ -50,7 +52,10 @@ fn range(start: u32, end: u32, tests: Vec<String>) -> Value {
     Value::object(vec![
         ("start", Value::Int(start as i64)),
         ("end", Value::Int(end as i64)),
-        ("tests", Value::Array(tests.into_iter().map(Value::String).collect())),
+        (
+            "tests",
+            Value::Array(tests.into_iter().map(Value::String).collect()),
+        ),
     ])
 }
 
@@ -62,20 +67,32 @@ fn legacy_hits(text: &str) -> Option<BTreeMap<String, BTreeMap<u32, Vec<String>>
     };
     let mut hits = BTreeMap::new();
     for (path, lines) in entries {
-        let Value::Object(rows) = lines else { return None };
+        let Value::Object(rows) = lines else {
+            return None;
+        };
         let mut mapped = BTreeMap::new();
         for (line, names) in rows {
             let line = line.parse::<u32>().ok()?;
-            let Value::Array(names) = names else { return None };
+            let Value::Array(names) = names else {
+                return None;
+            };
             // An empty list ran outside any one test (an import, a class setup): the whole suite.
-            let tests = names.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
+            let tests = names
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect::<Vec<_>>();
             mapped.insert(line, tests);
         }
         if !mapped.is_empty() {
             hits.insert(path.replace('\\', "/"), mapped);
         }
     }
-    if hits.is_empty() { None } else { Some(hits) }
+    if hits.is_empty() {
+        None
+    } else {
+        Some(hits)
+    }
 }
 
 fn hit_lines(text: &str) -> Option<BTreeMap<String, BTreeMap<u32, Vec<String>>>> {
@@ -102,7 +119,11 @@ fn hit_lines(text: &str) -> Option<BTreeMap<String, BTreeMap<u32, Vec<String>>>>
         }
         add(&mut hits, file, number, test);
     }
-    if saw { Some(hits) } else { None }
+    if saw {
+        Some(hits)
+    } else {
+        None
+    }
 }
 
 fn go_profile(text: &str) -> Option<BTreeMap<String, BTreeMap<u32, Vec<String>>>> {
@@ -144,7 +165,11 @@ fn go_profile(text: &str) -> Option<BTreeMap<String, BTreeMap<u32, Vec<String>>>
             }
         }
     }
-    if !saw_span || hits.is_empty() { None } else { Some(hits) }
+    if !saw_span || hits.is_empty() {
+        None
+    } else {
+        Some(hits)
+    }
 }
 
 /// lcov `DA` records. A count of 0 is not a hit. A positive count names no test.
@@ -160,14 +185,22 @@ pub fn lcov_lines(text: &str) -> Option<String> {
             file = if path.is_empty() { None } else { Some(path) };
             continue;
         }
-        let Some(rest) = line.strip_prefix("DA:") else { continue };
+        let Some(rest) = line.strip_prefix("DA:") else {
+            continue;
+        };
         let Some(path) = file.clone() else { continue };
-        let Some((number, count)) = da_count(rest) else { continue };
+        let Some((number, count)) = da_count(rest) else {
+            continue;
+        };
         if count > 0 {
             touch(&mut hits, path, number);
         }
     }
-    if !saw || hits.is_empty() { None } else { Some(json::stringify(&ranges(hits))) }
+    if !saw || hits.is_empty() {
+        None
+    } else {
+        Some(json::stringify(&ranges(hits)))
+    }
 }
 
 fn da_count(rest: &str) -> Option<(u32, u64)> {
@@ -180,7 +213,11 @@ fn da_count(rest: &str) -> Option<(u32, u64)> {
 /// A source path is kept when it matches a file, or when exactly one file ends with it.
 pub fn jacoco_lines(xml: &str, package: &Path) -> Option<String> {
     let hits = jacoco_hits(xml, package);
-    if hits.is_empty() { None } else { Some(json::stringify(&ranges(hits))) }
+    if hits.is_empty() {
+        None
+    } else {
+        Some(json::stringify(&ranges(hits)))
+    }
 }
 
 fn jacoco_hits(xml: &str, package: &Path) -> BTreeMap<String, BTreeMap<u32, Vec<String>>> {
@@ -206,7 +243,9 @@ fn jacoco_hits(xml: &str, package: &Path) -> BTreeMap<String, BTreeMap<u32, Vec<
         };
         let tag = &rest[..end];
         rest = rest.get(end + 1..).unwrap_or("");
-        let name_end = tag.find(|ch: char| ch.is_whitespace() || ch == '/').unwrap_or(tag.len());
+        let name_end = tag
+            .find(|ch: char| ch.is_whitespace() || ch == '/')
+            .unwrap_or(tag.len());
         let name = &tag[..name_end];
         if closing {
             if name == "sourcefile" {
@@ -227,14 +266,21 @@ fn jacoco_hits(xml: &str, package: &Path) -> BTreeMap<String, BTreeMap<u32, Vec<
                 source = value;
             }
         } else if name == "line" && !source.is_empty() {
-            let Some(number) = xml_attr(tag, "nr").and_then(|value| value.parse::<u32>().ok()) else {
+            let Some(number) = xml_attr(tag, "nr").and_then(|value| value.parse::<u32>().ok())
+            else {
                 continue;
             };
-            let covered = xml_attr(tag, "ci").and_then(|value| value.parse::<u64>().ok()).unwrap_or(0);
+            let covered = xml_attr(tag, "ci")
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(0);
             if covered == 0 {
                 continue;
             }
-            let rel = if pkg.is_empty() { source.clone() } else { format!("{pkg}/{source}") };
+            let rel = if pkg.is_empty() {
+                source.clone()
+            } else {
+                format!("{pkg}/{source}")
+            };
             touch(&mut hits, resolve_suffix(package, &rel), number);
         }
     }
@@ -268,7 +314,11 @@ fn resolve_suffix(root: &Path, rel: &str) -> String {
     }
     let mut found = Vec::new();
     walk_suffix(root, root, &rel, &mut found);
-    if found.len() == 1 { found.remove(0) } else { rel }
+    if found.len() == 1 {
+        found.remove(0)
+    } else {
+        rel
+    }
 }
 
 fn walk_suffix(root: &Path, dir: &Path, rel: &str, found: &mut Vec<String>) {
@@ -282,7 +332,9 @@ fn walk_suffix(root: &Path, dir: &Path, rel: &str, found: &mut Vec<String>) {
         if name.starts_with('.') || name == "target" || name == "node_modules" || name == "dist" {
             continue;
         }
-        let Ok(kind) = entry.file_type() else { continue };
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
         if kind.is_symlink() {
             continue;
         }
@@ -290,7 +342,9 @@ fn walk_suffix(root: &Path, dir: &Path, rel: &str, found: &mut Vec<String>) {
         if kind.is_dir() {
             walk_suffix(root, &path, rel, found);
         } else if kind.is_file() {
-            let Ok(relative) = path.strip_prefix(root) else { continue };
+            let Ok(relative) = path.strip_prefix(root) else {
+                continue;
+            };
             let relative = relative.to_string_lossy().replace('\\', "/");
             if relative == rel || relative.ends_with(&format!("/{rel}")) {
                 found.push(relative);
@@ -302,33 +356,59 @@ fn walk_suffix(root: &Path, dir: &Path, rel: &str, found: &mut Vec<String>) {
 /// Node V8 coverage JSON in `dir`. Offsets become source lines. A count above 0 names no test.
 pub fn v8_lines(dir: &Path, package: &Path) -> Option<String> {
     let mut hits = BTreeMap::new();
-    let Ok(read) = fs::read_dir(dir) else { return None };
+    let Ok(read) = fs::read_dir(dir) else {
+        return None;
+    };
     for entry in read.flatten() {
         let path = entry.path();
         if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
             continue;
         }
-        let Ok(text) = fs::read_to_string(&path) else { continue };
-        let Ok(value) = json::parse(&text) else { continue };
-        let Some(Value::Array(results)) = value.get("result") else { continue };
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(value) = json::parse(&text) else {
+            continue;
+        };
+        let Some(Value::Array(results)) = value.get("result") else {
+            continue;
+        };
         for script in results {
-            let Some(url) = script.get("url").and_then(Value::as_str) else { continue };
-            let Some(source_path) = v8_path(url, package) else { continue };
-            let Ok(source) = fs::read_to_string(&source_path) else { continue };
+            let Some(url) = script.get("url").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(source_path) = v8_path(url, package) else {
+                continue;
+            };
+            let Ok(source) = fs::read_to_string(&source_path) else {
+                continue;
+            };
             let rel = match source_path.strip_prefix(package) {
                 Ok(relative) => relative.to_string_lossy().replace('\\', "/"),
                 Err(_) => source_path.to_string_lossy().replace('\\', "/"),
             };
-            let Some(Value::Array(functions)) = script.get("functions") else { continue };
+            let Some(Value::Array(functions)) = script.get("functions") else {
+                continue;
+            };
             for function in functions {
-                let Some(Value::Array(spans)) = function.get("ranges") else { continue };
+                let Some(Value::Array(spans)) = function.get("ranges") else {
+                    continue;
+                };
                 for span in spans {
                     let count = span.get("count").and_then(Value::as_int).unwrap_or(0);
                     if count <= 0 {
                         continue;
                     }
-                    let start = span.get("startOffset").and_then(Value::as_int).unwrap_or(0).max(0) as usize;
-                    let end = span.get("endOffset").and_then(Value::as_int).unwrap_or(0).max(0) as usize;
+                    let start = span
+                        .get("startOffset")
+                        .and_then(Value::as_int)
+                        .unwrap_or(0)
+                        .max(0) as usize;
+                    let end = span
+                        .get("endOffset")
+                        .and_then(Value::as_int)
+                        .unwrap_or(0)
+                        .max(0) as usize;
                     if end <= start {
                         continue;
                     }
@@ -342,7 +422,11 @@ pub fn v8_lines(dir: &Path, package: &Path) -> Option<String> {
             }
         }
     }
-    if hits.is_empty() { None } else { Some(json::stringify(&ranges(hits))) }
+    if hits.is_empty() {
+        None
+    } else {
+        Some(json::stringify(&ranges(hits)))
+    }
 }
 
 fn v8_path(url: &str, package: &Path) -> Option<PathBuf> {
@@ -354,12 +438,20 @@ fn v8_path(url: &str, package: &Path) -> Option<PathBuf> {
         }
     }
     let joined = package.join(url);
-    if joined.is_file() { Some(joined) } else { None }
+    if joined.is_file() {
+        Some(joined)
+    } else {
+        None
+    }
 }
 
 fn line_number(text: &str, offset: usize) -> u32 {
     let end = offset.min(text.len());
-    text.as_bytes()[..end].iter().filter(|byte| **byte == b'\n').count() as u32 + 1
+    text.as_bytes()[..end]
+        .iter()
+        .filter(|byte| **byte == b'\n')
+        .count() as u32
+        + 1
 }
 
 fn cover_span(line: &str) -> Option<(String, u32, u32, u64)> {
@@ -378,7 +470,12 @@ fn cover_span(line: &str) -> Option<(String, u32, u32, u64)> {
     Some((file.replace('\\', "/"), start, end, count))
 }
 
-fn add(hits: &mut BTreeMap<String, BTreeMap<u32, Vec<String>>>, file: String, line: u32, test: String) {
+fn add(
+    hits: &mut BTreeMap<String, BTreeMap<u32, Vec<String>>>,
+    file: String,
+    line: u32,
+    test: String,
+) {
     let lines = hits.entry(file).or_default();
     let names = lines.entry(line).or_default();
     if !test.is_empty() && !names.iter().any(|have| have == &test) {
@@ -411,9 +508,14 @@ mod tests {
     fn an_empty_legacy_list_runs_the_whole_suite() {
         let raw = r#"{"files":{"pkg/a.py":{"1":[],"2":["t.A.test_x"]}}}"#;
         let map = parse_test_map(&normalize(raw).unwrap());
-        assert!(matches!(map.line_hit("pkg/a.py", 1), crate::decide::LineHit::Listed(names) if names.is_empty()));
+        assert!(
+            matches!(map.line_hit("pkg/a.py", 1), crate::decide::LineHit::Listed(names) if names.is_empty())
+        );
         assert_eq!(map.names_for("pkg/a.py", 2), vec!["t.A.test_x".to_string()]);
-        assert!(matches!(map.line_hit("pkg/a.py", 3), crate::decide::LineHit::Dark));
+        assert!(matches!(
+            map.line_hit("pkg/a.py", 3),
+            crate::decide::LineHit::Dark
+        ));
     }
 
     #[test]
@@ -428,8 +530,13 @@ mod tests {
     fn a_bare_go_profile_keeps_a_positive_count_and_drops_zero() {
         let bare = "mode: set\nsrc/a.go:1.1,1.4 1 0\nsrc/a.go:2.1,2.4 1 1\n";
         let map = parse_test_map(&normalize(bare).unwrap());
-        assert!(matches!(map.line_hit("src/a.go", 1), crate::decide::LineHit::Dark));
-        assert!(matches!(map.line_hit("src/a.go", 2), crate::decide::LineHit::Listed(names) if names.is_empty()));
+        assert!(matches!(
+            map.line_hit("src/a.go", 1),
+            crate::decide::LineHit::Dark
+        ));
+        assert!(
+            matches!(map.line_hit("src/a.go", 2), crate::decide::LineHit::Listed(names) if names.is_empty())
+        );
         let marked = "# test TestAdd\nmode: set\nsrc/a.go:1.1,2.4 1 1\n";
         let map = parse_test_map(&normalize(marked).unwrap());
         assert_eq!(map.names_for("src/a.go", 1), vec!["TestAdd".to_string()]);
@@ -440,17 +547,31 @@ mod tests {
     fn lcov_and_jacoco_and_v8_hits_name_no_test() {
         let lcov = "SF:src/a.rs\nDA:1,0\nDA:2,3\nend_of_record\n";
         let map = parse_test_map(&lcov_lines(lcov).unwrap());
-        assert!(matches!(map.line_hit("src/a.rs", 1), crate::decide::LineHit::Dark));
-        assert!(matches!(map.line_hit("src/a.rs", 2), crate::decide::LineHit::Listed(names) if names.is_empty()));
+        assert!(matches!(
+            map.line_hit("src/a.rs", 1),
+            crate::decide::LineHit::Dark
+        ));
+        assert!(
+            matches!(map.line_hit("src/a.rs", 2), crate::decide::LineHit::Listed(names) if names.is_empty())
+        );
 
         let root = crate::testdir::TempDir::new("jacoco");
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("src/main/java/org/example")).unwrap();
-        fs::write(root.join("src/main/java/org/example/A.java"), "class A {}\n").unwrap();
+        fs::write(
+            root.join("src/main/java/org/example/A.java"),
+            "class A {}\n",
+        )
+        .unwrap();
         let xml = r#"<report><package name="org/example"><sourcefile name="A.java"><line nr="1" mi="1" ci="0"/><line nr="2" mi="0" ci="1"/></sourcefile></package></report>"#;
         let map = parse_test_map(&jacoco_lines(xml, &root).unwrap());
-        assert!(matches!(map.line_hit("src/main/java/org/example/A.java", 1), crate::decide::LineHit::Dark));
-        assert!(matches!(map.line_hit("src/main/java/org/example/A.java", 2), crate::decide::LineHit::Listed(names) if names.is_empty()));
+        assert!(matches!(
+            map.line_hit("src/main/java/org/example/A.java", 1),
+            crate::decide::LineHit::Dark
+        ));
+        assert!(
+            matches!(map.line_hit("src/main/java/org/example/A.java", 2), crate::decide::LineHit::Listed(names) if names.is_empty())
+        );
 
         let js = root.join("src/a.js");
         fs::create_dir_all(root.join("src")).unwrap();
@@ -464,8 +585,13 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("coverage.json"), v8).unwrap();
         let map = parse_test_map(&v8_lines(&dir, &root).unwrap());
-        assert!(matches!(map.line_hit("src/a.js", 1), crate::decide::LineHit::Dark));
-        assert!(matches!(map.line_hit("src/a.js", 2), crate::decide::LineHit::Listed(names) if names.is_empty()));
+        assert!(matches!(
+            map.line_hit("src/a.js", 1),
+            crate::decide::LineHit::Dark
+        ));
+        assert!(
+            matches!(map.line_hit("src/a.js", 2), crate::decide::LineHit::Listed(names) if names.is_empty())
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
