@@ -247,10 +247,16 @@ pub fn diff(flags: &Flags) -> Envelope {
     });
     let path_lines_skipped: usize = left_out.iter().map(|(_, lines)| lines.len()).sum();
     let mut test_lines_skipped = 0usize;
+    let mut example_lines_skipped = 0usize;
     let mut kept: Vec<(String, Vec<u32>, String)> = Vec::new();
     for (file, lines) in changed {
         if !include_tests && crate::testcode::is_test_path(&file) {
             test_lines_skipped += lines.len();
+            continue;
+        }
+        // An example program is not the library: no test is expected to hold it.
+        if !include_tests && crate::testcode::is_example_path(&file) {
+            example_lines_skipped += lines.len();
             continue;
         }
         let Ok(text) = fs::read_to_string(package.join(&file)) else {
@@ -279,12 +285,36 @@ pub fn diff(flags: &Flags) -> Envelope {
             }
         }
     }
-    let points = spread(points);
+    // Whole-function defaults on the functions the diff changed: the cheap first pass that finds
+    // tests that cannot fail.
+    for (file, lines, text) in &kept {
+        // Never on a test function: an emptied test passes by itself, which says nothing.
+        if crate::testcode::is_test_path(file) || crate::testcode::is_example_path(file) {
+            continue;
+        }
+        let ranges = crate::testcode::test_ranges(file, text);
+        let lines: Vec<u32> = lines
+            .iter()
+            .copied()
+            .filter(|line| !crate::testcode::in_ranges(&ranges, *line))
+            .collect();
+        for point in operators::body_defaults(file, text, &lines) {
+            points.push((point, text.clone()));
+        }
+    }
+    let first: Vec<String> = flags.texts("first");
+    let (points, order) = suspicious_first(spread(points), &first, &package);
     let mut skipped = Vec::new();
     if test_lines_skipped > 0 {
         skipped.push(format!(
             "{} skipped",
             count(test_lines_skipped, "test line")
+        ));
+    }
+    if example_lines_skipped > 0 {
+        skipped.push(format!(
+            "{} skipped",
+            count(example_lines_skipped, "example line")
         ));
     }
     if path_lines_skipped > 0 {
@@ -306,6 +336,8 @@ pub fn diff(flags: &Flags) -> Envelope {
     if points.is_empty() {
         let summary = if line_count == 0 && test_lines_skipped > 0 {
             format!("No changed source line since {since}: the {} changed are test code. Nothing was mutated.", count(test_lines_skipped, "line"))
+        } else if line_count == 0 && example_lines_skipped > 0 {
+            format!("No changed library line since {since}: the {} changed are in examples. Nothing was mutated.", count(example_lines_skipped, "line"))
         } else if line_count == 0 {
             format!("No changed source line since {since}. Nothing was mutated.")
         } else {
@@ -318,14 +350,18 @@ pub fn diff(flags: &Flags) -> Envelope {
         };
         let next = if line_count == 0 && path_lines_skipped > 0 && test_lines_skipped == 0 {
             "Nothing to score. Check paths (--path): each is a prefix or a glob from the package, such as src/storage or src/**/*.py."
-        } else if line_count == 0 && test_lines_skipped > 0 {
-            "Nothing to score. Test code is skipped by default; pass includeTests (--include-tests) to mutate it."
+        } else if line_count == 0 && (test_lines_skipped > 0 || example_lines_skipped > 0) {
+            "Nothing to score. Test code and examples are skipped by default; pass includeTests (--include-tests) to mutate them."
         } else {
             "Nothing to score. Edit code, or pass --since with an older ref."
         };
         return Envelope::new(true, COMMAND, summary, next)
             .with_extra("changedLines", Value::Int(line_count as i64))
             .with_extra("testLinesSkipped", Value::Int(test_lines_skipped as i64))
+            .with_extra(
+                "exampleLinesSkipped",
+                Value::Int(example_lines_skipped as i64),
+            )
             .with_extra("pathLinesSkipped", Value::Int(path_lines_skipped as i64))
             .with_extra("mutantCount", Value::Int(0));
     }
@@ -525,6 +561,10 @@ pub fn diff(flags: &Flags) -> Envelope {
         return envelope
             .with_extra("changedLines", Value::Int(line_count as i64))
             .with_extra("testLinesSkipped", Value::Int(test_lines_skipped as i64))
+            .with_extra(
+                "exampleLinesSkipped",
+                Value::Int(example_lines_skipped as i64),
+            )
             .with_extra("pathLinesSkipped", Value::Int(path_lines_skipped as i64))
             .with_extra("mutantsTotal", Value::Int(points.len() as i64))
             .with_extra("continued", Value::Bool(continuing));
@@ -581,14 +621,15 @@ pub fn diff(flags: &Flags) -> Envelope {
     let survivors_left = survivors.len().saturating_sub(LISTED);
     let unbuildable_left = unbuildable_list.len().saturating_sub(LISTED);
     let full_list = out.join("survivors.json");
+    // Always written, so a reviewer can be pointed at one file.
+    let _ = fs::write(
+        &full_list,
+        json::stringify(&Value::object(vec![
+            ("survivors", Value::Array(survivors.clone())),
+            ("unbuildable", Value::Array(unbuildable_list.clone())),
+        ])),
+    );
     if survivors_left > 0 || unbuildable_left > 0 {
-        let _ = fs::write(
-            &full_list,
-            json::stringify(&Value::object(vec![
-                ("survivors", Value::Array(survivors.clone())),
-                ("unbuildable", Value::Array(unbuildable_list.clone())),
-            ])),
-        );
         let mut left = Vec::new();
         if survivors_left > 0 {
             left.push(format!("{survivors_left} more survivors"));
@@ -601,9 +642,27 @@ pub fn diff(flags: &Flags) -> Envelope {
             left.join(" and "),
             full_list.display()
         ));
-    } else {
-        let _ = fs::remove_file(&full_list);
     }
+    // The tests that cannot fail: a whole-function default no test noticed.
+    let cannot_fail: Vec<Value> = open
+        .iter()
+        .filter_map(|item| item.get("says").cloned())
+        .filter(|says| {
+            says.as_str()
+                .is_some_and(|text| text.ends_with("cannot fail for it."))
+        })
+        .collect();
+    if !cannot_fail.is_empty() {
+        next = format!(
+            "These tests cannot fail: {} the diff changed can return a default without doing its work and no test fails. {next}",
+            count(cannot_fail.len(), "function")
+        );
+    }
+    let evidence = evidence_pointer(&package, &run_out);
+    next.push_str(&format!(
+        " Every survivor is in {}; adsertio_claim takes evidence {evidence}.",
+        full_list.display()
+    ));
     let budget_hit = envelope
         .extra
         .iter()
@@ -649,7 +708,12 @@ pub fn diff(flags: &Flags) -> Envelope {
     envelope
         .with_extra("changedLines", Value::Int(line_count as i64))
         .with_extra("testLinesSkipped", Value::Int(test_lines_skipped as i64))
+        .with_extra(
+            "exampleLinesSkipped",
+            Value::Int(example_lines_skipped as i64),
+        )
         .with_extra("pathLinesSkipped", Value::Int(path_lines_skipped as i64))
+        .with_extra("order", Value::String(order))
         .with_extra("mutantCount", Value::Int(batch.len() as i64))
         .with_extra("mutantsTotal", Value::Int(points.len() as i64))
         .with_extra("scoredThisCall", Value::Int(scored_now as i64))
@@ -678,6 +742,9 @@ pub fn diff(flags: &Flags) -> Envelope {
             "results",
             Value::String(run_out.join("results").display().to_string()),
         )
+        .with_extra("resultFile", Value::String(full_list.display().to_string()))
+        .with_extra("testsCannotFail", Value::Array(cannot_fail))
+        .with_extra("evidence", Value::String(evidence))
 }
 
 /// A `--path` value as written: forward slashes, no leading `./`, no trailing `/`.
@@ -779,6 +846,153 @@ fn spread(points: Vec<(Mutant, String)>) -> Vec<(Mutant, String)> {
         }
     }
     ordered
+}
+
+/// Most suspicious first, so a budget scores the likeliest gaps before the rest. With no
+/// coverage data the order is what can be seen: the caller's `first` list (files, `file:line`,
+/// or `file:start-end`; Chisel's test gaps can feed it), then whole-function defaults (the tests
+/// that cannot fail), then lines in functions no test file names, and within each, boundary
+/// comparisons before other changes. The sort is stable, so the round-robin by file stays within
+/// each rank. Returns the order and the sentence that says what it was.
+fn suspicious_first(
+    points: Vec<(Mutant, String)>,
+    first: &[String],
+    package: &Path,
+) -> (Vec<(Mutant, String)>, String) {
+    let wanted: Vec<(String, Option<(u32, u32)>)> = first
+        .iter()
+        .map(|item| {
+            let item = clean_path(item);
+            match item.rsplit_once(':') {
+                Some((file, range)) => {
+                    let (a, b) = range.split_once('-').unwrap_or((range, range));
+                    match (a.trim().parse::<u32>(), b.trim().parse::<u32>()) {
+                        (Ok(a), Ok(b)) => (file.to_string(), Some((a.min(b), a.max(b)))),
+                        _ => (item.clone(), None),
+                    }
+                }
+                None => (item, None),
+            }
+        })
+        .collect();
+    let in_first = |mutant: &Mutant| {
+        wanted.iter().any(|(file, range)| {
+            path_matches(file, &mutant.file)
+                && range.is_none_or(|(a, b)| (a..=b).contains(&mutant.line))
+        })
+    };
+    let tests = test_text(package);
+    let named = |mutant: &Mutant, text: &str| {
+        enclosing_function(text, mutant.start).is_none_or(|name| tests.contains(name.as_str()))
+    };
+    let boundary = |mutant: &Mutant| {
+        matches!(
+            mutant.op.as_str(),
+            "lt-to-le" | "gt-to-ge" | "le-to-lt" | "ge-to-gt"
+        )
+    };
+    let mut ranked: Vec<((bool, bool, bool, bool), (Mutant, String))> = points
+        .into_iter()
+        .map(|(mutant, text)| {
+            let key = (
+                !in_first(&mutant),
+                mutant.op != operators::BODY_DEFAULT,
+                named(&mutant, &text),
+                !boundary(&mutant),
+            );
+            (key, (mutant, text))
+        })
+        .collect();
+    ranked.sort_by_key(|(key, _)| *key);
+    let mut order = Vec::new();
+    if !wanted.is_empty() {
+        order.push("your first list");
+    }
+    order.extend([
+        "whole-function defaults (tests that cannot fail)",
+        "lines in functions no test file names",
+        "then the rest; boundary comparisons (< <= > >=) first within each, round-robin by file",
+    ]);
+    (
+        ranked.into_iter().map(|(_, point)| point).collect(),
+        format!("Most suspicious first: {}.", order.join(", ")),
+    )
+}
+
+/// The name of the function around `offset`: the nearest `fn`, `def`, `func`, or `function`
+/// before it.
+fn enclosing_function(text: &str, offset: usize) -> Option<String> {
+    let before = text.get(..offset)?;
+    let mut best: Option<(usize, String)> = None;
+    for keyword in ["fn ", "def ", "func ", "function "] {
+        let mut from = before.len();
+        while let Some(at) = before[..from].rfind(keyword) {
+            from = at;
+            let edge = at == 0
+                || !before.as_bytes()[at - 1].is_ascii_alphanumeric()
+                    && before.as_bytes()[at - 1] != b'_';
+            if !edge {
+                continue;
+            }
+            let name: String = before[at + keyword.len()..]
+                .chars()
+                .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+                .collect();
+            if !name.is_empty() && best.as_ref().is_none_or(|(seen, _)| at > *seen) {
+                best = Some((at, name));
+            }
+            break;
+        }
+    }
+    best.map(|(_, name)| name)
+}
+
+/// The text of the package's tracked test files (capped at 32 MB), to see which function names a
+/// test mentions. Empty outside git.
+fn test_text(package: &Path) -> String {
+    let Ok(listed) = git(package, &["ls-files"]) else {
+        return String::new();
+    };
+    let mut text = String::new();
+    for file in listed
+        .lines()
+        .map(str::trim)
+        .filter(|file| crate::testcode::is_test_path(file) && operators::kind_of(file))
+    {
+        if text.len() > 32 << 20 {
+            break;
+        }
+        if let Ok(body) = fs::read_to_string(package.join(file)) {
+            text.push_str(&body);
+        }
+    }
+    for file in listed
+        .lines()
+        .map(str::trim)
+        .filter(|file| file.ends_with(".rs") && !crate::testcode::is_test_path(file))
+    {
+        if text.len() > 32 << 20 {
+            break;
+        }
+        // Rust unit tests live beside the code, under #[cfg(test)].
+        let Ok(body) = fs::read_to_string(package.join(file)) else {
+            continue;
+        };
+        if !body.contains("#[cfg(test)]") {
+            continue;
+        }
+        for (start, end) in crate::testcode::test_ranges(file, &body) {
+            let lines: Vec<&str> = body.lines().collect();
+            let (a, b) = (
+                (start as usize).saturating_sub(1),
+                (end as usize).min(lines.len()),
+            );
+            if a < b {
+                text.push_str(&lines[a..b].join("\n"));
+            }
+        }
+    }
+    text
 }
 
 /// What a call scores: the base commit, every mutant in order, the text it was read from, and
@@ -1313,13 +1527,23 @@ fn survivors(
         if value.get("outcome").and_then(Value::as_str) != Some("survived") {
             continue;
         }
+        // A whole body is long: the row names the function instead of quoting it.
+        let original = if mutant.op == operators::BODY_DEFAULT {
+            format!(
+                "the body of fn {}",
+                enclosing_function(text, mutant.start).unwrap_or_default()
+            )
+        } else {
+            mutant.original.clone()
+        };
         let mut entries = vec![
             ("file", Value::String(mutant.file.clone())),
             ("line", Value::Int(mutant.line as i64)),
             ("column", Value::Int(column(text, mutant.start) as i64)),
-            ("original", Value::String(mutant.original.clone())),
+            ("original", Value::String(original)),
             ("replacement", Value::String(mutant.replacement.clone())),
             ("id", Value::String(mutant.id.clone())),
+            ("says", Value::String(survivor_sentence(mutant, text))),
         ];
         if let Some(record) = crate::equivalent::find(
             recorded,
@@ -1333,6 +1557,52 @@ fn survivors(
         found.push(Value::object(entries));
     }
     found
+}
+
+/// `probatio:<run out, from the project root>#survivors`, the pointer Adsertio reads.
+fn evidence_pointer(package: &Path, run_out: &Path) -> String {
+    let root = crate::worktree::toplevel(package).unwrap_or_else(|| package.to_path_buf());
+    let root = root.canonicalize().unwrap_or(root);
+    let out = run_out
+        .canonicalize()
+        .unwrap_or_else(|_| run_out.to_path_buf());
+    let rel = out
+        .strip_prefix(&root)
+        .map(|rel| rel.to_path_buf())
+        .unwrap_or(out);
+    format!(
+        "probatio:{}#survivors",
+        rel.display()
+            .to_string()
+            .replace('\\', "/")
+            .trim_start_matches("//?/")
+    )
+}
+
+/// A survivor in a reviewer's words: what was changed, where, and that no test noticed.
+fn survivor_sentence(mutant: &Mutant, text: &str) -> String {
+    let at = format!("{}:{}", mutant.file, mutant.line);
+    let meaning = match mutant.op.as_str() {
+        operators::BODY_DEFAULT => {
+            let name =
+                enclosing_function(text, mutant.start).unwrap_or_else(|| "this function".into());
+            return format!(
+                "fn {name} at {at} was replaced by `{}` and no test failed: the tests that reach it cannot fail for it.",
+                mutant.replacement
+            );
+        }
+        "lt-to-le" | "gt-to-ge" | "le-to-lt" | "ge-to-gt" => {
+            "the boundary value itself is not tested"
+        }
+        "eq-to-neq" | "neq-to-eq" => "no test checks which way this comparison goes",
+        "and-to-or" | "or-to-and" => "no test needs both sides of this condition",
+        "true-to-false" | "false-to-true" => "no test depends on this value",
+        _ => "no test checks this line",
+    };
+    format!(
+        "`{}` became `{}` at {at} and no test noticed: {meaning}.",
+        mutant.original, mutant.replacement
+    )
 }
 
 /// The mutants with this outcome, as `file`, `line`, `original`, and `replacement`.
@@ -1641,7 +1911,7 @@ mod tests {
         // 2-4 are source, 5-10 the test module, and the two lines of tests/it.rs are test code.
         assert!(
             envelope.summary.starts_with(
-                "3 changed lines in 1 file since HEAD (8 test lines skipped): 1 mutant."
+                "3 changed lines in 1 file since HEAD (8 test lines skipped): 2 mutants."
             ),
             "{}",
             envelope.summary
@@ -1657,7 +1927,7 @@ mod tests {
         assert!(
             included
                 .summary
-                .starts_with("11 changed lines in 2 files since HEAD: 4 mutants."),
+                .starts_with("11 changed lines in 2 files since HEAD: 5 mutants."),
             "{}",
             included.summary
         );
@@ -2361,6 +2631,112 @@ class PoolTests(unittest.TestCase):
                 .contains("(measured: the middle of 3 mutants scored in the last run)"),
             "{}",
             again.summary
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A Rust lane: a changed library file and a changed example. The example is left out (two of
+    /// five survivors were in `examples/headless.rs`), the whole-function default goes first and,
+    /// when nothing fails, is named as tests that cannot fail; each survivor reads as a
+    /// reviewer's sentence, and the reply names the result file and Adsertio's pointer.
+    #[test]
+    fn a_rust_diff_skips_examples_tries_defaults_first_and_answers_in_sentences() {
+        let dir = repo("diff-reviewer");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join("examples")).unwrap();
+        fs::write(dir.join("src/lib.rs"), "pub fn cap(n: u32) -> u32 {\n    n\n}\n\npub fn other(n: u32) -> bool {\n    n == 0\n}\n").unwrap();
+        fs::write(
+            dir.join("examples/headless.rs"),
+            "fn main() {\n    let on = false;\n}\n",
+        )
+        .unwrap();
+        fs::write(dir.join("tests_note.txt"), "x\n").unwrap();
+        git_ok(&dir, &["add", "."]);
+        git_ok(&dir, &["commit", "-q", "-m", "base"]);
+        fs::write(dir.join("src/lib.rs"), "pub fn cap(n: u32) -> u32 {\n    if n < 64 { n } else { 64 }\n}\n\npub fn other(n: u32) -> bool {\n    n != 0\n}\n").unwrap();
+        fs::write(
+            dir.join("examples/headless.rs"),
+            "fn main() {\n    let on = true;\n}\n",
+        )
+        .unwrap();
+        let out = dir.join("out").display().to_string();
+        let base = |extra: &[&str]| {
+            let mut argv: Vec<String> = [
+                "--package",
+                &dir.display().to_string(),
+                "--out",
+                &out,
+                "--suite-command",
+                "echo ok",
+                "--no-confirm",
+            ]
+            .iter()
+            .map(|item| item.to_string())
+            .collect();
+            argv.extend(extra.iter().map(|item| item.to_string()));
+            Flags::parse(&argv)
+        };
+        let one = diff(&base(&["--max-mutants", "1"]));
+        assert!(one.ok, "{} {}", one.summary, one.next);
+        let value = one.to_value("");
+        assert_eq!(
+            value.get("exampleLinesSkipped").and_then(Value::as_int),
+            Some(1),
+            "{}",
+            one.summary
+        );
+        assert!(
+            one.summary.contains("1 example line skipped"),
+            "{}",
+            one.summary
+        );
+        let survivors = value
+            .get("survivors")
+            .and_then(|items| {
+                if let Value::Array(items) = items {
+                    Some(items.clone())
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert_eq!(survivors.len(), 1);
+        let says = survivors[0].get("says").and_then(Value::as_str).unwrap();
+        assert!(says.starts_with("fn cap at src/lib.rs:1 was replaced by `{ Default::default() }` and no test failed"), "{says}");
+        assert!(
+            one.next.starts_with("These tests cannot fail: 1 function"),
+            "{}",
+            one.next
+        );
+        assert!(value
+            .get("order")
+            .and_then(Value::as_str)
+            .unwrap()
+            .starts_with("Most suspicious first: whole-function defaults"));
+        let evidence = value.get("evidence").and_then(Value::as_str).unwrap();
+        assert_eq!(evidence, "probatio:out/run#survivors");
+        assert!(Path::new(value.get("resultFile").and_then(Value::as_str).unwrap()).is_file());
+
+        // A caller's first list goes before everything, and a boundary change reads plainly.
+        let first = diff(&base(&["--max-mutants", "1", "--first", "src/lib.rs:2"]));
+        let value = first.to_value("");
+        let row = match value.get("survivors") {
+            Some(Value::Array(items)) => items[0].clone(),
+            _ => panic!("{}", first.summary),
+        };
+        assert_eq!(row.get("says").and_then(Value::as_str), Some("`<` became `<=` at src/lib.rs:2 and no test noticed: the boundary value itself is not tested."));
+        assert!(value
+            .get("order")
+            .and_then(Value::as_str)
+            .unwrap()
+            .starts_with("Most suspicious first: your first list"));
+        let all = diff(&base(&["--include-tests"]));
+        assert!(
+            files_of(&all.to_value(""), "survivors")
+                .iter()
+                .any(|file| file == "examples/headless.rs"),
+            "{}",
+            all.summary
         );
         let _ = fs::remove_dir_all(&dir);
     }

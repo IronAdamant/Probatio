@@ -10,6 +10,23 @@
 /// Directory names that hold tests or benchmarks, in any supported language.
 const TEST_DIRS: &[&str] = &["tests", "test", "benches", "__tests__", "__mocks__"];
 
+/// Folders of programs that are not the library and that no test is expected to cover: Rust
+/// `examples/`, and the same name in other layouts.
+const EXAMPLE_DIRS: &[&str] = &["examples", "example"];
+
+/// True when `rel` is inside an examples folder. A survivor there is not a gap in the library's
+/// tests (two of five survivors on one run were in `examples/headless.rs`), so a diff leaves
+/// these out by default, as it does test code.
+pub fn is_example_path(rel: &str) -> bool {
+    let parts: Vec<&str> = rel
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    parts
+        .split_last()
+        .is_some_and(|(_, dirs)| dirs.iter().any(|dir| EXAMPLE_DIRS.contains(dir)))
+}
+
 /// True when `rel` (a path inside the package, `/` or `\` separated) is a test or bench file.
 pub fn is_test_path(rel: &str) -> bool {
     let parts: Vec<&str> = rel
