@@ -1,14 +1,17 @@
 //! MCP jobs. Every tool call that runs a command is a job: the command runs as a child process,
-//! and the call waits for it at most `waitSeconds` (default 20, never more than 600). A call that
-//! finishes in that time answers with its envelope, as before. One that does not answers with a
-//! `job_id` and the progress so far, and the run goes on; `job_status` waits for it again or
-//! reads its progress, and `cancel_job` stops it and removes its mutant trees. No call is held
-//! long enough for a client's idle timeout to cut it off, and a result is never lost to one.
+//! and the call waits for it until it ends (at most six hours) unless the caller passes
+//! `waitSeconds`. A host such as Claude Code moves a long call to the background itself and tells
+//! the agent when it returns, so a call that stays open is how the result reaches the agent
+//! without being asked for. A call that returns early answers with a `job_id` and the progress so
+//! far, and the run goes on; `job_status` waits for it (to the end by default) or reads its
+//! progress (`waitSeconds: 0`), and `cancel_job` stops it and removes its mutant trees.
 //!
-//! The shape follows Chisel's `start_job` / `job_status` / `cancel_job`: `job_id`, `status`
-//! (`running`, `completed`, `cancelled`, `error`, or `lost`), and `progress_pct`. Each job also has
+//! Every answer has `status` (`running`, `completed`, `failed`, `cancelled`, or `not_found`) and a
+//! one-line `summary`; a failure's summary names the cause and the next call. Each job also has
 //! a record under `<cache>/jobs/<job_id>.json`, so a status call after the server restarted still
-//! finds the final summary, or reports the job lost with what it had written.
+//! finds the final summary, or reports that the job stopped with the server that ran it. A job
+//! that passes its overall limit (six hours, `PROBATIO_JOB_LIMIT_SECONDS`) is stopped with every
+//! process under it.
 
 use std::collections::HashMap;
 use std::fs;
@@ -19,24 +22,34 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::json::{self, Value};
 
-/// How long a mutate call waits for its job before it answers with the `job_id`.
-pub const DEFAULT_CALL_WAIT: u64 = 20;
-/// How long `job_status` waits for a running job to finish.
-pub const DEFAULT_STATUS_WAIT: u64 = 60;
-/// No server-side wait is longer than this.
-pub const MAX_WAIT: u64 = 600;
-/// The wait the replies recommend. Some clients cut a call off well before 600 s (Claude Code
-/// at 120 s, turning it into a background task), so a wait under that answers in time.
-pub const SUGGESTED_WAIT: u64 = 100;
+/// No server-side wait is longer than this: six hours. A call with no `waitSeconds` waits this
+/// long, which in practice is until the job ends (the job limit is the same).
+pub const MAX_WAIT: u64 = 6 * 3600;
+/// How long a mutate call waits for its job before it answers with the `job_id`: to the end.
+pub const DEFAULT_CALL_WAIT: u64 = MAX_WAIT;
+/// How long `job_status` waits for a running job to finish: to the end.
+pub const DEFAULT_STATUS_WAIT: u64 = MAX_WAIT;
+/// A job still running after this long is stopped, with every process under it.
+pub const JOB_LIMIT: u64 = 6 * 3600;
 /// Records older than this are removed when the server starts.
 const RECORD_DAYS: u64 = 7;
+
+/// The overall limit of a job: `PROBATIO_JOB_LIMIT_SECONDS` when set to a whole number, else six hours.
+pub fn job_limit() -> Duration {
+    let seconds = std::env::var("PROBATIO_JOB_LIMIT_SECONDS")
+        .ok()
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .filter(|n| *n > 0);
+    Duration::from_secs(seconds.unwrap_or(JOB_LIMIT))
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status {
     Running,
     Completed,
     Cancelled,
-    Error(String),
+    /// The cause, in words an agent can act on.
+    Failed(String),
 }
 
 impl Status {
@@ -45,7 +58,52 @@ impl Status {
             Status::Running => "running",
             Status::Completed => "completed",
             Status::Cancelled => "cancelled",
-            Status::Error(_) => "error",
+            Status::Failed(_) => "failed",
+        }
+    }
+}
+
+/// How a tool is named in a hint: with the harness's prefix when the harness started this server.
+pub fn tool_name(tool: &str) -> String {
+    format!(
+        "{}{tool}",
+        std::env::var("MEM_HARNESS_TOOL_PREFIX").unwrap_or_default()
+    )
+}
+
+/// `ok` false: the top-level `status` is `failed`, and the summary carries the cause and the next
+/// step, so a failed job is as loud as a finished one.
+fn mark_envelope(envelope: &mut Value, id: &str) {
+    let ok = envelope.get("ok").and_then(Value::as_bool) == Some(true);
+    let summary = envelope
+        .get("summary")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let next = envelope
+        .get("next")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if let Value::Object(entries) = envelope {
+        entries.retain(|(key, _)| key != "job_id" && key != "status");
+        entries.push(("job_id".into(), Value::String(id.into())));
+        entries.push((
+            "status".into(),
+            Value::String(if ok { "completed" } else { "failed" }.into()),
+        ));
+        if !ok && !summary.starts_with("Failed: ") {
+            let first_next = next.split(". ").next().unwrap_or("").trim_end_matches('.');
+            let line = if first_next.is_empty() {
+                format!("Failed: {summary}")
+            } else {
+                format!("Failed: {summary} Next: {first_next}.")
+            };
+            for (key, value) in entries.iter_mut() {
+                if key == "summary" {
+                    *value = Value::String(line.clone());
+                }
+            }
         }
     }
 }
@@ -106,7 +164,7 @@ fn new_id() -> String {
     format!("job-{nanos:x}{seq:x}")
 }
 
-/// Clamp a caller's wait to `0..=600` seconds.
+/// Clamp a caller's wait to `0..=MAX_WAIT` seconds; none is `default`.
 pub fn clamp_wait(seconds: Option<i64>, default: u64) -> Duration {
     Duration::from_secs(
         seconds
@@ -152,6 +210,17 @@ impl Table {
         job.save();
         let waiter = job.clone();
         std::thread::spawn(move || waiter.finish(child));
+        let watchdog = job.clone();
+        let limit = job_limit();
+        std::thread::spawn(move || {
+            watchdog.wait(limit);
+            if watchdog.is_running() {
+                watchdog.stop(Status::Failed(format!(
+                    "it ran past the job limit of {} and was stopped with every process under it",
+                    minutes(limit.as_secs())
+                )));
+            }
+        });
         Ok(job)
     }
 
@@ -189,12 +258,14 @@ impl Job {
                         state.envelope = Some(envelope);
                         state.status = Status::Completed;
                     }
-                    _ => {
-                        state.status =
-                            Status::Error("the command did not return one JSON object".into())
-                    }
+                    _ => state.status = Status::Failed(
+                        "the command stopped without its JSON answer (it crashed or was killed)"
+                            .into(),
+                    ),
                 },
-                Err(error) => state.status = Status::Error(error.to_string()),
+                Err(error) => {
+                    state.status = Status::Failed(format!("its process could not be read: {error}"))
+                }
             }
         }
         drop(state);
@@ -226,12 +297,18 @@ impl Job {
     /// Stop the job and everything under it, wait for it to exit, then remove the mutant trees it
     /// left. Results it already wrote stay on disk.
     pub fn cancel(&self) -> bool {
+        self.stop(Status::Cancelled)
+    }
+
+    /// End a running job with `status`: stop every process under it, wait for it to exit, and
+    /// remove the mutant trees it left.
+    fn stop(&self, status: Status) -> bool {
         let pid = {
             let mut state = lock(&self.state);
             if state.status != Status::Running {
                 return false;
             }
-            state.status = Status::Cancelled;
+            state.status = status;
             state.pid
         };
         if let Some(pid) = pid {
@@ -263,10 +340,7 @@ impl Job {
         let elapsed = self.clock.elapsed().as_secs();
         if let (Status::Completed, Some(envelope)) = (&state.status, &state.envelope) {
             let mut envelope = envelope.clone();
-            if let Value::Object(entries) = &mut envelope {
-                entries.push(("job_id".into(), Value::String(self.id.clone())));
-                entries.push(("status".into(), Value::String("completed".into())));
-            }
+            mark_envelope(&mut envelope, &self.id);
             let ok = envelope.get("ok").and_then(Value::as_bool) == Some(true);
             let mut content = vec![text_block(&json::stringify_compact(&envelope))];
             if let Some(note) = &self.note {
@@ -280,22 +354,29 @@ impl Job {
         }
         let progress = progress(&self.watch);
         let line = progress_line(&progress);
+        let tool = tool_name(&self.tool);
         let (ok, summary, next) = match &state.status {
             Status::Running => (
                 true,
-                format!("{} is running ({}): {line}.", self.tool, minutes(elapsed)),
+                format!("{tool} is running ({}): {line}.", minutes(elapsed)),
                 format!(
-                    "Call job_status with job_id \"{}\" and waitSeconds {SUGGESTED_WAIT} to wait for the result (it comes back as soon as the run ends; up to 600 is allowed, but a client may cut a longer wait off), or cancel_job to stop it.",
-                    self.id
+                    "Call {} once with job_id \"{}\" and no waitSeconds: it answers when the run ends, and the host tells you when that call returns. Do not poll. {} stops it.",
+                    tool_name("job_status"),
+                    self.id,
+                    tool_name("cancel_job")
                 ),
             ),
             Status::Cancelled => (
                 true,
-                format!("{} was cancelled after {}: {line}. {} removed.", self.tool, minutes(elapsed), count(state.cleaned.len(), "mutant tree")),
-                "Results written before the cancel are kept in the out directory. The same mutate_run call scores the mutants that have none; the same mutate_diff call with continue: true does too (without it, it starts again).".into(),
+                format!("{tool} was cancelled after {}: {line}. {} removed.", minutes(elapsed), count(state.cleaned.len(), "mutant tree")),
+                format!("Results written before the cancel are kept in the out directory. The same {} call scores the mutants that have none; the same {} call with continue: true does too (without it, it starts again).", tool_name("mutate_run"), tool_name("mutate_diff")),
             ),
-            Status::Error(message) => (false, format!("{} failed: {message}.", self.tool), "Run the same call again. If it fails the same way, run the CLI command to see its output.".into()),
-            Status::Completed => (false, format!("{} finished with no envelope.", self.tool), "Run the same call again.".into()),
+            Status::Failed(message) => (
+                false,
+                format!("Failed: {tool} {message}. Next: make the same call again; results already written are kept."),
+                format!("Make the same {tool} call again (mutate_diff with continue: true keeps the results written). If it fails the same way, run the CLI command (probatio {}) to see its output.", self.tool.replace('_', " ")),
+            ),
+            Status::Completed => (false, format!("Failed: {tool} finished with no answer. Next: make the same call again."), "Make the same call again.".into()),
         };
         let structured = Value::object(vec![
             ("schemaVersion", Value::Int(2)),
@@ -347,7 +428,7 @@ impl Job {
             ("out", path_text(&self.watch.out)),
             ("source", path_text(&self.watch.source)),
         ];
-        if let Status::Error(message) = &state.status {
+        if let Status::Failed(message) = &state.status {
             entries.push(("error", Value::String(message.clone())));
         }
         if let Some(envelope) = &state.envelope {
@@ -373,10 +454,7 @@ pub fn from_record(id: &str) -> Option<Value> {
     let record = json::parse(&text).ok()?;
     if let Some(result) = record.get("result") {
         let mut envelope = result.clone();
-        if let Value::Object(entries) = &mut envelope {
-            entries.push(("job_id".into(), Value::String(id.into())));
-            entries.push(("status".into(), Value::String("completed".into())));
-        }
+        mark_envelope(&mut envelope, id);
         let ok = envelope.get("ok").and_then(Value::as_bool) == Some(true);
         return Some(Value::object(vec![
             (
@@ -404,39 +482,31 @@ pub fn from_record(id: &str) -> Option<Value> {
         since,
     };
     let progress = progress(&watch);
-    let tool = record
-        .get("tool")
-        .and_then(Value::as_str)
-        .unwrap_or("the job")
-        .to_string();
+    let tool = tool_name(
+        record
+            .get("tool")
+            .and_then(Value::as_str)
+            .unwrap_or("the job"),
+    );
     let status = record
         .get("status")
         .and_then(Value::as_str)
-        .unwrap_or("lost");
+        .unwrap_or("failed");
     let server = record.get("serverPid").and_then(Value::as_int).unwrap_or(0) as u32;
     let elsewhere =
         status == "running" && server != std::process::id() && crate::process::pid_alive(server);
-    let status = if elsewhere {
-        "running"
-    } else if status == "running" {
-        "lost"
-    } else {
-        status
-    };
-    let summary = match status {
-        "running" => format!(
-            "{tool} is running in another Probatio server (pid {server}): {}.",
-            progress_line(&progress)
-        ),
-        "lost" => format!(
-            "{tool} stopped when the server that ran it stopped: {}.",
-            progress_line(&progress)
-        ),
-        "cancelled" => format!("{tool} was cancelled: {}.", progress_line(&progress)),
-        other => format!(
-            "{tool} ended with status {other}: {}.",
-            progress_line(&progress)
-        ),
+    let error = record
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let line = progress_line(&progress);
+    let (status, summary) = match status {
+        "running" if elsewhere => ("running", format!("{tool} is running in another Probatio server (pid {server}): {line}.")),
+        "running" => ("failed", format!("Failed: {tool} stopped when the server that ran it stopped ({line}). Next: make the same call again; results already written are kept.")),
+        "cancelled" => ("cancelled", format!("{tool} was cancelled: {line}.")),
+        _ if !error.is_empty() => ("failed", format!("Failed: {tool} {error}. Next: make the same call again; results already written are kept.")),
+        _ => ("failed", format!("Failed: {tool} ended with no answer ({line}). Next: make the same call again.")),
     };
     let structured = Value::object(vec![
         ("schemaVersion", Value::Int(2)),
@@ -448,7 +518,7 @@ pub fn from_record(id: &str) -> Option<Value> {
             Value::String(if elsewhere {
                 "Ask through the session that started it: only its server can wait for it or cancel it. Its results appear in its out directory as they are written.".into()
             } else {
-                "Results it wrote are kept in its out directory. Make the same mutate_run call to score the rest, or the same mutate_diff call with continue: true.".into()
+                format!("Results it wrote are kept in its out directory. Make the same {} call to score the rest, or the same {} call with continue: true.", tool_name("mutate_run"), tool_name("mutate_diff"))
             }),
         ),
         ("nextCall", Value::Null),
@@ -466,6 +536,38 @@ pub fn from_record(id: &str) -> Option<Value> {
         ("structuredContent", structured),
         ("isError", Value::Bool(true)),
     ]))
+}
+
+/// The answer for a `job_id` neither this server nor a record knows.
+pub fn not_found(id: &str, known: &[String]) -> Value {
+    let known = if known.is_empty() {
+        "none".to_string()
+    } else {
+        known.join(", ")
+    };
+    let summary = format!(
+        "Not found: no job \"{id}\" in this server or in the job records (kept a week). Next: use the job_id a {} or {} reply gave; jobs this server ran: {known}.",
+        tool_name("mutate_diff"),
+        tool_name("mutate_run")
+    );
+    let structured = Value::object(vec![
+        ("schemaVersion", Value::Int(2)),
+        ("ok", Value::Bool(false)),
+        ("command", Value::String("job.status".into())),
+        ("summary", Value::String(summary)),
+        ("next", Value::String("A job_id comes from a mutate_diff, mutate_patch, mutate_run, or probatio reply that returned early.".into())),
+        ("nextCall", Value::Null),
+        ("job_id", Value::String(id.into())),
+        ("status", Value::String("not_found".into())),
+    ]);
+    Value::object(vec![
+        (
+            "content",
+            Value::Array(vec![text_block(&json::stringify_compact(&structured))]),
+        ),
+        ("structuredContent", structured),
+        ("isError", Value::Bool(true)),
+    ])
 }
 
 /// Remove job records older than a week.
@@ -735,15 +837,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn waits_are_clamped_to_ten_minutes() {
-        assert_eq!(clamp_wait(None, DEFAULT_CALL_WAIT), Duration::from_secs(20));
+    fn a_wait_with_no_seconds_lasts_until_the_job_ends_up_to_six_hours() {
+        assert_eq!(
+            clamp_wait(None, DEFAULT_CALL_WAIT),
+            Duration::from_secs(6 * 3600)
+        );
+        assert_eq!(
+            clamp_wait(None, DEFAULT_STATUS_WAIT),
+            Duration::from_secs(6 * 3600)
+        );
         assert_eq!(
             clamp_wait(Some(5000), DEFAULT_CALL_WAIT),
-            Duration::from_secs(600)
+            Duration::from_secs(5000)
+        );
+        assert_eq!(
+            clamp_wait(Some(100_000), DEFAULT_CALL_WAIT),
+            Duration::from_secs(6 * 3600)
         );
         assert_eq!(
             clamp_wait(Some(-3), DEFAULT_STATUS_WAIT),
             Duration::from_secs(0)
+        );
+    }
+
+    /// A run that ended with `ok` false is `failed`, and its summary carries the cause and the
+    /// next step: a baseline that timed out sat finished for half an hour, unread.
+    #[test]
+    fn a_failed_envelope_is_status_failed_with_the_cause_and_the_next_step() {
+        let mut envelope = json::parse(r#"{"ok":false,"summary":"The baseline timed out.","next":"Pass a longer timeoutMs. Nothing was mutated."}"#).unwrap();
+        mark_envelope(&mut envelope, "job-1");
+        assert_eq!(
+            envelope.get("status").and_then(Value::as_str),
+            Some("failed")
+        );
+        assert_eq!(
+            envelope.get("summary").and_then(Value::as_str),
+            Some("Failed: The baseline timed out. Next: Pass a longer timeoutMs.")
+        );
+        let mut fine = json::parse(r#"{"ok":true,"summary":"1 mutant.","next":"x"}"#).unwrap();
+        mark_envelope(&mut fine, "job-2");
+        assert_eq!(
+            fine.get("status").and_then(Value::as_str),
+            Some("completed")
+        );
+        assert_eq!(
+            fine.get("summary").and_then(Value::as_str),
+            Some("1 mutant.")
         );
     }
 

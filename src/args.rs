@@ -181,6 +181,7 @@ pub fn command_flags(command: &str) -> Option<&'static [(&'static str, bool)]> {
             ("serial", false),
             ("line-map", false),
             ("path", false),
+            ("first", false),
         ]),
         "mutate.patch" => Some(&[
             ("package", false),

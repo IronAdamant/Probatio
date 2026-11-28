@@ -17,7 +17,7 @@ use crate::json::{self, Value};
 const PROTOCOLS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
 const LINE_MAP_BODY: &str = "{\"lines\":[1]}\n";
 
-const INSTRUCTIONS: &str = "Probatio finds changed lines no test checks, which grep and coverage cannot: it makes one small code change (a mutant) at a time in a separate tree, runs the project's own tests, and records whether a test failed. The package (default: the git root of the working directory) is never edited. After editing code, call mutate_diff: it scores only the changed lines (test code skipped) and names the untested ones; estimate: true first says how many mutants and how long, and a capped run goes on with continue: true. To check that a test holds a fix, mutate_patch applies a diff (such as the fix undone) in a separate tree and says whether a test failed. For a whole package: mutate_generate, then mutate_run, then mutate_tally. Calls that run tests are jobs: a reply within waitSeconds (default 20) is the result; otherwise it carries job_id, and job_status returns the result when the run ends (waitSeconds about 100: up to 600 is allowed, but a client may cut a longer call off). cancel_job stops one. Read summary and next in each reply; ok false means stop and show them.";
+const INSTRUCTIONS: &str = "Probatio answers \"would a test fail if this line were wrong?\": it seeds faults (one small code change at a time, in a separate tree), runs the project's own tests, and names the changed lines no test holds, which grep and coverage cannot. The package (default: the git root of the working directory) is never edited. After editing code, call mutate_diff (estimate: true first gives the count, the time, and the number of builds). It tries whole-function defaults first, which finds tests that cannot fail. To check that a test holds a fix, mutate_patch with the fix undone. For a whole package: mutate_generate, then mutate_run, then mutate_tally. Calls that run tests answer when the run ends (the host backgrounds a long call and tells you when it returns); waitSeconds gives an early answer with job_id, and job_status with that job_id waits for the end. Do not poll. Read status and summary in each reply; status failed means stop and show them.";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
@@ -56,7 +56,10 @@ struct ToolSpec {
 const CORE: &str = "core";
 const GROUPS: &[&str] = &["core", "diagnostics", "cli"];
 
-const WAIT_HELP: &str = "Seconds to wait for the result (0-600, default 20; about 100 is safe, a client may cut a longer call off). Past that the reply has job_id; the run goes on.";
+const WAIT_HELP: &str = "Leave out: the call answers when the run ends (the host backgrounds a long call and tells you when it returns). Pass seconds for an early answer with job_id; the run goes on.";
+/// Tools that change nothing outside Probatio's own rebuildable files (C4).
+const READ_ONLY: &[&str] = &["mutate_tally", "job_status", "schema"];
+const CLOCK_HELP: &str = "Clock per suite run. Default: 3 times the last measured baseline, at least 120000; a cargo build-lock wait is not counted.";
 const PACKAGE_HELP: &str = "Project directory. Default: the git root of the working directory.";
 const LOW_PRIORITY_HELP: &str =
     "Run the tests and builds below normal priority, beside other work. Default false.";
@@ -65,20 +68,21 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "mutate_diff",
         group: CORE,
-        description: "Use after editing code: names changed lines no test checks, which grep and coverage cannot. Mutates only lines changed since `since` (test code skipped; paths limits it to your files), runs the tests per mutant in a separate tree, returns survivors (file:line, the unnoticed change). With a line map (unittest and pytest+coverage.py write one) one call scores every mutant; without one it scores 30 (serial: true for all) and continue: true scores the rest without rerunning. estimate: true gives the count and time first. Package not edited. Reply within waitSeconds is the result, else job_id for job_status. Call again after adding a test.",
+        description: "Would a test fail if a changed line were wrong? Seeds faults only in lines changed since `since` (a lane's diff: since main...HEAD, in its worktree), whole-function defaults first (tests that cannot fail), runs the tests per fault in a separate tree, returns survivors: file:line and what no test noticed. Test code and examples skipped. estimate: true gives count, time and builds first; maxMinutes is a budget, most suspicious first; continue: true goes on. Package not edited. Answers when the run ends.",
         props: &[
             Prop { key: "package", kind: Kind::Str, help: "Project directory you edited, in a git checkout; a workspace member is fine. Default: the git root of the working directory." },
             Prop { key: "since", kind: Kind::Str, help: "HEAD (default): uncommitted edits. main: this branch's changes, from its merge-base. Or A..HEAD, A...HEAD." },
             Prop { key: "suiteCommand", kind: Kind::Str, help: "Test command. Default: .probatio.json suiteCommand, else found from the package root." },
-            Prop { key: "timeoutMs", kind: Kind::Int, help: "Clock for the baseline and each mutant. Default 120000." },
+            Prop { key: "timeoutMs", kind: Kind::Int, help: CLOCK_HELP },
             Prop { key: "maxMutants", kind: Kind::Int, help: "Most mutants scored in one call, spread across the changed files. Default: all of them when there is a line map (unittest writes one) or serial, else 30." },
+            Prop { key: "first", kind: Kind::StrArray, help: "Score these first: files or file:line or file:start-end from the package, e.g. Chisel test_gaps lines." },
             Prop { key: "continue", kind: Kind::Bool, help: "Keep the last call's results (same changed lines) and score the next maxMutants that have none. A capped reply's nextCall sets it." },
             Prop { key: "estimate", kind: Kind::Bool, help: "Score nothing: return the mutant count and a time estimate (the last run's cost, else two timed suite runs in a mutant tree)." },
             Prop { key: "maxMinutes", kind: Kind::Int, help: "Start no mutant after this many minutes from the call's start (baseline included). continue: true goes on." },
             Prop { key: "lowPriority", kind: Kind::Bool, help: LOW_PRIORITY_HELP },
             Prop { key: "workers", kind: Kind::Int, help: "Mutants scored at once, each in its own tree. Default 1." },
             Prop { key: "confirm", kind: Kind::Bool, help: "Rerun the killing test twice before counting a kill. Default true." },
-            Prop { key: "includeTests", kind: Kind::Bool, help: "Also mutate test code (tests/, benches/, test files, #[cfg(test)]). Default false." },
+            Prop { key: "includeTests", kind: Kind::Bool, help: "Also mutate test code and examples (tests/, benches/, examples/, test files, #[cfg(test)]). Default false." },
             Prop { key: "paths", kind: Kind::StrArray, help: "Only changed files under these paths: prefixes or globs from the package, e.g. [\"src/storage\", \"src/**/*.py\"]. pathLinesSkipped counts the changed lines left out. Default: every changed file." },
             Prop { key: "serial", kind: Kind::Bool, help: "Allow more than 30 mutants without a line map; each runs the whole suite. Default false." },
             Prop { key: "lineMap", kind: Kind::Str, help: "Line map file. A files object names the tests for each line. A unittest baseline writes one itself." },
@@ -90,14 +94,14 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "mutate_patch",
         group: CORE,
-        description: "Check that a test holds a change: applies a unified diff (often a fix undone) in a separate tree and runs the named tests (or the suite) without it, where they must pass, and with it. outcome killed: a test failed with the diff; survived: none noticed. Package not edited. Reply within waitSeconds is the result, else job_id for job_status.",
+        description: "Does a test hold this fix? Applies a unified diff (the fix undone, or a seeded fault) in a separate tree and runs the named tests (or the suite) without it, where they must pass, and with it. outcome killed: a test failed with the diff; survived: none noticed. Package not edited. Answers when the run ends.",
         props: &[
             Prop { key: "package", kind: Kind::Str, help: "Project whose tests should notice the diff. Default: the git root of the working directory." },
             Prop { key: "patch", kind: Kind::Str, help: "A unified diff (git diff output), or the path of a file that holds one. Paths from the checkout top or the package." },
             Prop { key: "tests", kind: Kind::StrArray, help: "Test names to run. They go at {tests} in suiteCommand, after -- for cargo test, or at the end for pytest. Default: the whole suite." },
             Prop { key: "reverse", kind: Kind::Bool, help: "Apply the diff in reverse: pass a fix's own diff to undo the fix. Default false." },
             Prop { key: "suiteCommand", kind: Kind::Str, help: "Test command. Default: .probatio.json suiteCommand, else found from the package root." },
-            Prop { key: "timeoutMs", kind: Kind::Int, help: "Clock for each suite run. Default 120000." },
+            Prop { key: "timeoutMs", kind: Kind::Int, help: CLOCK_HELP },
             Prop { key: "confirm", kind: Kind::Bool, help: "Rerun the killing test twice before counting a kill. Default true." },
             Prop { key: "lowPriority", kind: Kind::Bool, help: LOW_PRIORITY_HELP },
             Prop { key: "waitSeconds", kind: Kind::Int, help: WAIT_HELP },
@@ -120,13 +124,13 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "mutate_run",
         group: CORE,
-        description: "Score mutate_generate's mutants: a baseline run, then one per mutant in a separate tree; records killed, survived (a gap), did not build, or no coverage. Package not edited. A red baseline, a missing tool, or over 30 mutants with no line map stops with no score; serial=true allows a large batch. Reply within waitSeconds is the result, else job_id for job_status. The same call resumes.",
+        description: "Score mutate_generate's seeded faults: a baseline run, then one per mutant in a separate tree; records killed, survived (a gap), did not build, or no coverage. Package not edited. A red baseline, a missing tool, or over 30 mutants with no line map stops with no score; serial=true allows a large batch. Answers when the run ends. The same call resumes.",
         props: &[
             Prop { key: "package", kind: Kind::Str, help: PACKAGE_HELP },
             Prop { key: "patches", kind: Kind::Str, help: "The mutate_generate out directory." },
             Prop { key: "out", kind: Kind::Str, help: "Results directory, usually <project root>/.probatio/run. Reuse it to resume." },
             Prop { key: "suiteCommand", kind: Kind::Str, help: "Test command. Default: .probatio.json suiteCommand, else found from the package root (cargo test, go test ./..., npm test, python3 -m pytest, ...)." },
-            Prop { key: "timeoutMs", kind: Kind::Int, help: "Clock for the baseline and each mutant. Default 120000." },
+            Prop { key: "timeoutMs", kind: Kind::Int, help: CLOCK_HELP },
             Prop { key: "workers", kind: Kind::Int, help: "Mutants scored at once, each in its own tree. Default 1." },
             Prop { key: "confirm", kind: Kind::Bool, help: "Rerun the killing test twice before counting a kill. Default true. false is faster." },
             Prop { key: "serial", kind: Kind::Bool, help: "Allow more than 30 mutants without a line map." },
@@ -149,10 +153,10 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "job_status",
         group: CORE,
-        description: "Result of a job_id from mutate_diff, mutate_patch, mutate_run, or probatio: waits up to waitSeconds and returns the result as soon as the run ends, else status running with progress (done of total, killed, survived, etaSeconds). Works after the job ended and after a server restart.",
+        description: "Result of a job_id from a call that answered early: waits until the run ends and returns it (status completed or failed, with summary). Start it once and do not poll: the host tells you when it returns. waitSeconds 0 reads progress at once. Works after a server restart.",
         props: &[
             Prop { key: "job_id", kind: Kind::Str, help: "The job_id a call replied with." },
-            Prop { key: "waitSeconds", kind: Kind::Int, help: "Seconds to wait for the end (0-600, default 60). About 100 is safe: a client may cut a longer call off. 0 reads progress at once." },
+            Prop { key: "waitSeconds", kind: Kind::Int, help: "Leave out to wait for the end (up to 6 hours). 0 reads progress at once." },
         ],
         required: &["job_id"],
     },
@@ -739,13 +743,7 @@ fn job_call(
         if let Some(result) = jobs::from_record(&job_id) {
             return Ok(result);
         }
-        let known = jobs.known();
-        let known = if known.is_empty() {
-            "none".to_string()
-        } else {
-            known.join(", ")
-        };
-        return Err(format!("{name}: unknown job_id \"{job_id}\"; jobs this server ran: {known}. A job_id comes from a mutate_diff, mutate_patch, mutate_run, or probatio reply."));
+        return Ok(jobs::not_found(&job_id, &jobs.known()));
     };
     if name == "cancel_job" {
         // A job that already ended is left as it is; the reply says how it ended.
@@ -887,7 +885,7 @@ fn tool_value(tool: &ToolSpec) -> Value {
             })
             .collect(),
     );
-    Value::object(vec![
+    let mut fields = vec![
         ("name", Value::String(tool.name.into())),
         ("description", Value::String(tool.description.into())),
         (
@@ -907,7 +905,14 @@ fn tool_value(tool: &ToolSpec) -> Value {
                 ("additionalProperties", Value::Bool(false)),
             ]),
         ),
-    ])
+    ];
+    if READ_ONLY.contains(&tool.name) {
+        fields.push((
+            "annotations",
+            Value::object(vec![("readOnlyHint", Value::Bool(true))]),
+        ));
+    }
+    Value::object(fields)
 }
 
 fn text_block(text: &str) -> Value {
@@ -1144,6 +1149,12 @@ fn build_argv(
                 for path in paths {
                     argv.push("--path".into());
                     argv.push(path.clone());
+                }
+            }
+            ("first", Arg::List(places)) => {
+                for place in places {
+                    argv.push("--first".into());
+                    argv.push(place.clone());
                 }
             }
             ("serial" | "lineMap" | "waitSeconds", _) => {}
@@ -1923,22 +1934,68 @@ mod tests {
         }
     }
 
-    /// Claude Code cut a 600 s wait at 120 s. The text recommends about 100 s and says why.
+    /// A failed run sat finished for half an hour because nothing reached the agent. A call
+    /// now answers when the run ends (the host backgrounds it and says when it returns), and
+    /// the words say so: start once, do not poll.
     #[test]
-    fn the_wait_advice_fits_a_client_that_cuts_long_calls() {
+    fn the_wait_advice_is_answer_at_the_end_and_do_not_poll() {
         let init = initialize(None, &Surface::all());
         let instructions = init.get("instructions").and_then(Value::as_str).unwrap();
         assert!(
-            instructions.contains("waitSeconds about 100")
-                && instructions.contains("may cut a longer call off"),
+            instructions.contains("answer when the run ends")
+                && instructions.contains("Do not poll"),
             "{instructions}"
         );
-        assert!(WAIT_HELP.contains("about 100"));
-        assert!(spec("job_status")
-            .unwrap()
+        assert!(!instructions.contains("about 100"), "{instructions}");
+        assert!(WAIT_HELP.starts_with("Leave out"));
+        let status = spec("job_status").unwrap();
+        assert!(
+            status.description.contains("do not poll"),
+            "{}",
+            status.description
+        );
+        assert!(status
             .props
             .iter()
-            .any(|prop| prop.key == "waitSeconds" && prop.help.contains("About 100")));
+            .any(|prop| prop.key == "waitSeconds" && prop.help.contains("6 hours")));
+    }
+
+    /// The words agents write (report P3) are in the descriptions, read-only tools are marked
+    /// (C4), and the list stays small.
+    #[test]
+    fn descriptions_use_the_words_agents_use_and_read_only_tools_are_marked() {
+        let list = tools(&Surface::all());
+        let text = json::stringify_compact(&Value::Array(list.clone()));
+        for phrase in [
+            "Would a test fail if a changed line were wrong",
+            "seeded faults",
+            "tests that cannot fail",
+            "Does a test hold this fix",
+        ] {
+            assert!(
+                text.contains(phrase) || INSTRUCTIONS.contains(phrase),
+                "{phrase}"
+            );
+        }
+        assert!(INSTRUCTIONS.contains("seeds faults"));
+        for tool in &list {
+            let name = tool.get("name").and_then(Value::as_str).unwrap();
+            let marked = tool
+                .get("annotations")
+                .and_then(|notes| notes.get("readOnlyHint"))
+                .and_then(Value::as_bool)
+                == Some(true);
+            assert_eq!(
+                marked,
+                ["mutate_tally", "job_status", "schema"].contains(&name),
+                "{name}"
+            );
+        }
+        assert!(
+            text.len() < 14_000,
+            "tools/list grew to {} bytes",
+            text.len()
+        );
     }
 
     #[test]
