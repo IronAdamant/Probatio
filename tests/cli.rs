@@ -58,7 +58,13 @@ fn ready_json_is_one_line_and_always_ready() {
     );
     let (code, text) = launch(&["ready"]);
     assert_eq!(code, 0);
-    assert!(text.starts_with(summary), "{text}");
+    // Other tests start jobs meanwhile, so the counts may differ; the shape may not.
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert!(
+        lines[0].contains("running") && lines[1] == "fix: none needed",
+        "{text}"
+    );
 }
 
 fn output_with_deadline(

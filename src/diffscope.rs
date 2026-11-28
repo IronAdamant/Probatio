@@ -891,7 +891,8 @@ fn suspicious_first(
             "lt-to-le" | "gt-to-ge" | "le-to-lt" | "ge-to-gt"
         )
     };
-    let mut ranked: Vec<((bool, bool, bool, bool), (Mutant, String))> = points
+    type Rank = (bool, bool, bool, bool);
+    let mut ranked: Vec<(Rank, (Mutant, String))> = points
         .into_iter()
         .map(|(mutant, text)| {
             let key = (
@@ -1000,7 +1001,16 @@ fn test_text(package: &Path) -> String {
 fn plan_key(base: &str, points: &[(Mutant, String)], wide: bool, include_tests: bool) -> String {
     let mut text = format!("{base}\0{wide}\0{include_tests}\0");
     let mut files: Vec<(&str, &str)> = Vec::new();
-    for (mutant, body) in points {
+    // The set, not the order: the order follows which functions tests name, and a new test
+    // must not make a continued call start over.
+    let mut sorted: Vec<&(Mutant, String)> = points.iter().collect();
+    sorted.sort_by(|a, b| {
+        a.0.file
+            .cmp(&b.0.file)
+            .then(a.0.start.cmp(&b.0.start))
+            .then(a.0.id.cmp(&b.0.id))
+    });
+    for (mutant, body) in sorted {
         text.push_str(&mutant.id);
         text.push('\0');
         if !files.iter().any(|(file, _)| *file == mutant.file) {
