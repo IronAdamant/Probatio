@@ -283,6 +283,55 @@ pub fn chunk_budget(pending: usize, confirm: Option<usize>) -> Result<usize, usi
     }
 }
 
+/// Fill `{file}` (the mutated file, from the package) and `{module}` (its module path: Rust
+/// `fuel` for `src/fuel.rs`, `a::b` for `src/a/b.rs` or `src/a/b/mod.rs`; Python `pkg.mod`), so
+/// a suite command can run only the tests that concern the mutated file, such as
+/// `cargo test {module}`. With no file (the baseline and the tree check) the tokens are removed,
+/// so those runs use the whole suite.
+pub fn fill_place(command: &str, file: Option<&str>) -> String {
+    if !command.contains("{file}") && !command.contains("{module}") {
+        return command.to_string();
+    }
+    let Some(file) = file else {
+        return command.replace("{file}", "").replace("{module}", "");
+    };
+    let safe = |text: &str| {
+        if text
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || "_-./:".contains(ch))
+        {
+            text.to_string()
+        } else {
+            format!("'{}'", text.replace('\'', "'\\''"))
+        }
+    };
+    command
+        .replace("{file}", &safe(file))
+        .replace("{module}", &safe(&module_path(file)))
+}
+
+/// `src/a/b.rs` to `a::b`, `pkg/mod.py` to `pkg.mod`; the crate root (`lib.rs`, `main.rs`) is empty.
+pub fn module_path(file: &str) -> String {
+    let file = file.replace('\\', "/");
+    let rel = match file.rfind("src/") {
+        Some(at) => &file[at + 4..],
+        None => file.as_str(),
+    };
+    let (stem, ext) = rel.rsplit_once('.').unwrap_or((rel, ""));
+    let mut parts: Vec<&str> = stem.split('/').filter(|part| !part.is_empty()).collect();
+    if ext == "rs" && matches!(parts.last(), Some(&"mod" | &"lib" | &"main")) {
+        parts.pop();
+    }
+    if ext == "py" && parts.last() == Some(&"__init__") {
+        parts.pop();
+    }
+    parts.join(match ext {
+        "rs" => "::",
+        "py" => ".",
+        _ => "/",
+    })
+}
+
 /// Fill `{tests}` and `{tests,}`. `Ok(true)` means the command had neither token.
 pub fn render_suite(command: &str, tests: &[String]) -> Result<(String, bool), String> {
     let space = command.contains("{tests}");
@@ -607,6 +656,30 @@ mod tests {
     #[test]
     fn suite_tokens_quote_or_join_and_a_bad_name_refuses() {
         let names = vec!["Foo".into(), "Bar".into()];
+        // One test build per mutant on a large crate is 25 minutes: a suite command can name only
+        // the mutated file's tests, and the baseline still runs them all.
+        assert_eq!(
+            fill_place("cargo test {module}", Some("src/fuel.rs")),
+            "cargo test fuel"
+        );
+        assert_eq!(
+            fill_place("cargo test {module}", Some("crates/x/src/a/b/mod.rs")),
+            "cargo test a::b"
+        );
+        assert_eq!(
+            fill_place("cargo test {module}", Some("src/lib.rs")),
+            "cargo test "
+        );
+        assert_eq!(
+            fill_place("pytest -k x {file}", Some("pkg/my file.py")),
+            "pytest -k x 'pkg/my file.py'"
+        );
+        assert_eq!(
+            fill_place("python3 -m unittest {module}", Some("pkg/sub/__init__.py")),
+            "python3 -m unittest pkg.sub"
+        );
+        assert_eq!(fill_place("cargo test {module}", None), "cargo test ");
+        assert_eq!(fill_place("cargo test", Some("src/a.rs")), "cargo test");
         let (spaced, whole) = render_suite("echo {tests}", &names).unwrap();
         assert!(!whole);
         assert_eq!(spaced, "echo 'Foo' 'Bar'");

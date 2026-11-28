@@ -2741,6 +2741,43 @@ class PoolTests(unittest.TestCase):
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// `{file}` in the suite command is the mutated file for a mutant and nothing for the
+    /// baseline, so a reviewer can run only one module's tests per mutant.
+    #[test]
+    fn a_file_token_runs_a_mutant_with_its_file_and_the_baseline_with_everything() {
+        let dir = edited("diff-file-token", &[("src/A.java", java("A", 1))]);
+        let log = dir
+            .join("seen.log")
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        let suite = format!("echo \"[{{file}}]\" >> '{log}'; echo ok");
+        let out = dir.join("out").display().to_string();
+        let argv: Vec<String> = [
+            "--package",
+            &dir.display().to_string(),
+            "--out",
+            &out,
+            "--suite-command",
+            &suite,
+            "--no-confirm",
+        ]
+        .iter()
+        .map(|item| item.to_string())
+        .collect();
+        let ran = diff(&Flags::parse(&argv));
+        assert!(ran.ok, "{} {}", ran.summary, ran.next);
+        let seen = fs::read_to_string(dir.join("seen.log")).unwrap();
+        let lines: Vec<&str> = seen.lines().collect();
+        assert_eq!(
+            lines.first(),
+            Some(&"[]"),
+            "the baseline ran with a file: {seen}"
+        );
+        assert_eq!(lines.last(), Some(&"[src/A.java]"), "{seen}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// "Blocking waiting for file lock on build directory" ended a baseline at its clock. The
     /// wait is not counted, and the answer says how long it was and who may hold the lock.
     #[test]

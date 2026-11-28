@@ -333,7 +333,8 @@ pub fn run(flags: &Flags) -> Envelope {
         suite.clone()
     } else {
         match decide::render_suite(&suite, &baseline_tests) {
-            Ok((rendered, _)) => rendered,
+            // `{file}` and `{module}` are a mutant's; the baseline runs the whole suite.
+            Ok((rendered, _)) => decide::fill_place(&rendered, None),
             Err(name) => {
                 return attach_suite(
                     Envelope::new(
@@ -892,7 +893,7 @@ pub fn run(flags: &Flags) -> Envelope {
         } else {
             scored_from_exit = true;
             match decide::render_suite(&suite, &selection.tests) {
-                Ok((rendered, _)) => (rendered, None),
+                Ok((rendered, _)) => (decide::fill_place(&rendered, Some(&mutant.file)), None),
                 Err(name) => {
                     return attach_suite(
                         Envelope::new(
@@ -2000,7 +2001,7 @@ fn check_tree(job: &ScoreJob, slot: &mut crate::slots::Slot, place: &Place) -> R
 /// package) rewritten unchanged so its crate is rebuilt the way a mutant's would be.
 fn plain_job(package: &Path, suite: &str, file: &str) -> Result<ScoreJob, String> {
     let rendered = decide::render_suite(suite, &[])
-        .map(|(rendered, _)| rendered)
+        .map(|(rendered, _)| decide::fill_place(&rendered, None))
         .map_err(|name| format!("The test name {name} cannot be placed in the suite command."))?;
     Ok(ScoreJob {
         mutant: LoadedMutant {
