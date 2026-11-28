@@ -332,6 +332,36 @@ fn a_job_past_its_limit_is_failed_and_leaves_no_process() {
     let _ = std::fs::remove_dir_all(&cache);
 }
 
+/// C3: behind the harness the agent sees `probatio_job_status`, so a hint names that.
+#[test]
+fn a_hint_names_tools_with_the_harness_prefix() {
+    let repo = edited_repo("prefix");
+    let cache = common::TempDir::new("jobs-cache-prefix");
+    let mut server = Server::start_with(
+        &repo,
+        &cache,
+        &[
+            ("MEM_HARNESS", "1"),
+            ("MEM_HARNESS_TOOL_PREFIX", "probatio_"),
+        ],
+    );
+    let args = format!(
+        r#"{{"package":{},"suiteCommand":"sleep 3; echo ok","confirm":false,"waitSeconds":0}}"#,
+        json::stringify_compact(&Value::String(repo.display().to_string()))
+    );
+    let first = server.call("mutate_diff", &args);
+    let next = text(&first, "next");
+    assert!(
+        next.contains("Call probatio_job_status once") && next.contains("probatio_cancel_job"),
+        "{next}"
+    );
+    let job = text(&first, "job_id");
+    let _ = server.call("cancel_job", &format!(r#"{{"job_id":"{job}"}}"#));
+    drop(server);
+    let _ = std::fs::remove_dir_all(&repo);
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
 #[test]
 fn a_fast_diff_answers_with_its_result_in_the_same_call() {
     let repo = edited_repo("fast");

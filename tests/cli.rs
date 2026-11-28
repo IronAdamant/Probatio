@@ -17,6 +17,50 @@ fn launch(args: &[&str]) -> (i32, String) {
     (code, stdout)
 }
 
+/// C1: `probatio ready --json` prints one line, exits 0, and is always ready: Probatio has no
+/// index to build. The summary is what an agent can act on, under 160 characters.
+#[test]
+fn ready_json_is_one_line_and_always_ready() {
+    let started = std::time::Instant::now();
+    let (code, stdout) = launch(&["ready", "--json"]);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "ready took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(stdout.trim().lines().count(), 1, "{stdout}");
+    let value = json::parse(stdout.trim()).unwrap();
+    assert_eq!(
+        value.get("tool").and_then(json::Value::as_str),
+        Some("probatio")
+    );
+    assert_eq!(
+        value.get("version").and_then(json::Value::as_str),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(
+        value.get("ready").and_then(json::Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        value.get("state").and_then(json::Value::as_str),
+        Some("ready")
+    );
+    assert!(
+        matches!(value.get("fix"), Some(json::Value::Null)),
+        "{stdout}"
+    );
+    let summary = value.get("summary").and_then(json::Value::as_str).unwrap();
+    assert!(
+        !summary.is_empty() && summary.chars().count() < 160 && summary.contains("running"),
+        "{summary}"
+    );
+    let (code, text) = launch(&["ready"]);
+    assert_eq!(code, 0);
+    assert!(text.starts_with(summary), "{text}");
+}
+
 fn output_with_deadline(
     command: &mut Command,
     limit: Duration,

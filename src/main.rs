@@ -10,6 +10,22 @@ fn main() {
     match args.first().map(String::as_str) {
         Some("mcp") => std::process::exit(probatio::mcp::serve()),
         Some("--version" | "-V") => std::process::exit(print_version()),
+        Some("ready") => {
+            let line = probatio::diffscope::ready(&std::env::current_dir().unwrap_or_default());
+            if args.iter().any(|arg| arg == "--json") {
+                println!("{}", probatio::json::stringify_compact(&line));
+            } else {
+                let text = |key: &str| {
+                    line.get(key)
+                        .and_then(probatio::json::Value::as_str)
+                        .unwrap_or("")
+                        .to_string()
+                };
+                println!("{}", text("summary"));
+                println!("fix: none needed");
+            }
+            std::process::exit(0);
+        }
         _ => {}
     }
     let human = probatio::args::Flags::parse(&args).human();

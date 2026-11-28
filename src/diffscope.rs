@@ -1139,6 +1139,58 @@ fn record_cost(
     );
 }
 
+/// `probatio ready --json`: Probatio has nothing to build, so it is always ready. The summary
+/// gives what an agent can act on: the last diff run on this checkout (its survivors and result
+/// file), the measured baseline the next call's clock comes from, and the jobs running. It reads
+/// a few small files and never scans the tree.
+pub fn ready(cwd: &Path) -> Value {
+    let root = crate::worktree::default_package(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    let out = default_diff_out(&root);
+    let mut parts = Vec::new();
+    let survivors = fs::read_to_string(out.join("survivors.json"))
+        .ok()
+        .and_then(|text| json::parse(&text).ok());
+    match survivors.as_ref().and_then(|value| value.get("survivors")) {
+        Some(Value::Array(items)) => {
+            parts.push(format!("last diff run: {}", count(items.len(), "survivor")))
+        }
+        _ => parts.push("no diff run here yet".to_string()),
+    }
+    let mut measured: Vec<(std::time::SystemTime, u64, &str)> = Vec::new();
+    for (file, by) in [("cost.json", "last run"), ("clock.json", "estimate")] {
+        let path = out.join(file);
+        if let Some(ms) = fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| json::parse(&text).ok())
+            .and_then(|value| value.get("baselineMs").and_then(Value::as_int))
+        {
+            measured.push((
+                fs::metadata(&path)
+                    .and_then(|meta| meta.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH),
+                ms.max(0) as u64,
+                by,
+            ));
+        }
+    }
+    measured.sort_by_key(|(when, _, _)| *when);
+    if let Some((_, ms, by)) = measured.last() {
+        parts.push(format!("baseline {} s ({by})", ms.div_ceil(1000)));
+    }
+    let running = crate::jobs::running_records().len();
+    parts.push(format!("{} running", count(running, "job")));
+    let mut summary = parts.join("; ");
+    summary.truncate(159);
+    Value::object(vec![
+        ("tool", Value::String("probatio".into())),
+        ("version", Value::String(env!("CARGO_PKG_VERSION").into())),
+        ("ready", Value::Bool(true)),
+        ("state", Value::String("ready".into())),
+        ("summary", Value::String(summary)),
+        ("fix", Value::Null),
+    ])
+}
+
 /// The newest measured baseline for this suite command: the last scored call's (`cost.json`)
 /// or the last estimate's (`clock.json`), with words for who measured it.
 pub fn measured_baseline(out: &Path, suite: &str) -> Option<(u64, String)> {
