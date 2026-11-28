@@ -15,6 +15,40 @@ use crate::report;
 use crate::worktree;
 
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
+/// A clock taken from a measured baseline is this many times it.
+const CLOCK_TIMES_BASELINE: u64 = 3;
+
+/// The clock of each suite run, and why it is that long. Every answer says which it used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Clock {
+    pub ms: u64,
+    pub basis: String,
+}
+
+impl Clock {
+    /// Three times a measured baseline, never under the old default of 120 s; the default when
+    /// nothing was measured. A suite measured at 178 s got 120 s and could not finish.
+    pub fn fitted(measured: Option<(u64, String)>) -> Clock {
+        match measured {
+            Some((ms, by)) if ms.saturating_mul(CLOCK_TIMES_BASELINE) > DEFAULT_TIMEOUT_MS => Clock {
+                ms: ms.saturating_mul(CLOCK_TIMES_BASELINE),
+                basis: format!("{CLOCK_TIMES_BASELINE} times the baseline of {} s measured by {by}", ms.div_ceil(1000)),
+            },
+            Some((ms, by)) => Clock {
+                ms: DEFAULT_TIMEOUT_MS,
+                basis: format!("the default of 120 s: {CLOCK_TIMES_BASELINE} times the baseline of {} s measured by {by} is less", ms.div_ceil(1000)),
+            },
+            None => Clock { ms: DEFAULT_TIMEOUT_MS, basis: "the default of 120 s: no baseline measured yet".into() },
+        }
+    }
+
+    pub fn value(&self) -> Value {
+        Value::object(vec![
+            ("timeoutMs", Value::Int(self.ms as i64)),
+            ("basis", Value::String(self.basis.clone())),
+        ])
+    }
+}
 
 #[derive(Clone, Debug)]
 struct LoadedMutant {
@@ -77,6 +111,29 @@ struct BaselineRun {
     line_map: Option<String>,
     /// The last lines the baseline printed. Not stored in `baseline.json`.
     tail: String,
+    /// How long the baseline waited on another cargo's build lock, and who may hold it.
+    lock_note: Option<String>,
+}
+
+/// "Waited 95 s for a cargo build lock (not counted against the clock): ..." naming the holder
+/// when it is a Probatio job on this machine. None when there was no wait.
+fn lock_note(wait: Duration) -> Option<String> {
+    if wait < Duration::from_secs(1) {
+        return None;
+    }
+    let me = std::env::var("PROBATIO_JOB_ID").unwrap_or_default();
+    let others = crate::jobs::running_records()
+        .into_iter()
+        .filter(|(id, _, _)| *id != me)
+        .collect::<Vec<_>>();
+    let holder = match others.first() {
+        Some((id, tool, source)) => format!("Probatio job {id} ({tool}, on {source}) was running at the same time and may hold it; another cargo using the same build folder could too"),
+        None => "no other Probatio job was running, so another cargo using the same build folder held it (a build or test started by you or another agent)".into(),
+    };
+    Some(format!(
+        "Waited {} s for a cargo build lock (not counted against the clock): {holder}.",
+        wait.as_secs()
+    ))
 }
 
 pub fn run(flags: &Flags) -> Envelope {
@@ -196,13 +253,38 @@ pub fn run(flags: &Flags) -> Envelope {
         Ok(value) => value,
         Err(message) => return missing(command, &message),
     };
-    let timeout_ms = match explicit_timeout {
-        Some(value) => value.max(1),
-        None => match flags.int("suite-timeout-ms", DEFAULT_TIMEOUT_MS) {
-            Ok(value) => value.max(1),
-            Err(message) => return missing(command, &message),
-        },
+    let legacy_timeout = match flags.parse_int("suite-timeout-ms") {
+        Ok(value) => value,
+        Err(message) => return missing(command, &message),
     };
+    let clock = match explicit_timeout.or(legacy_timeout) {
+        Some(value) => Clock {
+            ms: value.max(1),
+            basis: "the timeoutMs you passed".into(),
+        },
+        None => {
+            // A measured baseline from the caller (`mutate diff` passes the estimate's or the
+            // last run's), else this out directory's last baseline.
+            let passed = flags.parse_int("measured-ms").ok().flatten().map(|ms| {
+                (
+                    ms,
+                    flags
+                        .get("measured-by")
+                        .unwrap_or("a measured run")
+                        .to_string(),
+                )
+            });
+            let saved = read_baseline(&out.join("baseline.json"))
+                .filter(|saved| {
+                    saved.template.as_deref() == Some(suite.as_str())
+                        && saved.kind == Baseline::Green
+                })
+                .and_then(|saved| saved.duration_ms)
+                .map(|ms| (ms, "the last baseline in this out directory".to_string()));
+            Clock::fitted(passed.or(saved))
+        }
+    };
+    let timeout_ms = clock.ms;
     let timeout = Duration::from_millis(timeout_ms);
     let unset = options.unset.clone();
     let project = project_env(&package);
@@ -408,7 +490,24 @@ pub fn run(flags: &Flags) -> Envelope {
         } else if !baseline.tail.is_empty() {
             next.push_str(&format!(" Last output: {}", baseline.tail));
         }
-        return attach_suite(Envelope::new(false, command, summary, next), &suite);
+        let mut summary = summary.to_string();
+        if baseline.kind == Baseline::TimedOut {
+            summary = format!(
+                "The baseline timed out: the clock was {} s ({}). Nothing was mutated.",
+                clock.ms.div_ceil(1000),
+                clock.basis
+            );
+            next = format!(
+                "Make the same call with timeoutMs {} (twice this clock) or more. {next}",
+                clock.ms.saturating_mul(2)
+            );
+        }
+        if let Some(lock) = &baseline.lock_note {
+            summary.push(' ');
+            summary.push_str(lock);
+        }
+        return attach_suite(Envelope::new(false, command, summary, next), &suite)
+            .with_extra("clock", clock.value());
     }
 
     let pending: Vec<&LoadedMutant> = mutants
@@ -930,7 +1029,13 @@ pub fn run(flags: &Flags) -> Envelope {
         .with_extra("noCoverage", Value::Int(counts.no_coverage as i64))
         .with_extra("unviable", Value::Int(counts.unviable as i64))
         .with_extra("budgetHit", Value::Bool(budget_hit))
-        .with_extra("lineMapUsed", Value::Bool(has_line_map));
+        .with_extra("lineMapUsed", Value::Bool(has_line_map))
+        .with_extra("clock", clock.value());
+    if let Some(lock) = &baseline.lock_note {
+        envelope.next.push(' ');
+        envelope.next.push_str(lock);
+        envelope = envelope.with_extra("buildLock", Value::String(lock.clone()));
+    }
     if let Some(tree) = &tree {
         envelope = envelope
             .with_extra("treePath", Value::String(tree.path.display().to_string()))
@@ -1470,9 +1575,11 @@ fn baseline_from(timed: &TimedRun) -> BaselineRun {
             &timed.stdout,
             &timed.stderr,
         ),
-        duration_ms: Some(duration_ms(timed.duration)),
+        // The suite's own time: a wait on another cargo's lock is not part of it.
+        duration_ms: Some(duration_ms(timed.duration.saturating_sub(timed.lock_wait))),
         template: None,
         line_map: None,
+        lock_note: lock_note(timed.lock_wait),
         tail: if decide::ran_no_tests(&timed.stdout) {
             "# tests 0".into()
         } else {
@@ -1581,6 +1688,7 @@ fn read_baseline(path: &Path) -> Option<BaselineRun> {
         template,
         line_map,
         tail: String::new(),
+        lock_note: None,
     })
 }
 
@@ -3389,6 +3497,7 @@ fn python_baseline(
         template: Some(template.to_string()),
         line_map: None,
         tail: output_tail(&timed.stdout, &timed.stderr),
+        lock_note: None,
     })
 }
 
@@ -5352,6 +5461,7 @@ mod tests {
             duration: Duration::from_millis(5),
             stdout: String::new(),
             stderr: "Python was not found; run without arguments to install from the Microsoft Store, or disable this shortcut from Settings > Apps > Advanced app settings > App execution aliases.\n".into(),
+            lock_wait: Duration::ZERO,
         };
         assert!(judge_python_baseline(&stub) == Baseline::MissingTool);
         let package = temp("red-tail");
@@ -6419,6 +6529,7 @@ mod tests {
             duration: Duration::from_millis(100),
             stdout: String::new(),
             stderr: "Error [ERR_UNSUPPORTED_ESM_URL_SCHEME]".into(),
+            lock_wait: Duration::ZERO,
         };
         assert!(score_timed(&crashed, true).kind == Verdict::Error);
         if Command::new("node").arg("--version").output().is_err() {

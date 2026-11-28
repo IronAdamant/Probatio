@@ -14,7 +14,6 @@ use crate::envelope::Envelope;
 use crate::json::Value;
 
 const COMMAND: &str = "mutate.patch";
-const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 
 pub fn patch(flags: &Flags) -> Envelope {
     if flags.bool("low-priority", false) {
@@ -39,8 +38,8 @@ pub fn patch(flags: &Flags) -> Envelope {
     let Some(given) = flags.get("patch").filter(|text| !text.trim().is_empty()) else {
         return Envelope::new(false, COMMAND, "missing --patch", "Pass --patch: a unified diff (the text, as --patch=<text>), or the path of a file that holds one.");
     };
-    let timeout_ms = match flags.parse_int("timeout-ms") {
-        Ok(value) => value.unwrap_or(DEFAULT_TIMEOUT_MS).max(1),
+    let explicit_ms = match flags.parse_int("timeout-ms") {
+        Ok(value) => value,
         Err(message) => {
             return Envelope::new(
                 false,
@@ -61,6 +60,19 @@ pub fn patch(flags: &Flags) -> Envelope {
             )
         }
     };
+    // No timeoutMs: three times the suite's measured baseline from the package's mutate diff
+    // records (the same suite command), never under the default.
+    let clock = match explicit_ms {
+        Some(ms) => crate::runner::Clock {
+            ms: ms.max(1),
+            basis: "the timeoutMs you passed".into(),
+        },
+        None => crate::runner::Clock::fitted(crate::diffscope::measured_baseline(
+            &crate::diffscope::default_diff_out(&package),
+            &template,
+        )),
+    };
+    let timeout_ms = clock.ms;
     let names: Vec<String> = flags
         .texts("tests")
         .into_iter()
@@ -160,6 +172,7 @@ pub fn patch(flags: &Flags) -> Envelope {
             Value::Array(scored.files.into_iter().map(Value::String).collect()),
         )
         .with_extra("durationMs", Value::Int(scored.duration_ms as i64))
+        .with_extra("clock", clock.value())
         .with_extra("suiteCommand", Value::String(suite))
         .with_extra(
             "treePath",

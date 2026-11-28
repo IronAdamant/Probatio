@@ -187,11 +187,14 @@ impl Table {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        let id = new_id();
+        // The command knows its own job, so it does not name itself as another's lock holder.
+        command.env("PROBATIO_JOB_ID", &id);
         let child = command
             .spawn()
             .map_err(|error| format!("the command did not start: {error}"))?;
         let job = Arc::new(Job {
-            id: new_id(),
+            id,
             tool: tool.to_string(),
             started: SystemTime::now(),
             clock: Instant::now(),
@@ -536,6 +539,35 @@ pub fn from_record(id: &str) -> Option<Value> {
         ("structuredContent", structured),
         ("isError", Value::Bool(true)),
     ]))
+}
+
+/// Jobs whose record says running and whose server is alive: `(job_id, tool, source)`.
+pub fn running_records() -> Vec<(String, String, String)> {
+    let Ok(entries) = fs::read_dir(records_dir()) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(text) = fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let Ok(record) = json::parse(&text) else {
+            continue;
+        };
+        let text_of = |key: &str| {
+            record
+                .get(key)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
+        let server = record.get("serverPid").and_then(Value::as_int).unwrap_or(0) as u32;
+        if text_of("status") == "running" && server != 0 && crate::process::pid_alive(server) {
+            found.push((text_of("job_id"), text_of("tool"), text_of("source")));
+        }
+    }
+    found.sort();
+    found
 }
 
 /// The answer for a `job_id` neither this server nor a record knows.

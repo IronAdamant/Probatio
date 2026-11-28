@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -217,6 +218,8 @@ pub struct TimedRun {
     pub duration: Duration,
     pub stdout: String,
     pub stderr: String,
+    /// Time spent waiting on another cargo's build lock, which the clock did not count.
+    pub lock_wait: Duration,
 }
 
 pub fn run_group(
@@ -352,6 +355,7 @@ fn run_group_with_path(
                 duration: start.elapsed(),
                 stdout: String::new(),
                 stderr: error.to_string(),
+                lock_wait: Duration::ZERO,
             };
         }
     };
@@ -363,9 +367,27 @@ fn run_group_with_path(
     let _tracked = Tracked::new(pid);
     let stdout_buf = Arc::new(Mutex::new(String::new()));
     let stderr_buf = Arc::new(Mutex::new(String::new()));
-    let stdout_handle = spawn_drain(child.stdout.take(), Arc::clone(&stdout_buf));
-    let stderr_handle = spawn_drain(child.stderr.take(), Arc::clone(&stderr_buf));
+    let blocked = Arc::new(AtomicBool::new(false));
+    let stdout_handle = spawn_drain(
+        child.stdout.take(),
+        Arc::clone(&stdout_buf),
+        Arc::clone(&blocked),
+    );
+    let stderr_handle = spawn_drain(
+        child.stderr.take(),
+        Arc::clone(&stderr_buf),
+        Arc::clone(&blocked),
+    );
+    // Time spent while the last line printed is cargo's "Blocking waiting for file lock": another
+    // cargo holds the build folder, and that wait is not the suite's time (up to an hour).
+    let mut lock_wait = Duration::ZERO;
+    let mut tick = Instant::now();
     let status = loop {
+        let now = Instant::now();
+        if blocked.load(Ordering::Relaxed) && lock_wait < MAX_LOCK_WAIT {
+            lock_wait += now - tick;
+        }
+        tick = now;
         match child.try_wait() {
             Ok(Some(status)) => break status.code(),
             Ok(None) => {}
@@ -382,10 +404,11 @@ fn run_group_with_path(
                     duration: start.elapsed(),
                     stdout: snapshot(&stdout_buf),
                     stderr: error.to_string(),
+                    lock_wait,
                 };
             }
         }
-        if start.elapsed() >= timeout {
+        if start.elapsed().saturating_sub(lock_wait) >= timeout {
             // The child can exit during the 20ms sleep. Killing it then, and
             // throwing away the pipes, reported a finished suite as a timeout.
             if let Ok(Some(status)) = child.try_wait() {
@@ -408,6 +431,7 @@ fn run_group_with_path(
                 duration: start.elapsed(),
                 stdout,
                 stderr,
+                lock_wait,
             };
         }
         thread::sleep(Duration::from_millis(20));
@@ -422,7 +446,27 @@ fn run_group_with_path(
         duration,
         stdout: snapshot(&stdout_buf),
         stderr: snapshot(&stderr_buf),
+        lock_wait,
     }
+}
+
+/// The longest build-lock wait that does not count against a suite's clock.
+pub const MAX_LOCK_WAIT: Duration = Duration::from_secs(3600);
+/// What cargo prints while another cargo holds the build folder or the package cache.
+pub const CARGO_LOCK_LINE: &str = "Blocking waiting for file lock";
+
+/// True when the last non-empty line of `text` is cargo's lock wait.
+pub fn waiting_on_lock(text: &str) -> bool {
+    let mut from = text.len().saturating_sub(400);
+    while !text.is_char_boundary(from) {
+        from -= 1;
+    }
+    text[from..]
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .is_some_and(|line| line.contains(CARGO_LOCK_LINE))
 }
 
 /// Stop `pid` and every process it started. Unix signals the process group.
@@ -498,6 +542,7 @@ pub fn kill_descendants(pid: u32) {
 fn spawn_drain(
     pipe: Option<impl Read + Send + 'static>,
     into: Arc<Mutex<String>>,
+    blocked: Arc<AtomicBool>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let Some(mut pipe) = pipe else { return };
@@ -507,9 +552,10 @@ fn spawn_drain(
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     let text = String::from_utf8_lossy(&chunk[..n]);
-                    into.lock()
-                        .unwrap_or_else(|poison| poison.into_inner())
-                        .push_str(&text);
+                    let mut buf = into.lock().unwrap_or_else(|poison| poison.into_inner());
+                    buf.push_str(&text);
+                    // Any new output after the lock line means the lock was taken.
+                    blocked.store(waiting_on_lock(&buf), Ordering::Relaxed);
                 }
             }
         }
@@ -964,6 +1010,31 @@ mod tests {
             !pid_alive(pid),
             "pid {pid} still reads alive after it exited"
         );
+    }
+
+    /// A baseline died on "Blocking waiting for file lock on build directory": another cargo
+    /// held the build folder. That wait is not the suite's time, so it does not count against
+    /// the clock, and the run says how long it was.
+    #[test]
+    fn a_cargo_lock_wait_does_not_count_against_the_clock() {
+        let script = "echo '    Blocking waiting for file lock on build directory' >&2; sleep 3; echo '   Compiling x v0.1.0' >&2; echo ok";
+        let result = run_shell(script, None, Duration::from_millis(1500));
+        assert!(!result.timed_out, "{result:?}");
+        assert_eq!(result.status, Some(0));
+        assert!(
+            result.lock_wait >= Duration::from_millis(2500),
+            "{:?}",
+            result.lock_wait
+        );
+        // The same wait with no lock line is suite time, and the clock stops it.
+        let plain = run_shell("sleep 3; echo ok", None, Duration::from_millis(1500));
+        assert!(plain.timed_out, "{plain:?}");
+        assert!(waiting_on_lock(
+            "a\n    Blocking waiting for file lock on package cache\n"
+        ));
+        assert!(!waiting_on_lock(
+            "    Blocking waiting for file lock on build directory\n   Compiling x\n"
+        ));
     }
 
     #[test]

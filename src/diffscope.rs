@@ -465,6 +465,17 @@ pub fn diff(flags: &Flags) -> Envelope {
     if serial {
         argv.push("--serial".into());
     }
+    if flags.get("timeout-ms").is_none() {
+        let suite = crate::runner::suite_command(flags, &package).unwrap_or_default();
+        if let Some((ms, by)) = measured_baseline(&out, &suite) {
+            argv.extend([
+                "--measured-ms".into(),
+                ms.to_string(),
+                "--measured-by".into(),
+                by,
+            ]);
+        }
+    }
     if uncapped {
         if !serial {
             argv.push("--unmapped-max".into());
@@ -624,6 +635,15 @@ pub fn diff(flags: &Flags) -> Envelope {
         };
         next.push_str(&format!(" To score {what} without rerunning these, make the same call with continue: true (nextCall)."));
         envelope.next_call = Some(continue_argv(flags, &package, &out));
+    }
+    if let Some(lock) = envelope
+        .extra
+        .iter()
+        .find(|(key, _)| key == "buildLock")
+        .and_then(|(_, value)| value.as_str())
+    {
+        next.push(' ');
+        next.push_str(lock);
     }
     envelope.next = format!("{started_over}{next}");
     envelope
@@ -905,6 +925,68 @@ fn record_cost(
     );
 }
 
+/// The newest measured baseline for this suite command: the last scored call's (`cost.json`)
+/// or the last estimate's (`clock.json`), with words for who measured it.
+pub fn measured_baseline(out: &Path, suite: &str) -> Option<(u64, String)> {
+    let mut found: Vec<(std::time::SystemTime, u64, String)> = Vec::new();
+    for (file, by) in [
+        ("cost.json", "the last run on this diff"),
+        ("clock.json", "the estimate"),
+    ] {
+        let path = out.join(file);
+        let Some(value) = fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| json::parse(&text).ok())
+        else {
+            continue;
+        };
+        if value.get("suiteCommand").and_then(Value::as_str) != Some(suite) {
+            continue;
+        }
+        let Some(ms) = value
+            .get("baselineMs")
+            .and_then(Value::as_int)
+            .filter(|ms| *ms > 0)
+        else {
+            continue;
+        };
+        let when = fs::metadata(&path)
+            .and_then(|meta| meta.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        found.push((when, ms as u64, by.to_string()));
+    }
+    found.sort_by_key(|(when, _, _)| *when);
+    found.pop().map(|(_, ms, by)| (ms, by))
+}
+
+/// How many builds a call takes, for a suite that compiles: one per mutant (each rebuilds what it
+/// changed and what depends on it), plus the tree's first build when its build folder is empty.
+/// None for a suite that does not build (Python, Node).
+fn builds_line(suite: &str, mutants: usize, cold: bool) -> Option<String> {
+    let words: Vec<&str> = suite.split_whitespace().collect();
+    let compiles = words.windows(2).any(|pair| {
+        matches!(
+            (pair[0], pair[1]),
+            ("cargo", "test" | "nextest")
+                | ("go", "test")
+                | ("mvn", _)
+                | ("dotnet", "test")
+                | ("swift", "test")
+                | ("make", _)
+                | ("gradle", _)
+        )
+    });
+    if !compiles {
+        return None;
+    }
+    let first = if cold { 1 } else { 0 };
+    Some(format!(
+        "Builds: {} for this call ({}one per mutant: each rebuilds the code it changed and what depends on it, in its own tree).",
+        mutants + first,
+        if cold { "the tree's first build, then " } else { "" }
+    ))
+}
+
 struct EstimateScope<'a> {
     max: usize,
     pending: usize,
@@ -993,8 +1075,17 @@ fn estimate(
     } else {
         format!("maxMutants {}", at.max)
     };
+    // Which figure the time is from, in words: an estimate that errs high stops an agent from
+    // running it, so it says whether it was measured on real mutants.
+    let figure = match &recorded {
+        Some(value) => format!(
+            "measured: the middle of {} scored in the last run",
+            count(int(value, "samples").unwrap_or(1) as usize, "mutant")
+        ),
+        None => "from one suite run in a mutant tree; no mutant scored yet, so a real one also pays the rebuild of what it changed".into(),
+    };
     let mut summary = format!(
-        "{scope}: {}, {} still to score. One call scores {} ({limit}): about {}. All of them: about {} in {}. One mutant costs about {} ({basis}).",
+        "{scope}: {}, {} still to score. One call scores {} ({limit}): about {}. All of them: about {} in {}. One mutant costs about {} ({figure}).",
         count(points.len(), "mutant"),
         at.pending,
         at.this_call,
@@ -1003,6 +1094,46 @@ fn estimate(
         count(calls as usize, "call"),
         minutes(per)
     );
+    let builds = builds_line(
+        &suite,
+        at.this_call,
+        tree.as_ref().is_some_and(|timing| timing.cold),
+    );
+    if let Some(line) = &builds {
+        summary.push(' ');
+        summary.push_str(line);
+    }
+    // The clock the next call needs: a suite measured at 178 s could not finish on the default.
+    let measured = if baseline > 0 {
+        baseline
+    } else {
+        int(recorded.as_ref().unwrap_or(&Value::Null), "baselineMs").unwrap_or(per)
+    };
+    let clock = crate::runner::Clock::fitted(Some((
+        measured,
+        if recorded.is_some() {
+            "the last run on this diff".into()
+        } else {
+            "this estimate".into()
+        },
+    )));
+    if tree.is_some() {
+        let record = Value::object(vec![
+            ("suiteCommand", Value::String(suite.clone())),
+            ("baselineMs", Value::Int(measured as i64)),
+            ("perMutantMs", Value::Int(per as i64)),
+        ]);
+        let _ = fs::create_dir_all(out);
+        let _ = fs::write(out.join("clock.json"), json::stringify(&record));
+    }
+    let given_clock = flags.get("timeout-ms").is_some();
+    if !given_clock {
+        summary.push_str(&format!(
+            " Clock for each suite run: {} s ({}); nextCall carries it.",
+            clock.ms.div_ceil(1000),
+            clock.basis
+        ));
+    }
     if let Some(timing) = &tree {
         summary.push_str(&format!(
             " The first run in the tree took {}{}.",
@@ -1019,8 +1150,14 @@ fn estimate(
     if at.continuing {
         call.push("--continue".into());
     }
+    if !given_clock {
+        call.extend(["--timeout-ms".into(), clock.ms.to_string()]);
+    }
     let mut entries = vec![
         ("basis", Value::String(basis.into())),
+        ("figure", Value::String(figure.clone())),
+        ("clock", clock.value()),
+        ("builds", builds.map(Value::String).unwrap_or(Value::Null)),
         ("perMutantMs", Value::Int(per as i64)),
         ("baselineMs", Value::Int(baseline as i64)),
         ("treeCheckMs", Value::Int(check as i64)),
@@ -2189,6 +2326,22 @@ class PoolTests(unittest.TestCase):
         );
         let call = asked.next_call.clone().unwrap();
         assert!(!call.contains(&"--estimate".to_string()), "{call:?}");
+        // The ready-made call carries a clock that fits the suite it just timed.
+        let at = call
+            .iter()
+            .position(|word| word == "--timeout-ms")
+            .expect("nextCall has no --timeout-ms");
+        assert_eq!(call[at + 1], "120000", "{call:?}");
+        assert!(
+            asked.summary.contains("no mutant scored yet")
+                && asked.summary.contains("Clock for each suite run: 120 s"),
+            "{}",
+            asked.summary
+        );
+        assert!(
+            dir.join("out/clock.json").is_file(),
+            "the estimate kept no measurement"
+        );
         let ran = diff(&Flags::parse(&call[2..]));
         assert!(ran.ok, "{} {}", ran.summary, ran.next);
         let again = diff(&flags_of(&dir, &["--estimate", "--max-mutants", "3"]));
@@ -2201,6 +2354,88 @@ class PoolTests(unittest.TestCase):
             Some("last run"),
             "{}",
             again.summary
+        );
+        assert!(
+            again
+                .summary
+                .contains("(measured: the middle of 3 mutants scored in the last run)"),
+            "{}",
+            again.summary
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// "Blocking waiting for file lock on build directory" ended a baseline at its clock. The
+    /// wait is not counted, and the answer says how long it was and who may hold the lock.
+    #[test]
+    fn a_baseline_waiting_on_a_build_lock_is_not_timed_out_and_names_the_holder() {
+        let dir = edited("diff-lock", &[("src/A.java", java("A", 1))]);
+        let suite = "case \"$PWD\" in *diff-lock*) echo '    Blocking waiting for file lock on build directory' >&2; sleep 3; echo '   Compiling a' >&2;; esac; echo ok";
+        let out = dir.join("out").display().to_string();
+        let argv: Vec<String> = [
+            "--package",
+            &dir.display().to_string(),
+            "--out",
+            &out,
+            "--suite-command",
+            suite,
+            "--no-confirm",
+            "--timeout-ms",
+            "1500",
+        ]
+        .iter()
+        .map(|item| item.to_string())
+        .collect();
+        let ran = diff(&Flags::parse(&argv));
+        assert!(ran.ok, "{} {}", ran.summary, ran.next);
+        assert!(
+            ran.next
+                .contains("for a cargo build lock (not counted against the clock)"),
+            "{}",
+            ran.next
+        );
+        assert!(
+            ran.next.contains("held it") || ran.next.contains("may hold it"),
+            "{}",
+            ran.next
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The estimate measured the baseline at 178 s; the next call used the default 120 s clock
+    /// and could not finish its baseline. A call with no timeoutMs takes three times the last
+    /// measured baseline, and says which clock it used and why.
+    #[test]
+    fn a_call_with_no_clock_takes_three_times_the_measured_baseline() {
+        let dir = edited("diff-clock", &[("src/A.java", java("A", 1))]);
+        fs::create_dir_all(dir.join("out")).unwrap();
+        fs::write(
+            dir.join("out/clock.json"),
+            r#"{"suiteCommand":"echo ok","baselineMs":178000}"#,
+        )
+        .unwrap();
+        let ran = diff(&flags_of(&dir, &[]));
+        assert!(ran.ok, "{} {}", ran.summary, ran.next);
+        let clock = ran
+            .to_value("")
+            .get("clock")
+            .cloned()
+            .expect("no clock in the answer");
+        assert_eq!(
+            clock.get("timeoutMs").and_then(Value::as_int),
+            Some(534_000)
+        );
+        assert_eq!(
+            clock.get("basis").and_then(Value::as_str),
+            Some("3 times the baseline of 178 s measured by the estimate")
+        );
+        let given = diff(&flags_of(&dir, &["--timeout-ms", "9000"]));
+        let clock = given.to_value("").get("clock").cloned().unwrap();
+        assert_eq!(clock.get("timeoutMs").and_then(Value::as_int), Some(9000));
+        assert_eq!(
+            crate::runner::Clock::fitted(Some((10_000, "x".into()))).ms,
+            120_000,
+            "never under the old default"
         );
         let _ = fs::remove_dir_all(&dir);
     }
