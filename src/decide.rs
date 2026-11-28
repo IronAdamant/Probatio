@@ -62,7 +62,13 @@ pub struct Selection {
     pub capped: bool,
 }
 
-pub fn judge_baseline(spawned: bool, timed_out: bool, code: Option<i32>, stdout: &str, stderr: &str) -> Baseline {
+pub fn judge_baseline(
+    spawned: bool,
+    timed_out: bool,
+    code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> Baseline {
     if !spawned {
         return Baseline::MissingTool;
     }
@@ -113,7 +119,11 @@ pub fn baseline_refusal(kind: Baseline) -> Option<(&'static str, &'static str)> 
 pub fn ran_no_tests(stdout: &str) -> bool {
     let counts: Vec<i64> = stdout
         .lines()
-        .filter_map(|line| line.trim().strip_prefix("# tests ").and_then(|rest| rest.trim().parse().ok()))
+        .filter_map(|line| {
+            line.trim()
+                .strip_prefix("# tests ")
+                .and_then(|rest| rest.trim().parse().ok())
+        })
         .collect();
     !counts.is_empty() && counts.iter().all(|count| *count == 0)
 }
@@ -122,8 +132,12 @@ pub fn ran_no_tests(stdout: &str) -> bool {
 pub fn cargo_failures(stdout: &str) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     for line in stdout.lines() {
-        let Some(rest) = line.trim_end().strip_prefix("test ") else { continue };
-        let Some(name) = rest.strip_suffix(" ... FAILED") else { continue };
+        let Some(rest) = line.trim_end().strip_prefix("test ") else {
+            continue;
+        };
+        let Some(name) = rest.strip_suffix(" ... FAILED") else {
+            continue;
+        };
         let name = name.trim();
         if !name.is_empty() && !names.iter().any(|known| known == name) {
             names.push(name.to_string());
@@ -239,7 +253,11 @@ pub fn scale_stop(has_line_map: bool, baseline_ms: Option<u64>, pending: usize) 
 
 pub fn cap_tests(tests: &[String], max: usize) -> Selection {
     if tests.len() <= max {
-        Selection { selected_count: tests.len(), capped: false, tests: tests.to_vec() }
+        Selection {
+            selected_count: tests.len(),
+            capped: false,
+            tests: tests.to_vec(),
+        }
     } else {
         Selection {
             selected_count: max,
@@ -282,7 +300,11 @@ pub fn render_suite(command: &str, tests: &[String]) -> Result<(String, bool), S
         rendered = rendered.replace("{tests,}", &tests.join(","));
     }
     if space {
-        let quoted = tests.iter().map(|name| format!("'{name}'")).collect::<Vec<_>>().join(" ");
+        let quoted = tests
+            .iter()
+            .map(|name| format!("'{name}'"))
+            .collect::<Vec<_>>()
+            .join(" ");
         rendered = rendered.replace("{tests}", &quoted);
     }
     Ok((rendered, false))
@@ -291,7 +313,12 @@ pub fn render_suite(command: &str, tests: &[String]) -> Result<(String, bool), S
 fn unsafe_test_name(name: &str) -> bool {
     name.is_empty()
         || name.chars().any(|ch| {
-            !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-' && ch != '.' && ch != '/' && ch != ':'
+            !ch.is_ascii_alphanumeric()
+                && ch != '_'
+                && ch != '-'
+                && ch != '.'
+                && ch != '/'
+                && ch != ':'
         })
 }
 
@@ -322,7 +349,10 @@ struct MappedRange {
 
 impl TestMap {
     pub fn slip() -> TestMap {
-        TestMap { chooses: false, files: Vec::new() }
+        TestMap {
+            chooses: false,
+            files: Vec::new(),
+        }
     }
 
     pub fn names_for(&self, file: &str, line: usize) -> Vec<String> {
@@ -350,7 +380,11 @@ impl TestMap {
                 }
             }
         }
-        if listed { LineHit::Listed(names) } else { LineHit::Dark }
+        if listed {
+            LineHit::Listed(names)
+        } else {
+            LineHit::Dark
+        }
     }
 
     pub fn all_names(&self) -> Vec<String> {
@@ -378,22 +412,41 @@ pub fn parse_test_map(text: &str) -> TestMap {
         let mut parsed = Vec::new();
         if let Value::Array(items) = ranges {
             for item in items {
-                let Some(start) = item.get("start").and_then(Value::as_int).filter(|line| *line >= 1) else {
+                let Some(start) = item
+                    .get("start")
+                    .and_then(Value::as_int)
+                    .filter(|line| *line >= 1)
+                else {
                     continue;
                 };
-                let Some(end) = item.get("end").and_then(Value::as_int).filter(|line| *line >= start) else {
+                let Some(end) = item
+                    .get("end")
+                    .and_then(Value::as_int)
+                    .filter(|line| *line >= start)
+                else {
                     continue;
                 };
                 let tests = match item.get("tests") {
-                    Some(Value::Array(names)) => names.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+                    Some(Value::Array(names)) => names
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect(),
                     _ => Vec::new(),
                 };
-                parsed.push(MappedRange { start: start as usize, end: end as usize, tests });
+                parsed.push(MappedRange {
+                    start: start as usize,
+                    end: end as usize,
+                    tests,
+                });
             }
         }
         files.push((normalize_path(path), parsed));
     }
-    TestMap { chooses: true, files }
+    TestMap {
+        chooses: true,
+        files,
+    }
 }
 
 pub fn line_at(text: &str, start: usize) -> usize {
@@ -431,15 +484,29 @@ mod tests {
     #[test]
     fn a_tap_run_with_no_tests_is_not_green() {
         let empty = "TAP version 13\n1..0\n# tests 0\n# pass 0\n# fail 0\n";
-        assert_eq!(judge_baseline(true, false, Some(0), empty, ""), Baseline::NoReport);
+        assert_eq!(
+            judge_baseline(true, false, Some(0), empty, ""),
+            Baseline::NoReport
+        );
         let real = "# tests 4\n# pass 4\n# fail 0\n";
-        assert_eq!(judge_baseline(true, false, Some(0), real, ""), Baseline::Green);
-        assert_eq!(judge_baseline(true, false, Some(0), "ok\n", ""), Baseline::Green);
+        assert_eq!(
+            judge_baseline(true, false, Some(0), real, ""),
+            Baseline::Green
+        );
+        assert_eq!(
+            judge_baseline(true, false, Some(0), "ok\n", ""),
+            Baseline::Green
+        );
     }
 
     #[test]
     fn red_baseline_and_missing_report_have_no_kill_count() {
-        for kind in [Baseline::Red, Baseline::NoReport, Baseline::TimedOut, Baseline::MissingTool] {
+        for kind in [
+            Baseline::Red,
+            Baseline::NoReport,
+            Baseline::TimedOut,
+            Baseline::MissingTool,
+        ] {
             let (summary, next) = baseline_refusal(kind).unwrap();
             assert!(!summary.contains("killed"));
             assert!(!next.contains("killed"));
@@ -449,11 +516,26 @@ mod tests {
             judge_baseline(true, false, Some(1), "fail", ""),
             Baseline::Red
         );
-        assert_eq!(judge_baseline(true, false, Some(0), "", ""), Baseline::NoReport);
-        assert_eq!(judge_baseline(true, true, None, "", "partial"), Baseline::TimedOut);
-        assert_eq!(judge_baseline(false, false, None, "", ""), Baseline::MissingTool);
         assert_eq!(
-            judge_baseline(true, false, Some(127), "", "/bin/sh: mocha: command not found\n"),
+            judge_baseline(true, false, Some(0), "", ""),
+            Baseline::NoReport
+        );
+        assert_eq!(
+            judge_baseline(true, true, None, "", "partial"),
+            Baseline::TimedOut
+        );
+        assert_eq!(
+            judge_baseline(false, false, None, "", ""),
+            Baseline::MissingTool
+        );
+        assert_eq!(
+            judge_baseline(
+                true,
+                false,
+                Some(127),
+                "",
+                "/bin/sh: mocha: command not found\n"
+            ),
             Baseline::MissingTool
         );
         assert_eq!(
@@ -471,7 +553,11 @@ mod tests {
         let unviable = classify(false, Some(1), "error: cannot find module foo");
         let timed = classify(true, None, "");
         let killed = classify(false, Some(1), "assertion failed: expected 1");
-        let go_build = classify(false, Some(1), "./main.go:3:6: undefined: nope\nFAIL\tdemo [build failed]\n");
+        let go_build = classify(
+            false,
+            Some(1),
+            "./main.go:3:6: undefined: nope\nFAIL\tdemo [build failed]\n",
+        );
         assert_eq!(unviable, Verdict::Unviable);
         assert!(!unviable.is_kill());
         assert_eq!(go_build, Verdict::Unviable);
@@ -528,8 +614,14 @@ mod tests {
         assert_eq!(comma, "mvn -B test -Dtest=Foo,Bar");
         let (_, whole) = render_suite("echo ok", &names).unwrap();
         assert!(whole);
-        assert_eq!(render_suite("echo {tests}", &["a'b".into()]).unwrap_err(), "a'b");
-        assert_eq!(render_suite("echo {tests,}", &["a,b".into()]).unwrap_err(), "a,b");
+        assert_eq!(
+            render_suite("echo {tests}", &["a'b".into()]).unwrap_err(),
+            "a'b"
+        );
+        assert_eq!(
+            render_suite("echo {tests,}", &["a,b".into()]).unwrap_err(),
+            "a,b"
+        );
     }
 
     #[test]
@@ -541,16 +633,25 @@ mod tests {
             r#"{"files":{"src/A.java":[{"start":3,"end":3,"tests":["FooTest","FooTest"]},{"start":3,"end":5,"tests":["BarTest"]}],"src\\B.java":[{"start":1,"end":1,"tests":["Other"]}]}}"#,
         );
         assert!(map.chooses);
-        assert_eq!(map.names_for("src/A.java", 3), vec!["FooTest".to_string(), "BarTest".to_string()]);
+        assert_eq!(
+            map.names_for("src/A.java", 3),
+            vec!["FooTest".to_string(), "BarTest".to_string()]
+        );
         assert!(matches!(map.line_hit("src/A.java", 6), LineHit::Dark));
         assert!(map.names_for("src/A.java", 6).is_empty());
         assert_eq!(map.names_for("src/B.java", 1), vec!["Other".to_string()]);
         let bare = parse_test_map(r#"{"files":{"src/A.java":[{"start":4,"end":4,"tests":[]}]}}"#);
-        assert!(matches!(bare.line_hit("src/A.java", 4), LineHit::Listed(names) if names.is_empty()));
+        assert!(
+            matches!(bare.line_hit("src/A.java", 4), LineHit::Listed(names) if names.is_empty())
+        );
         assert!(matches!(bare.line_hit("src/A.java", 3), LineHit::Dark));
         assert_eq!(
             map.all_names(),
-            vec!["FooTest".to_string(), "BarTest".to_string(), "Other".to_string()]
+            vec![
+                "FooTest".to_string(),
+                "BarTest".to_string(),
+                "Other".to_string()
+            ]
         );
         assert_eq!(line_at("a\nb\nc", 0), 1);
         assert_eq!(line_at("a\nb\nc", 2), 2);

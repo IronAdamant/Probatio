@@ -67,9 +67,13 @@ pub fn read_source_line(file: &Path, line: i64) -> Option<String> {
 pub fn guard_changes(message: &str) -> Vec<(String, String)> {
     let mut named = Vec::new();
     for line in message.lines() {
-        let Some(rest) = line.strip_prefix("Guard-Change:") else { continue };
+        let Some(rest) = line.strip_prefix("Guard-Change:") else {
+            continue;
+        };
         let rest = rest.trim_start();
-        let Some((guard, why)) = split_reason(rest) else { continue };
+        let Some((guard, why)) = split_reason(rest) else {
+            continue;
+        };
         named.push((guard, why));
     }
     named
@@ -78,9 +82,13 @@ pub fn guard_changes(message: &str) -> Vec<(String, String)> {
 pub fn golden_changes(message: &str) -> Vec<(String, String)> {
     let mut named = Vec::new();
     for line in message.lines() {
-        let Some(rest) = line.strip_prefix("Golden-Change:") else { continue };
+        let Some(rest) = line.strip_prefix("Golden-Change:") else {
+            continue;
+        };
         let rest = rest.trim_start();
-        let Some((row, why)) = split_reason(rest) else { continue };
+        let Some((row, why)) = split_reason(rest) else {
+            continue;
+        };
         named.push((row, why));
     }
     named
@@ -104,7 +112,10 @@ fn split_reason(rest: &str) -> Option<(String, String)> {
 }
 
 pub fn empty_state() -> MemoryState {
-    MemoryState { gaps: Vec::new(), decisions: Vec::new() }
+    MemoryState {
+        gaps: Vec::new(),
+        decisions: Vec::new(),
+    }
 }
 
 pub fn load_state(dir: &Path) -> MemoryState {
@@ -135,7 +146,10 @@ pub fn save_state(dir: &Path, state: &MemoryState) -> Result<(), String> {
     let value = Value::object(vec![
         ("schemaVersion", Value::Int(2)),
         ("gaps", Value::Array(gaps.iter().map(gap_value).collect())),
-        ("decisions", Value::Array(decisions.iter().map(decision_value).collect())),
+        (
+            "decisions",
+            Value::Array(decisions.iter().map(decision_value).collect()),
+        ),
     ]);
     fs::write(dir.join("state.json"), json::stringify(&value)).map_err(|error| error.to_string())
 }
@@ -148,7 +162,11 @@ pub fn load_sealed(dir: &Path) -> Vec<String> {
         return Vec::new();
     };
     let mut ids = match value.get("ids") {
-        Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect::<Vec<_>>(),
         _ => Vec::new(),
     };
     ids.sort();
@@ -162,8 +180,12 @@ pub fn seal_ids(dir: &Path, ids: &[String]) -> Result<usize, String> {
     merged.sort();
     merged.dedup();
     fs::create_dir_all(dir).map_err(|error| error.to_string())?;
-    let value = Value::object(vec![("ids", Value::Array(merged.iter().cloned().map(Value::String).collect()))]);
-    fs::write(dir.join("sealed.json"), json::stringify(&value)).map_err(|error| error.to_string())?;
+    let value = Value::object(vec![(
+        "ids",
+        Value::Array(merged.iter().cloned().map(Value::String).collect()),
+    )]);
+    fs::write(dir.join("sealed.json"), json::stringify(&value))
+        .map_err(|error| error.to_string())?;
     Ok(merged.len())
 }
 
@@ -202,19 +224,35 @@ pub fn parse_guard(guard: &str) -> Result<(String, i64), String> {
     let Some((file, line)) = guard.rsplit_once(':') else {
         return Err("guard must be file:line".into());
     };
-    let line = line.parse::<i64>().map_err(|_| "guard must be file:line".to_string())?;
+    let line = line
+        .parse::<i64>()
+        .map_err(|_| "guard must be file:line".to_string())?;
     if file.is_empty() || line < 1 {
         return Err("guard must be file:line".into());
     }
     Ok((file.to_string(), line))
 }
 
-pub fn fix_gap(state: &MemoryState, id: &str, file: &str, line: i64, guard: &str, commit: &str, root: &Path) -> Result<MemoryState, String> {
+pub fn fix_gap(
+    state: &MemoryState,
+    id: &str,
+    file: &str,
+    line: i64,
+    guard: &str,
+    commit: &str,
+    root: &Path,
+) -> Result<MemoryState, String> {
     let (guard_file, guard_line_no) = parse_guard(guard)?;
     let absolute = root.join(&guard_file);
-    let text = read_source_line(&absolute, guard_line_no).ok_or_else(|| "guard line does not exist".to_string())?;
+    let text = read_source_line(&absolute, guard_line_no)
+        .ok_or_else(|| "guard line does not exist".to_string())?;
     let hash = line_hash(&text);
-    let mut gaps: Vec<Gap> = state.gaps.iter().filter(|gap| gap.id != id).cloned().collect();
+    let mut gaps: Vec<Gap> = state
+        .gaps
+        .iter()
+        .filter(|gap| gap.id != id)
+        .cloned()
+        .collect();
     gaps.push(Gap {
         id: id.to_string(),
         status: "fixed".into(),
@@ -227,7 +265,12 @@ pub fn fix_gap(state: &MemoryState, id: &str, file: &str, line: i64, guard: &str
         guard_line: Some(text.clone()),
         guard_hash: Some(hash.clone()),
     });
-    let mut decisions: Vec<Decision> = state.decisions.iter().filter(|item| item.id != id).cloned().collect();
+    let mut decisions: Vec<Decision> = state
+        .decisions
+        .iter()
+        .filter(|item| item.id != id)
+        .cloned()
+        .collect();
     decisions.push(Decision {
         id: id.to_string(),
         file: guard_file,
@@ -240,7 +283,11 @@ pub fn fix_gap(state: &MemoryState, id: &str, file: &str, line: i64, guard: &str
 }
 
 pub fn revert_gap(state: &MemoryState, id: &str) -> Result<(MemoryState, String), String> {
-    let gap = state.gaps.iter().find(|item| item.id == id).ok_or_else(|| "that id is not a fixed gap".to_string())?;
+    let gap = state
+        .gaps
+        .iter()
+        .find(|item| item.id == id)
+        .ok_or_else(|| "that id is not a fixed gap".to_string())?;
     if gap.fixed_in.is_none() || gap.guard.is_none() {
         return Err("that id is not a fixed gap".into());
     }
@@ -260,33 +307,69 @@ pub fn revert_gap(state: &MemoryState, id: &str) -> Result<(MemoryState, String)
             copy
         })
         .collect();
-    Ok((MemoryState { gaps, decisions: state.decisions.clone() }, text))
+    Ok((
+        MemoryState {
+            gaps,
+            decisions: state.decisions.clone(),
+        },
+        text,
+    ))
 }
 
-pub fn guard_allows(state: &MemoryState, guard: &str, message: &str, root: &Path) -> (bool, String) {
+pub fn guard_allows(
+    state: &MemoryState,
+    guard: &str,
+    message: &str,
+    root: &Path,
+) -> (bool, String) {
     let owners: Vec<&Gap> = state
         .gaps
         .iter()
-        .filter(|gap| gap.guard.as_deref() == Some(guard) && (gap.status == "fixed" || gap.status == "regression"))
+        .filter(|gap| {
+            gap.guard.as_deref() == Some(guard)
+                && (gap.status == "fixed" || gap.status == "regression")
+        })
         .collect();
     if owners.is_empty() {
         return (true, format!("{guard} guards nothing."));
     }
     let owner = owners[0];
     if guard_changes(message).iter().any(|(name, _)| name == guard) {
-        return (true, format!("{guard} changed with a Guard-Change trailer."));
+        return (
+            true,
+            format!("{guard} changed with a Guard-Change trailer."),
+        );
     }
-    let file = owner.guard_file.as_ref().map(|rel| root.join(rel)).unwrap_or_else(|| PathBuf::from(""));
-    let line = owner.guard_line_no.and_then(|number| read_source_line(&file, number));
-    let weakened = line.is_none() || owner.guard_line.as_ref().is_some_and(|saved| line.as_ref() != Some(saved));
+    let file = owner
+        .guard_file
+        .as_ref()
+        .map(|rel| root.join(rel))
+        .unwrap_or_else(|| PathBuf::from(""));
+    let line = owner
+        .guard_line_no
+        .and_then(|number| read_source_line(&file, number));
+    let weakened = line.is_none()
+        || owner
+            .guard_line
+            .as_ref()
+            .is_some_and(|saved| line.as_ref() != Some(saved));
     if !weakened {
         return (true, format!("{guard} is intact."));
     }
-    (false, format!("Refusing to change {guard}. It is the guard of {}.", owner.id))
+    (
+        false,
+        format!(
+            "Refusing to change {guard}. It is the guard of {}.",
+            owner.id
+        ),
+    )
 }
 
 pub fn append_finding(dir: &Path, finding: &Finding) -> Result<(), String> {
-    if !matches!(finding.status.as_str(), "open" | "fixed" | "equivalent" | "wont-fix") {
+    if !matches!(
+        finding.status.as_str(),
+        "open" | "fixed" | "equivalent" | "wont-fix"
+    ) {
         return Err("status must be open, fixed, equivalent, or wont-fix".into());
     }
     if finding.reason.trim().is_empty() {
@@ -296,8 +379,13 @@ pub fn append_finding(dir: &Path, finding: &Finding) -> Result<(), String> {
     let mut line = json::stringify_compact(&finding_value(finding));
     line.push('\n');
     use std::io::Write;
-    let mut file = fs::OpenOptions::new().create(true).append(true).open(dir.join("findings.jsonl")).map_err(|error| error.to_string())?;
-    file.write_all(line.as_bytes()).map_err(|error| error.to_string())
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("findings.jsonl"))
+        .map_err(|error| error.to_string())?;
+    file.write_all(line.as_bytes())
+        .map_err(|error| error.to_string())
 }
 
 pub fn load_findings(dir: &Path) -> Vec<Finding> {
@@ -311,40 +399,79 @@ pub fn load_findings(dir: &Path) -> Vec<Finding> {
         .collect()
 }
 
-pub fn status_command(dir: &Path, root: &Path, score: Option<(i64, i64, i64, i64)>, agent: Option<&str>, page_path: &Path) -> Result<Envelope, String> {
+pub fn status_command(
+    dir: &Path,
+    root: &Path,
+    score: Option<(i64, i64, i64, i64)>,
+    agent: Option<&str>,
+    page_path: &Path,
+) -> Result<Envelope, String> {
     let state = load_state(dir);
     let sealed = load_sealed(dir);
     let hidden = |id: &str| sealed.iter().any(|item| item == id);
-    let open: Vec<&Gap> = state.gaps.iter().filter(|gap| gap.status == "open" && !hidden(&gap.id)).collect();
+    let open: Vec<&Gap> = state
+        .gaps
+        .iter()
+        .filter(|gap| gap.status == "open" && !hidden(&gap.id))
+        .collect();
     let shown = open.iter().take(10).copied().collect::<Vec<_>>();
     let rest = open.len().saturating_sub(shown.len());
-    let fixes: Vec<&Gap> = state.gaps.iter().filter(|gap| gap.status == "fixed" && !hidden(&gap.id)).collect();
-    let mut guards: Vec<String> = state.gaps.iter().filter(|gap| gap.guard.is_some() && !hidden(&gap.id)).filter_map(|gap| gap.guard.clone()).collect();
+    let fixes: Vec<&Gap> = state
+        .gaps
+        .iter()
+        .filter(|gap| gap.status == "fixed" && !hidden(&gap.id))
+        .collect();
+    let mut guards: Vec<String> = state
+        .gaps
+        .iter()
+        .filter(|gap| gap.guard.is_some() && !hidden(&gap.id))
+        .filter_map(|gap| gap.guard.clone())
+        .collect();
     guards.sort();
     guards.dedup();
     let mut decisions = Vec::new();
     for item in state.decisions.iter().filter(|item| !hidden(&item.id)) {
         let current = read_source_line(&root.join(&item.file), item.line);
-        let review = if current.as_deref().is_some_and(|line| line_hash(line) == item.hash) { "current" } else { "stale" };
+        let review = if current
+            .as_deref()
+            .is_some_and(|line| line_hash(line) == item.hash)
+        {
+            "current"
+        } else {
+            "stale"
+        };
         decisions.push((item, review));
     }
     let regressions: Vec<&Gap> = state
         .gaps
         .iter()
-        .filter(|gap| gap.status == "regression" && !hidden(&gap.id) && gap.fixed_in.is_some() && gap.guard.is_some())
+        .filter(|gap| {
+            gap.status == "regression"
+                && !hidden(&gap.id)
+                && gap.fixed_in.is_some()
+                && gap.guard.is_some()
+        })
         .collect();
     let findings = load_findings(dir);
     let findings: Vec<&Finding> = findings.iter().filter(|item| !hidden(&item.id)).collect();
     let findings_tail: Vec<&Finding> = findings.iter().rev().take(10).rev().copied().collect();
-    let yard = score.and_then(|(visible_before, visible_after, sealed_before, sealed_after)| {
-        if visible_after > visible_before && sealed_after <= sealed_before {
-            Some(YARDSTICK.to_string())
-        } else {
-            None
-        }
-    });
+    let yard = score.and_then(
+        |(visible_before, visible_after, sealed_before, sealed_after)| {
+            if visible_after > visible_before && sealed_after <= sealed_before {
+                Some(YARDSTICK.to_string())
+            } else {
+                None
+            }
+        },
+    );
     let open_count = shown.len() + rest;
-    let summary = yard.unwrap_or_else(|| format!("{open_count} open gaps, {} fixes, {} decisions.", fixes.len(), decisions.len()));
+    let summary = yard.unwrap_or_else(|| {
+        format!(
+            "{open_count} open gaps, {} fixes, {} decisions.",
+            fixes.len(),
+            decisions.len()
+        )
+    });
     let next = if let Some(item) = regressions.first() {
         format!(
             "fixed in {}, guarded by {}; the guard broke",
@@ -356,14 +483,25 @@ pub fn status_command(dir: &Path, root: &Path, score: Option<(i64, i64, i64, i64
     } else {
         "Nothing waiting.".into()
     };
-    let page = render_page(&summary, &shown, rest, &fixes, &guards, &decisions, &regressions);
+    let page = render_page(
+        &summary,
+        &shown,
+        rest,
+        &fixes,
+        &guards,
+        &decisions,
+        &regressions,
+    );
     if let Some(parent) = page_path.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
     fs::write(page_path, page).map_err(|error| error.to_string())?;
     let mut envelope = Envelope::new(true, "status", summary, next)
         .with_extra("agent", Value::String(agent.unwrap_or("unknown").into()))
-        .with_extra("gaps", Value::Array(shown.iter().map(|gap| gap_value(gap)).collect()))
+        .with_extra(
+            "gaps",
+            Value::Array(shown.iter().map(|gap| gap_value(gap)).collect()),
+        )
         .with_extra("rest", Value::Int(rest as i64))
         .with_extra(
             "recentFixes",
@@ -380,7 +518,10 @@ pub fn status_command(dir: &Path, root: &Path, score: Option<(i64, i64, i64, i64
                     .collect(),
             ),
         )
-        .with_extra("protectedGuards", Value::Array(guards.into_iter().map(Value::String).collect()))
+        .with_extra(
+            "protectedGuards",
+            Value::Array(guards.into_iter().map(Value::String).collect()),
+        )
         .with_extra(
             "decisions",
             Value::Array(
@@ -417,14 +558,36 @@ pub fn status_command(dir: &Path, root: &Path, score: Option<(i64, i64, i64, i64
                     .collect(),
             ),
         )
-        .with_extra("findings", Value::Array(findings_tail.iter().map(|item| finding_value(item)).collect()))
+        .with_extra(
+            "findings",
+            Value::Array(
+                findings_tail
+                    .iter()
+                    .map(|item| finding_value(item))
+                    .collect(),
+            ),
+        )
         .with_extra("sealedCount", Value::Int(sealed.len() as i64));
     let _ = &mut envelope;
     Ok(envelope)
 }
 
-fn render_page(summary: &str, gaps: &[&Gap], rest: usize, fixes: &[&Gap], guards: &[String], decisions: &[(&Decision, &str)], regressions: &[&Gap]) -> String {
-    let mut lines = vec!["# PROBATIO".to_string(), String::new(), summary.to_string(), String::new(), "## Gaps".into()];
+fn render_page(
+    summary: &str,
+    gaps: &[&Gap],
+    rest: usize,
+    fixes: &[&Gap],
+    guards: &[String],
+    decisions: &[(&Decision, &str)],
+    regressions: &[&Gap],
+) -> String {
+    let mut lines = vec![
+        "# PROBATIO".to_string(),
+        String::new(),
+        summary.to_string(),
+        String::new(),
+        "## Gaps".into(),
+    ];
     if gaps.is_empty() {
         lines.push("None.".into());
     }
@@ -440,7 +603,12 @@ fn render_page(summary: &str, gaps: &[&Gap], rest: usize, fixes: &[&Gap], guards
         lines.push("None.".into());
     }
     for fix in fixes {
-        lines.push(format!("- {} fixed in {}, guard {}", fix.id, fix.fixed_in.as_deref().unwrap_or(""), fix.guard.as_deref().unwrap_or("")));
+        lines.push(format!(
+            "- {} fixed in {}, guard {}",
+            fix.id,
+            fix.fixed_in.as_deref().unwrap_or(""),
+            fix.guard.as_deref().unwrap_or("")
+        ));
     }
     lines.push(String::new());
     lines.push("## Protected guards".into());
@@ -456,7 +624,10 @@ fn render_page(summary: &str, gaps: &[&Gap], rest: usize, fixes: &[&Gap], guards
         lines.push("None.".into());
     }
     for (decision, review) in decisions {
-        lines.push(format!("- {} {} {review} {}", decision.id, decision.status, decision.reason));
+        lines.push(format!(
+            "- {} {} {review} {}",
+            decision.id, decision.status, decision.reason
+        ));
     }
     lines.push(String::new());
     lines.push("## Regressions".into());
@@ -491,7 +662,10 @@ fn gap_value(gap: &Gap) -> Value {
         ("guard", opt_string(&gap.guard)),
         ("fixedIn", opt_string(&gap.fixed_in)),
         ("guardFile", opt_string(&gap.guard_file)),
-        ("guardLineNo", gap.guard_line_no.map(Value::Int).unwrap_or(Value::Null)),
+        (
+            "guardLineNo",
+            gap.guard_line_no.map(Value::Int).unwrap_or(Value::Null),
+        ),
         ("guardLine", opt_string(&gap.guard_line)),
         ("guardHash", opt_string(&gap.guard_hash)),
     ])
@@ -532,26 +706,65 @@ fn finding_value(item: &Finding) -> Value {
 fn gap_from(value: &Value) -> Option<Gap> {
     Some(Gap {
         id: value.get("id").and_then(Value::as_str)?.to_string(),
-        status: value.get("status").and_then(Value::as_str).unwrap_or("open").to_string(),
-        file: value.get("file").and_then(Value::as_str).unwrap_or("").to_string(),
+        status: value
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("open")
+            .to_string(),
+        file: value
+            .get("file")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
         line: value.get("line").and_then(Value::as_int).unwrap_or(0),
-        guard: value.get("guard").and_then(Value::as_str).map(str::to_string),
-        fixed_in: value.get("fixedIn").and_then(Value::as_str).map(str::to_string),
-        guard_file: value.get("guardFile").and_then(Value::as_str).map(str::to_string),
+        guard: value
+            .get("guard")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        fixed_in: value
+            .get("fixedIn")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        guard_file: value
+            .get("guardFile")
+            .and_then(Value::as_str)
+            .map(str::to_string),
         guard_line_no: value.get("guardLineNo").and_then(Value::as_int),
-        guard_line: value.get("guardLine").and_then(Value::as_str).map(str::to_string),
-        guard_hash: value.get("guardHash").and_then(Value::as_str).map(str::to_string),
+        guard_line: value
+            .get("guardLine")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        guard_hash: value
+            .get("guardHash")
+            .and_then(Value::as_str)
+            .map(str::to_string),
     })
 }
 
 fn decision_from(value: &Value) -> Option<Decision> {
     Some(Decision {
         id: value.get("id").and_then(Value::as_str)?.to_string(),
-        file: value.get("file").and_then(Value::as_str).unwrap_or("").to_string(),
+        file: value
+            .get("file")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
         line: value.get("line").and_then(Value::as_int).unwrap_or(0),
-        hash: value.get("hash").and_then(Value::as_str).unwrap_or("").to_string(),
-        status: value.get("status").and_then(Value::as_str).unwrap_or("open").to_string(),
-        reason: value.get("reason").and_then(Value::as_str).unwrap_or("").to_string(),
+        hash: value
+            .get("hash")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        status: value
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("open")
+            .to_string(),
+        reason: value
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
     })
 }
 
@@ -559,11 +772,24 @@ fn finding_from(value: &Value) -> Option<Finding> {
     Some(Finding {
         id: value.get("id").and_then(Value::as_str)?.to_string(),
         status: value.get("status").and_then(Value::as_str)?.to_string(),
-        reason: value.get("reason").and_then(Value::as_str).unwrap_or("").to_string(),
-        file: value.get("file").and_then(Value::as_str).map(str::to_string),
+        reason: value
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        file: value
+            .get("file")
+            .and_then(Value::as_str)
+            .map(str::to_string),
         line: value.get("line").and_then(Value::as_int),
-        hash: value.get("hash").and_then(Value::as_str).map(str::to_string),
-        agent: value.get("agent").and_then(Value::as_str).map(str::to_string),
+        hash: value
+            .get("hash")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        agent: value
+            .get("agent")
+            .and_then(Value::as_str)
+            .map(str::to_string),
     })
 }
 
@@ -577,20 +803,42 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("src")).unwrap();
         fs::write(root.join("src/guard.txt"), "line one\nkeep this\n").unwrap();
-        let state = fix_gap(&empty_state(), "g1", "src/a.py", 4, "src/guard.txt:2", "abc", &root).unwrap();
+        let state = fix_gap(
+            &empty_state(),
+            "g1",
+            "src/a.py",
+            4,
+            "src/guard.txt:2",
+            "abc",
+            &root,
+        )
+        .unwrap();
         save_state(&root, &state).unwrap();
         let page = root.join("PROBATIO.md");
         let open = status_command(&root, &root, None, None, &page).unwrap();
-        assert!(open.summary.contains("0 open gaps, 1 fixes"), "{}", open.summary);
+        assert!(
+            open.summary.contains("0 open gaps, 1 fixes"),
+            "{}",
+            open.summary
+        );
         assert!(page.is_file());
         seal_ids(&root, &["g1".into()]).unwrap();
         let hidden = status_command(&root, &root, None, Some("ada"), &page).unwrap();
-        assert!(hidden.summary.contains("0 open gaps, 0 fixes"), "{}", hidden.summary);
+        assert!(
+            hidden.summary.contains("0 open gaps, 0 fixes"),
+            "{}",
+            hidden.summary
+        );
         let broken = guard_allows(&load_state(&root), "src/guard.txt:2", "", &root);
         fs::write(root.join("src/guard.txt"), "line one\nchanged\n").unwrap();
         let refused = guard_allows(&load_state(&root), "src/guard.txt:2", "", &root);
         assert!(!refused.0, "{}", refused.1);
-        let allowed = guard_allows(&load_state(&root), "src/guard.txt:2", "Guard-Change: src/guard.txt:2: the assertion moved", &root);
+        let allowed = guard_allows(
+            &load_state(&root),
+            "src/guard.txt:2",
+            "Guard-Change: src/guard.txt:2: the assertion moved",
+            &root,
+        );
         assert!(allowed.0, "{}", allowed.1);
         let _ = broken;
         let _ = fs::remove_dir_all(&root);

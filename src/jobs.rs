@@ -98,21 +98,40 @@ pub fn records_dir() -> PathBuf {
 
 fn new_id() -> String {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|time| time.as_nanos()).unwrap_or(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|time| time.as_nanos())
+        .unwrap_or(0);
     let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     format!("job-{nanos:x}{seq:x}")
 }
 
 /// Clamp a caller's wait to `0..=600` seconds.
 pub fn clamp_wait(seconds: Option<i64>, default: u64) -> Duration {
-    Duration::from_secs(seconds.map(|value| value.max(0) as u64).unwrap_or(default).min(MAX_WAIT))
+    Duration::from_secs(
+        seconds
+            .map(|value| value.max(0) as u64)
+            .unwrap_or(default)
+            .min(MAX_WAIT),
+    )
 }
 
 impl Table {
     /// Start `command` as a job. The caller waits on the returned job.
-    pub fn start(self: &Arc<Self>, tool: &str, mut command: Command, watch: Watch, note: Option<String>) -> Result<Arc<Job>, String> {
-        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-        let child = command.spawn().map_err(|error| format!("the command did not start: {error}"))?;
+    pub fn start(
+        self: &Arc<Self>,
+        tool: &str,
+        mut command: Command,
+        watch: Watch,
+        note: Option<String>,
+    ) -> Result<Arc<Job>, String> {
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let child = command
+            .spawn()
+            .map_err(|error| format!("the command did not start: {error}"))?;
         let job = Arc::new(Job {
             id: new_id(),
             tool: tool.to_string(),
@@ -120,7 +139,13 @@ impl Table {
             clock: Instant::now(),
             watch,
             note,
-            state: Mutex::new(State { status: Status::Running, pid: Some(child.id()), envelope: None, exited: false, cleaned: Vec::new() }),
+            state: Mutex::new(State {
+                status: Status::Running,
+                pid: Some(child.id()),
+                envelope: None,
+                exited: false,
+                cleaned: Vec::new(),
+            }),
             changed: Condvar::new(),
         });
         lock(&self.jobs).insert(job.id.clone(), job.clone());
@@ -164,7 +189,10 @@ impl Job {
                         state.envelope = Some(envelope);
                         state.status = Status::Completed;
                     }
-                    _ => state.status = Status::Error("the command did not return one JSON object".into()),
+                    _ => {
+                        state.status =
+                            Status::Error("the command did not return one JSON object".into())
+                    }
                 },
                 Err(error) => state.status = Status::Error(error.to_string()),
             }
@@ -187,7 +215,11 @@ impl Job {
             if left.is_zero() {
                 break;
             }
-            state = self.changed.wait_timeout(state, left).map(|(guard, _)| guard).unwrap_or_else(|poison| poison.into_inner().0);
+            state = self
+                .changed
+                .wait_timeout(state, left)
+                .map(|(guard, _)| guard)
+                .unwrap_or_else(|poison| poison.into_inner().0);
         }
     }
 
@@ -208,7 +240,11 @@ impl Job {
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut state = lock(&self.state);
         while !state.exited && Instant::now() < deadline {
-            state = self.changed.wait_timeout(state, Duration::from_millis(200)).map(|(guard, _)| guard).unwrap_or_else(|poison| poison.into_inner().0);
+            state = self
+                .changed
+                .wait_timeout(state, Duration::from_millis(200))
+                .map(|(guard, _)| guard)
+                .unwrap_or_else(|poison| poison.into_inner().0);
         }
         drop(state);
         let cleaned = match &self.watch.source {
@@ -274,10 +310,16 @@ impl Job {
             ("elapsedSeconds", Value::Int(elapsed as i64)),
             ("progress_pct", Value::Int(pct(&progress))),
             ("progress", progress),
-            ("cleaned", Value::Array(state.cleaned.iter().cloned().map(Value::String).collect())),
+            (
+                "cleaned",
+                Value::Array(state.cleaned.iter().cloned().map(Value::String).collect()),
+            ),
         ]);
         Value::object(vec![
-            ("content", Value::Array(vec![text_block(&json::stringify_compact(&structured))])),
+            (
+                "content",
+                Value::Array(vec![text_block(&json::stringify_compact(&structured))]),
+            ),
             ("structuredContent", structured),
             ("isError", Value::Bool(!ok)),
         ])
@@ -285,8 +327,16 @@ impl Job {
 
     fn save(&self) {
         let state = lock(&self.state);
-        let path_text = |path: &Option<PathBuf>| path.as_ref().map(|path| Value::String(path.display().to_string())).unwrap_or(Value::Null);
-        let started = self.started.duration_since(UNIX_EPOCH).map(|time| time.as_secs() as i64).unwrap_or(0);
+        let path_text = |path: &Option<PathBuf>| {
+            path.as_ref()
+                .map(|path| Value::String(path.display().to_string()))
+                .unwrap_or(Value::Null)
+        };
+        let started = self
+            .started
+            .duration_since(UNIX_EPOCH)
+            .map(|time| time.as_secs() as i64)
+            .unwrap_or(0);
         let mut entries = vec![
             ("job_id", Value::String(self.id.clone())),
             ("tool", Value::String(self.tool.clone())),
@@ -329,37 +379,78 @@ pub fn from_record(id: &str) -> Option<Value> {
         }
         let ok = envelope.get("ok").and_then(Value::as_bool) == Some(true);
         return Some(Value::object(vec![
-            ("content", Value::Array(vec![text_block(&json::stringify_compact(&envelope))])),
+            (
+                "content",
+                Value::Array(vec![text_block(&json::stringify_compact(&envelope))]),
+            ),
             ("structuredContent", envelope),
             ("isError", Value::Bool(!ok)),
         ]));
     }
     let path = |key: &str| record.get(key).and_then(Value::as_str).map(PathBuf::from);
-    let started = record.get("startedAt").and_then(Value::as_int).map(|secs| UNIX_EPOCH + Duration::from_secs(secs.max(0) as u64));
-    let since = if record.get("tool").and_then(Value::as_str) == Some("mutate_diff") { started } else { None };
-    let watch = Watch { patches: path("patches"), out: path("out"), source: path("source"), since };
+    let started = record
+        .get("startedAt")
+        .and_then(Value::as_int)
+        .map(|secs| UNIX_EPOCH + Duration::from_secs(secs.max(0) as u64));
+    let since = if record.get("tool").and_then(Value::as_str) == Some("mutate_diff") {
+        started
+    } else {
+        None
+    };
+    let watch = Watch {
+        patches: path("patches"),
+        out: path("out"),
+        source: path("source"),
+        since,
+    };
     let progress = progress(&watch);
-    let tool = record.get("tool").and_then(Value::as_str).unwrap_or("the job").to_string();
-    let status = record.get("status").and_then(Value::as_str).unwrap_or("lost");
+    let tool = record
+        .get("tool")
+        .and_then(Value::as_str)
+        .unwrap_or("the job")
+        .to_string();
+    let status = record
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("lost");
     let server = record.get("serverPid").and_then(Value::as_int).unwrap_or(0) as u32;
-    let elsewhere = status == "running" && server != std::process::id() && crate::process::pid_alive(server);
-    let status = if elsewhere { "running" } else if status == "running" { "lost" } else { status };
+    let elsewhere =
+        status == "running" && server != std::process::id() && crate::process::pid_alive(server);
+    let status = if elsewhere {
+        "running"
+    } else if status == "running" {
+        "lost"
+    } else {
+        status
+    };
     let summary = match status {
-        "running" => format!("{tool} is running in another Probatio server (pid {server}): {}.", progress_line(&progress)),
-        "lost" => format!("{tool} stopped when the server that ran it stopped: {}.", progress_line(&progress)),
+        "running" => format!(
+            "{tool} is running in another Probatio server (pid {server}): {}.",
+            progress_line(&progress)
+        ),
+        "lost" => format!(
+            "{tool} stopped when the server that ran it stopped: {}.",
+            progress_line(&progress)
+        ),
         "cancelled" => format!("{tool} was cancelled: {}.", progress_line(&progress)),
-        other => format!("{tool} ended with status {other}: {}.", progress_line(&progress)),
+        other => format!(
+            "{tool} ended with status {other}: {}.",
+            progress_line(&progress)
+        ),
     };
     let structured = Value::object(vec![
         ("schemaVersion", Value::Int(2)),
         ("ok", Value::Bool(false)),
         ("command", Value::String("job.status".into())),
         ("summary", Value::String(summary)),
-        ("next", Value::String(if elsewhere {
-            "Ask through the session that started it: only its server can wait for it or cancel it. Its results appear in its out directory as they are written.".into()
-        } else {
-            "Results it wrote are kept in its out directory. Make the same mutate_run call to score the rest, or the same mutate_diff call with continue: true.".into()
-        })),
+        (
+            "next",
+            Value::String(if elsewhere {
+                "Ask through the session that started it: only its server can wait for it or cancel it. Its results appear in its out directory as they are written.".into()
+            } else {
+                "Results it wrote are kept in its out directory. Make the same mutate_run call to score the rest, or the same mutate_diff call with continue: true.".into()
+            }),
+        ),
         ("nextCall", Value::Null),
         ("job_id", Value::String(id.into())),
         ("status", Value::String(status.into())),
@@ -368,7 +459,10 @@ pub fn from_record(id: &str) -> Option<Value> {
         ("progress", progress),
     ]);
     Some(Value::object(vec![
-        ("content", Value::Array(vec![text_block(&json::stringify_compact(&structured))])),
+        (
+            "content",
+            Value::Array(vec![text_block(&json::stringify_compact(&structured))]),
+        ),
         ("structuredContent", structured),
         ("isError", Value::Bool(true)),
     ]))
@@ -376,7 +470,9 @@ pub fn from_record(id: &str) -> Option<Value> {
 
 /// Remove job records older than a week.
 pub fn prune_records() {
-    let Ok(entries) = fs::read_dir(records_dir()) else { return };
+    let Ok(entries) = fs::read_dir(records_dir()) else {
+        return;
+    };
     for entry in entries.flatten() {
         let old = entry
             .metadata()
@@ -393,7 +489,11 @@ pub fn prune_records() {
 /// Mutants written, mutants with a result, and the outcomes so far. A result file is written
 /// whole (to a temp name, then renamed), so a file that does not parse yet is not counted.
 pub fn progress(watch: &Watch) -> Value {
-    let total = watch.patches.as_deref().filter(|patches| watch.since.is_none() || fresh_dir(patches, watch.since)).and_then(mutant_count);
+    let total = watch
+        .patches
+        .as_deref()
+        .filter(|patches| watch.since.is_none() || fresh_dir(patches, watch.since))
+        .and_then(mutant_count);
     let mut outcomes: Vec<(String, i64)> = Vec::new();
     let mut done = 0i64;
     // Results an earlier call wrote (`mutate diff --continue` keeps them): in the batch, but
@@ -408,17 +508,31 @@ pub fn progress(watch: &Watch) -> Value {
                     continue;
                 }
                 if let Some(since) = watch.since {
-                    if entry.metadata().and_then(|meta| meta.modified()).is_ok_and(|when| when < since) {
+                    if entry
+                        .metadata()
+                        .and_then(|meta| meta.modified())
+                        .is_ok_and(|when| when < since)
+                    {
                         earlier += 1;
                         continue;
                     }
                 }
-                let Ok(text) = fs::read_to_string(&path) else { continue };
-                let Ok(value) = json::parse(&text) else { continue };
-                let Some(outcome) = value.get("outcome").and_then(Value::as_str) else { continue };
+                let Ok(text) = fs::read_to_string(&path) else {
+                    continue;
+                };
+                let Ok(value) = json::parse(&text) else {
+                    continue;
+                };
+                let Some(outcome) = value.get("outcome").and_then(Value::as_str) else {
+                    continue;
+                };
                 done += 1;
                 if outcome != "no coverage" {
-                    if let Some(ms) = value.get("durationMs").and_then(Value::as_int).filter(|ms| *ms > 0) {
+                    if let Some(ms) = value
+                        .get("durationMs")
+                        .and_then(Value::as_int)
+                        .filter(|ms| *ms > 0)
+                    {
                         durations.push(ms);
                     }
                 }
@@ -438,7 +552,9 @@ pub fn progress(watch: &Watch) -> Value {
         }
     }
     let fresh = |path: &Path| match watch.since {
-        Some(since) => fs::metadata(path).and_then(|meta| meta.modified()).is_ok_and(|when| when >= since),
+        Some(since) => fs::metadata(path)
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|when| when >= since),
         None => path.exists(),
     };
     let phase = match &watch.out {
@@ -447,11 +563,20 @@ pub fn progress(watch: &Watch) -> Value {
         None => "running",
     };
     let total = total.map(|n| n.saturating_sub(earlier));
-    let get = |name: &str| outcomes.iter().find(|(key, _)| key == name).map(|(_, n)| *n).unwrap_or(0);
+    let get = |name: &str| {
+        outcomes
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, n)| *n)
+            .unwrap_or(0)
+    };
     let mut entries = vec![
         ("phase", Value::String(phase.into())),
         ("done", Value::Int(done)),
-        ("total", total.map(|n| Value::Int(n as i64)).unwrap_or(Value::Null)),
+        (
+            "total",
+            total.map(|n| Value::Int(n as i64)).unwrap_or(Value::Null),
+        ),
         ("killed", Value::Int(get("killed"))),
         ("survived", Value::Int(get("survived"))),
     ];
@@ -472,7 +597,12 @@ pub fn progress(watch: &Watch) -> Value {
 /// Seconds the mutants still waiting should take: the mean time of the ones scored so far
 /// (each rebuilds what it changed and runs the suite), else the baseline time, over the run's
 /// workers. `None` until the baseline is known.
-fn time_left(out: &Path, waiting: i64, durations: &[i64], fresh: &dyn Fn(&Path) -> bool) -> Option<i64> {
+fn time_left(
+    out: &Path,
+    waiting: i64,
+    durations: &[i64],
+    fresh: &dyn Fn(&Path) -> bool,
+) -> Option<i64> {
     if waiting <= 0 {
         return None;
     }
@@ -481,9 +611,16 @@ fn time_left(out: &Path, waiting: i64, durations: &[i64], fresh: &dyn Fn(&Path) 
         if !fresh(&path) {
             return None;
         }
-        json::parse(&fs::read_to_string(&path).ok()?).ok()?.get(key).and_then(Value::as_int)
+        json::parse(&fs::read_to_string(&path).ok()?)
+            .ok()?
+            .get(key)
+            .and_then(Value::as_int)
     };
-    let per = if durations.is_empty() { read("baseline.json", "durationMs")? } else { durations.iter().sum::<i64>() / durations.len() as i64 };
+    let per = if durations.is_empty() {
+        read("baseline.json", "durationMs")?
+    } else {
+        durations.iter().sum::<i64>() / durations.len() as i64
+    };
     let workers = read("run.json", "workers").unwrap_or(1).clamp(1, waiting);
     let total_ms = (waiting * per.max(0)) as u64;
     Some(total_ms.div_ceil(workers as u64).div_ceil(1000) as i64)
@@ -491,8 +628,14 @@ fn time_left(out: &Path, waiting: i64, durations: &[i64], fresh: &dyn Fn(&Path) 
 
 fn fresh_dir(patches: &Path, since: Option<SystemTime>) -> bool {
     let Some(since) = since else { return true };
-    let file = if patches.join("mutants.json").is_file() { patches.join("mutants.json") } else { patches.join("mutants").join("mutants.json") };
-    fs::metadata(file).and_then(|meta| meta.modified()).is_ok_and(|when| when >= since)
+    let file = if patches.join("mutants.json").is_file() {
+        patches.join("mutants.json")
+    } else {
+        patches.join("mutants").join("mutants.json")
+    };
+    fs::metadata(file)
+        .and_then(|meta| meta.modified())
+        .is_ok_and(|when| when >= since)
 }
 
 fn mutant_count(patches: &Path) -> Option<usize> {
@@ -520,16 +663,32 @@ fn progress_line(progress: &Value) -> String {
     let phase = progress.get("phase").and_then(Value::as_str).unwrap_or("");
     if phase == "baseline" {
         return match total {
-            Some(total) => format!("the baseline suite run is going, {} waiting", count(total as usize, "mutant")),
+            Some(total) => format!(
+                "the baseline suite run is going, {} waiting",
+                count(total as usize, "mutant")
+            ),
             None => "the baseline suite run is going".into(),
         };
     }
     if phase == "running" {
         return "no progress file to read for this command".into();
     }
-    let of = total.map(|total| format!(" of {total}")).unwrap_or_default();
-    let mut line = format!("{}{of} mutants scored, {} killed, {} survived", int("done"), int("killed"), int("survived"));
-    for (key, words) in [("unbuildable", "did not build"), ("timedOut", "timed out"), ("noCoverage", "no coverage"), ("errored", "errored"), ("flaky", "flaky")] {
+    let of = total
+        .map(|total| format!(" of {total}"))
+        .unwrap_or_default();
+    let mut line = format!(
+        "{}{of} mutants scored, {} killed, {} survived",
+        int("done"),
+        int("killed"),
+        int("survived")
+    );
+    for (key, words) in [
+        ("unbuildable", "did not build"),
+        ("timedOut", "timed out"),
+        ("noCoverage", "no coverage"),
+        ("errored", "errored"),
+        ("flaky", "flaky"),
+    ] {
         if int(key) > 0 {
             line.push_str(&format!(", {} {words}", int(key)));
         }
@@ -549,15 +708,26 @@ fn pct(progress: &Value) -> i64 {
 }
 
 fn minutes(seconds: u64) -> String {
-    if seconds < 60 { format!("{seconds}s") } else { format!("{}m{:02}s", seconds / 60, seconds % 60) }
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else {
+        format!("{}m{:02}s", seconds / 60, seconds % 60)
+    }
 }
 
 fn count(n: usize, noun: &str) -> String {
-    if n == 1 { format!("1 {noun}") } else { format!("{n} {noun}s") }
+    if n == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{n} {noun}s")
+    }
 }
 
 fn text_block(text: &str) -> Value {
-    Value::object(vec![("type", Value::String("text".into())), ("text", Value::String(text.into()))])
+    Value::object(vec![
+        ("type", Value::String("text".into())),
+        ("text", Value::String(text.into())),
+    ])
 }
 
 #[cfg(test)]
@@ -567,8 +737,14 @@ mod tests {
     #[test]
     fn waits_are_clamped_to_ten_minutes() {
         assert_eq!(clamp_wait(None, DEFAULT_CALL_WAIT), Duration::from_secs(20));
-        assert_eq!(clamp_wait(Some(5000), DEFAULT_CALL_WAIT), Duration::from_secs(600));
-        assert_eq!(clamp_wait(Some(-3), DEFAULT_STATUS_WAIT), Duration::from_secs(0));
+        assert_eq!(
+            clamp_wait(Some(5000), DEFAULT_CALL_WAIT),
+            Duration::from_secs(600)
+        );
+        assert_eq!(
+            clamp_wait(Some(-3), DEFAULT_STATUS_WAIT),
+            Duration::from_secs(0)
+        );
     }
 
     /// A result file being written (not yet whole) is not counted, and every whole one is.
@@ -578,17 +754,43 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("out/results")).unwrap();
         fs::create_dir_all(dir.join("patches")).unwrap();
-        fs::write(dir.join("patches/mutants.json"), "[{\"id\":\"m1\"},{\"id\":\"m2\"},{\"id\":\"m3\"},{\"id\":\"m4\"}]").unwrap();
-        let watch = Watch { patches: Some(dir.join("patches")), out: Some(dir.join("out")), source: None, since: None };
-        assert_eq!(progress(&watch).get("phase").and_then(Value::as_str), Some("baseline"));
+        fs::write(
+            dir.join("patches/mutants.json"),
+            "[{\"id\":\"m1\"},{\"id\":\"m2\"},{\"id\":\"m3\"},{\"id\":\"m4\"}]",
+        )
+        .unwrap();
+        let watch = Watch {
+            patches: Some(dir.join("patches")),
+            out: Some(dir.join("out")),
+            source: None,
+            since: None,
+        };
+        assert_eq!(
+            progress(&watch).get("phase").and_then(Value::as_str),
+            Some("baseline")
+        );
         fs::write(dir.join("out/results/m1.json"), "{\"outcome\":\"killed\"}").unwrap();
-        fs::write(dir.join("out/results/m2.json"), "{\"outcome\":\"unviable\"}").unwrap();
+        fs::write(
+            dir.join("out/results/m2.json"),
+            "{\"outcome\":\"unviable\"}",
+        )
+        .unwrap();
         fs::write(dir.join("out/results/m3.json"), "{\"outcome\":\"surv").unwrap();
-        fs::write(dir.join("out/results/m4.json.tmp"), "{\"outcome\":\"survived\"}").unwrap();
+        fs::write(
+            dir.join("out/results/m4.json.tmp"),
+            "{\"outcome\":\"survived\"}",
+        )
+        .unwrap();
         let now = progress(&watch);
-        assert_eq!(json::stringify_compact(&now), r#"{"phase":"mutants","done":2,"total":4,"killed":1,"survived":0,"unbuildable":1}"#);
+        assert_eq!(
+            json::stringify_compact(&now),
+            r#"{"phase":"mutants","done":2,"total":4,"killed":1,"survived":0,"unbuildable":1}"#
+        );
         assert_eq!(pct(&now), 50);
-        assert_eq!(progress_line(&now), "2 of 4 mutants scored, 1 killed, 0 survived, 1 did not build");
+        assert_eq!(
+            progress_line(&now),
+            "2 of 4 mutants scored, 1 killed, 0 survived, 1 did not build"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -602,25 +804,70 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("out/results")).unwrap();
         fs::create_dir_all(dir.join("patches")).unwrap();
-        fs::write(dir.join("out/results/m0.json"), r#"{"outcome":"survived","durationMs":1}"#).unwrap();
+        fs::write(
+            dir.join("out/results/m0.json"),
+            r#"{"outcome":"survived","durationMs":1}"#,
+        )
+        .unwrap();
         std::thread::sleep(Duration::from_millis(50));
         let since = SystemTime::now();
         std::thread::sleep(Duration::from_millis(50));
         let ids: Vec<String> = (0..7).map(|n| format!(r#"{{"id":"m{n}"}}"#)).collect();
-        fs::write(dir.join("patches/mutants.json"), format!("[{}]", ids.join(","))).unwrap();
-        let watch = Watch { patches: Some(dir.join("patches")), out: Some(dir.join("out")), source: None, since: Some(since) };
-        assert!(progress(&watch).get("etaSeconds").is_none(), "no estimate before the baseline");
-        fs::write(dir.join("out/baseline.json"), r#"{"judgement":"green","durationMs":30000}"#).unwrap();
+        fs::write(
+            dir.join("patches/mutants.json"),
+            format!("[{}]", ids.join(",")),
+        )
+        .unwrap();
+        let watch = Watch {
+            patches: Some(dir.join("patches")),
+            out: Some(dir.join("out")),
+            source: None,
+            since: Some(since),
+        };
+        assert!(
+            progress(&watch).get("etaSeconds").is_none(),
+            "no estimate before the baseline"
+        );
+        fs::write(
+            dir.join("out/baseline.json"),
+            r#"{"judgement":"green","durationMs":30000}"#,
+        )
+        .unwrap();
         fs::write(dir.join("out/run.json"), r#"{"workers":2}"#).unwrap();
         let start = progress(&watch);
-        assert_eq!(start.get("total").and_then(Value::as_int), Some(6), "{}", json::stringify_compact(&start));
-        assert_eq!(start.get("etaSeconds").and_then(Value::as_int), Some(90), "6 waiting at 30 s on 2 workers");
-        fs::write(dir.join("out/results/m1.json"), r#"{"outcome":"killed","durationMs":60000}"#).unwrap();
-        fs::write(dir.join("out/results/m2.json"), r#"{"outcome":"survived","durationMs":40000}"#).unwrap();
+        assert_eq!(
+            start.get("total").and_then(Value::as_int),
+            Some(6),
+            "{}",
+            json::stringify_compact(&start)
+        );
+        assert_eq!(
+            start.get("etaSeconds").and_then(Value::as_int),
+            Some(90),
+            "6 waiting at 30 s on 2 workers"
+        );
+        fs::write(
+            dir.join("out/results/m1.json"),
+            r#"{"outcome":"killed","durationMs":60000}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("out/results/m2.json"),
+            r#"{"outcome":"survived","durationMs":40000}"#,
+        )
+        .unwrap();
         let later = progress(&watch);
         assert_eq!(later.get("done").and_then(Value::as_int), Some(2));
-        assert_eq!(later.get("etaSeconds").and_then(Value::as_int), Some(100), "4 waiting at 50 s on 2 workers");
-        assert!(progress_line(&later).ends_with(", about 1m40s left"), "{}", progress_line(&later));
+        assert_eq!(
+            later.get("etaSeconds").and_then(Value::as_int),
+            Some(100),
+            "4 waiting at 50 s on 2 workers"
+        );
+        assert!(
+            progress_line(&later).ends_with(", about 1m40s left"),
+            "{}",
+            progress_line(&later)
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

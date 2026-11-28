@@ -33,14 +33,18 @@ struct Tracked(u32);
 
 impl Tracked {
     fn new(pid: u32) -> Tracked {
-        LIVE.lock().unwrap_or_else(|poison| poison.into_inner()).push(pid);
+        LIVE.lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push(pid);
         Tracked(pid)
     }
 }
 
 impl Drop for Tracked {
     fn drop(&mut self) {
-        LIVE.lock().unwrap_or_else(|poison| poison.into_inner()).retain(|pid| *pid != self.0);
+        LIVE.lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .retain(|pid| *pid != self.0);
     }
 }
 
@@ -54,14 +58,22 @@ pub const PARENT_ENV: &str = "PROBATIO_PARENT_PID";
 pub fn watch_parent() {
     #[cfg(unix)]
     {
-        let Some(expected) = std::env::var(PARENT_ENV).ok().and_then(|text| text.parse::<i32>().ok()) else { return };
+        let Some(expected) = std::env::var(PARENT_ENV)
+            .ok()
+            .and_then(|text| text.parse::<i32>().ok())
+        else {
+            return;
+        };
         if unsafe { getppid() } != expected {
             return;
         }
         thread::spawn(move || loop {
             thread::sleep(Duration::from_millis(200));
             if unsafe { getppid() } != expected {
-                let pids: Vec<u32> = LIVE.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
+                let pids: Vec<u32> = LIVE
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .clone();
                 for pid in pids {
                     kill_tree(pid);
                 }
@@ -132,7 +144,12 @@ mod windows_job {
             let mut limit = ExtendedLimit::default();
             limit.basic.limit_flags = KILL_ON_JOB_CLOSE;
             let size = std::mem::size_of::<ExtendedLimit>() as u32;
-            let set = SetInformationJobObject(job, EXTENDED_LIMIT_INFORMATION, &mut limit as *mut ExtendedLimit as *mut c_void, size);
+            let set = SetInformationJobObject(
+                job,
+                EXTENDED_LIMIT_INFORMATION,
+                &mut limit as *mut ExtendedLimit as *mut c_void,
+                size,
+            );
             if set == 0 || AssignProcessToJobObject(job, GetCurrentProcess()) == 0 {
                 CloseHandle(job);
                 return false;
@@ -162,7 +179,10 @@ pub fn lower_priority() -> bool {
         const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
         unsafe {
             // Already this low or lower (a CI runner may start jobs below normal): left as it is.
-            if matches!(GetPriorityClass(GetCurrentProcess()), IDLE_PRIORITY_CLASS | BELOW_NORMAL_PRIORITY_CLASS) {
+            if matches!(
+                GetPriorityClass(GetCurrentProcess()),
+                IDLE_PRIORITY_CLASS | BELOW_NORMAL_PRIORITY_CLASS
+            ) {
                 return true;
             }
             SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS) != 0
@@ -199,7 +219,12 @@ pub struct TimedRun {
     pub stderr: String,
 }
 
-pub fn run_group(program: &str, args: &[String], dir: Option<&Path>, timeout: Duration) -> TimedRun {
+pub fn run_group(
+    program: &str,
+    args: &[String],
+    dir: Option<&Path>,
+    timeout: Duration,
+) -> TimedRun {
     run_group_with_path(program, args, dir, timeout, None, &[], &[])
 }
 
@@ -269,8 +294,15 @@ fn without_child_lines(options: &str) -> String {
     let mut index = 0;
     while index < parts.len() {
         let part = parts[index];
-        let loader = matches!(part, "--import" | "--require" | "-r" | "--loader" | "--experimental-loader");
-        if loader && parts.get(index + 1).is_some_and(|next| next.ends_with("child-lines.mjs")) {
+        let loader = matches!(
+            part,
+            "--import" | "--require" | "-r" | "--loader" | "--experimental-loader"
+        );
+        if loader
+            && parts
+                .get(index + 1)
+                .is_some_and(|next| next.ends_with("child-lines.mjs"))
+        {
             index += 2;
             continue;
         }
@@ -428,7 +460,9 @@ pub fn kill_descendants(pid: u32) {
         let pairs: Vec<(u32, u32)> = table
             .lines()
             .filter_map(|line| {
-                let mut fields = line.split_whitespace().filter_map(|field| field.parse::<u32>().ok());
+                let mut fields = line
+                    .split_whitespace()
+                    .filter_map(|field| field.parse::<u32>().ok());
                 Some((fields.next()?, fields.next()?))
             })
             .collect();
@@ -436,7 +470,12 @@ pub fn kill_descendants(pid: u32) {
         let mut index = 0;
         while index < tree.len() {
             let parent = tree[index];
-            tree.extend(pairs.iter().filter(|(_, ppid)| *ppid == parent).map(|(child, _)| *child));
+            tree.extend(
+                pairs
+                    .iter()
+                    .filter(|(_, ppid)| *ppid == parent)
+                    .map(|(child, _)| *child),
+            );
             index += 1;
         }
         // Children first is not needed with SIGKILL. Each group goes too, for grandchildren
@@ -456,7 +495,10 @@ pub fn kill_descendants(pid: u32) {
     }
 }
 
-fn spawn_drain(pipe: Option<impl Read + Send + 'static>, into: Arc<Mutex<String>>) -> thread::JoinHandle<()> {
+fn spawn_drain(
+    pipe: Option<impl Read + Send + 'static>,
+    into: Arc<Mutex<String>>,
+) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let Some(mut pipe) = pipe else { return };
         let mut chunk = [0u8; 8192];
@@ -465,7 +507,9 @@ fn spawn_drain(pipe: Option<impl Read + Send + 'static>, into: Arc<Mutex<String>
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     let text = String::from_utf8_lossy(&chunk[..n]);
-                    into.lock().unwrap_or_else(|poison| poison.into_inner()).push_str(&text);
+                    into.lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .push_str(&text);
                 }
             }
         }
@@ -473,7 +517,9 @@ fn spawn_drain(pipe: Option<impl Read + Send + 'static>, into: Arc<Mutex<String>
 }
 
 fn snapshot(buf: &Mutex<String>) -> String {
-    buf.lock().unwrap_or_else(|poison| poison.into_inner()).clone()
+    buf.lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone()
 }
 
 /// Shell a user suite command. The shell is the group leader, so its children die with it.
@@ -538,9 +584,17 @@ pub fn shell_argv(script: &str) -> (String, Vec<String>, Option<String>) {
     #[cfg(windows)]
     {
         if let Some(sh) = windows_sh() {
-            return (sh.display().to_string(), vec!["-c".into(), EVAL_SCRIPT.into()], Some(keep_windows_backslashes(script)));
+            return (
+                sh.display().to_string(),
+                vec!["-c".into(), EVAL_SCRIPT.into()],
+                Some(keep_windows_backslashes(script)),
+            );
         }
-        ("cmd".into(), vec!["/D".into(), "/S".into(), "/C".into(), script.into()], None)
+        (
+            "cmd".into(),
+            vec!["/D".into(), "/S".into(), "/C".into(), script.into()],
+            None,
+        )
     }
     #[cfg(not(windows))]
     {
@@ -572,7 +626,10 @@ pub fn keep_windows_backslashes(script: &str) -> String {
         }
         if ch == '\\' {
             let next = chars.get(index + 1).copied();
-            let path_char = next.is_some_and(|next| next.is_ascii_alphanumeric() || matches!(next, '.' | '_' | '-' | '+' | ',' | '@' | '%' | ':'));
+            let path_char = next.is_some_and(|next| {
+                next.is_ascii_alphanumeric()
+                    || matches!(next, '.' | '_' | '-' | '+' | ',' | '@' | '%' | ':')
+            });
             if !double && path_char {
                 out.push_str("\\\\");
                 index += 1;
@@ -692,7 +749,11 @@ pub fn find_on_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     let suffixes: Vec<String> = if cfg!(windows) && Path::new(name).extension().is_none() {
         let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
-        pathext.split(';').filter(|ext| !ext.is_empty()).map(str::to_ascii_lowercase).collect()
+        pathext
+            .split(';')
+            .filter(|ext| !ext.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect()
     } else {
         vec![String::new()]
     };
@@ -756,7 +817,11 @@ mod tests {
         let result = run_shell(&script, Some(&dir), timeout);
         assert!(result.spawned, "{}", result.stderr);
         assert!(result.timed_out);
-        assert!(within_grace(result.duration, timeout), "duration {:?}", result.duration);
+        assert!(
+            within_grace(result.duration, timeout),
+            "duration {:?}",
+            result.duration
+        );
         let pid = wait_for_pid(&pid_path);
         let still_alive = unsafe { kill(pid, 0) } == 0;
         assert!(!still_alive, "grandchild {pid} survived the deadline");
@@ -802,21 +867,40 @@ mod tests {
         let result = run_shell("probatio-local-ok", Some(&dir), Duration::from_secs(5));
         assert!(result.spawned, "{}", result.stderr);
         assert_eq!(result.status, Some(0), "{}", result.stderr);
-        assert!(result.stdout.contains("from-local-bin"), "{}", result.stdout);
+        assert!(
+            result.stdout.contains("from-local-bin"),
+            "{}",
+            result.stdout
+        );
         let work = crate::testdir::TempDir::new("binwork");
         let _ = fs::remove_dir_all(&work);
         fs::create_dir_all(&work).unwrap();
-        let from_package = run_shell_with_bin_root("probatio-local-ok", Some(&work), Some(&dir), Duration::from_secs(5));
+        let from_package = run_shell_with_bin_root(
+            "probatio-local-ok",
+            Some(&work),
+            Some(&dir),
+            Duration::from_secs(5),
+        );
         assert_eq!(from_package.status, Some(0), "{}", from_package.stderr);
-        assert!(from_package.stdout.contains("from-local-bin"), "{}", from_package.stdout);
+        assert!(
+            from_package.stdout.contains("from-local-bin"),
+            "{}",
+            from_package.stdout
+        );
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&work);
     }
 
     #[test]
     fn the_coverage_hook_leaves_with_its_loader_flag() {
-        assert_eq!(without_child_lines("--import /tmp/child-lines.mjs --max-old-space-size=64"), "--max-old-space-size=64");
-        assert_eq!(without_child_lines("--import=/tmp/child-lines.mjs -r x.js"), "-r x.js");
+        assert_eq!(
+            without_child_lines("--import /tmp/child-lines.mjs --max-old-space-size=64"),
+            "--max-old-space-size=64"
+        );
+        assert_eq!(
+            without_child_lines("--import=/tmp/child-lines.mjs -r x.js"),
+            "-r x.js"
+        );
         assert_eq!(without_child_lines("--require ./child-lines.mjs"), "");
         assert_eq!(without_child_lines("--inspect"), "--inspect");
     }
@@ -826,11 +910,17 @@ mod tests {
     #[test]
     fn the_suite_shell_is_posix() {
         let (program, args, script) = shell_argv("echo $((1 + 2))");
-        assert_eq!(script.as_deref().or(args.last().map(String::as_str)), Some("echo $((1 + 2))"));
+        assert_eq!(
+            script.as_deref().or(args.last().map(String::as_str)),
+            Some("echo $((1 + 2))")
+        );
         if cfg!(windows) && program == "cmd" {
             return;
         }
-        assert!(!program.to_ascii_lowercase().contains("system32"), "{program}");
+        assert!(
+            !program.to_ascii_lowercase().contains("system32"),
+            "{program}"
+        );
         let result = run_shell("echo $((1 + 2))", None, Duration::from_secs(10));
         assert_eq!(result.stdout.trim(), "3", "{program}: {}", result.stderr);
     }
@@ -838,13 +928,24 @@ mod tests {
     /// A large Rust workspace: `cargo test --target-dir C:\x\target` lost its backslashes in `sh`.
     #[test]
     fn a_windows_path_keeps_its_backslashes() {
-        assert_eq!(keep_windows_backslashes(r"cargo test --target-dir C:\x\target"), r"cargo test --target-dir C:\\x\\target");
+        assert_eq!(
+            keep_windows_backslashes(r"cargo test --target-dir C:\x\target"),
+            r"cargo test --target-dir C:\\x\\target"
+        );
         let left = r#"echo "C:\x" 'C:\y' a\ b \$HOME \\ \"q\""#;
         assert_eq!(keep_windows_backslashes(left), left);
         if cfg!(windows) && shell_argv("x").0 != "cmd" {
             let dir = std::env::temp_dir();
-            let result = run_shell(r"printf '%s|' C:\Users\x\target --target-dir=D:\a\b", Some(&dir), Duration::from_secs(10));
-            assert_eq!(result.stdout, r"C:\Users\x\target|--target-dir=D:\a\b|", "{}", result.stderr);
+            let result = run_shell(
+                r"printf '%s|' C:\Users\x\target --target-dir=D:\a\b",
+                Some(&dir),
+                Duration::from_secs(10),
+            );
+            assert_eq!(
+                result.stdout, r"C:\Users\x\target|--target-dir=D:\a\b|",
+                "{}",
+                result.stderr
+            );
         }
     }
 
@@ -852,10 +953,17 @@ mod tests {
     fn this_process_is_alive_and_a_finished_child_is_not() {
         assert!(pid_alive(std::process::id()));
         assert!(!pid_alive(0));
-        let mut child = if cfg!(windows) { Proc::new("cmd").args(["/C", "exit"]).spawn().unwrap() } else { Proc::new("true").spawn().unwrap() };
+        let mut child = if cfg!(windows) {
+            Proc::new("cmd").args(["/C", "exit"]).spawn().unwrap()
+        } else {
+            Proc::new("true").spawn().unwrap()
+        };
         let pid = child.id();
         child.wait().unwrap();
-        assert!(!pid_alive(pid), "pid {pid} still reads alive after it exited");
+        assert!(
+            !pid_alive(pid),
+            "pid {pid} still reads alive after it exited"
+        );
     }
 
     #[test]
@@ -873,9 +981,16 @@ mod tests {
     #[test]
     fn node_options_drops_the_coverage_hook() {
         let _guard = NODE_ENV.lock().unwrap_or_else(|poison| poison.into_inner());
-        std::env::set_var("NODE_OPTIONS", "--import /tmp/child-lines.mjs --max-old-space-size=64");
+        std::env::set_var(
+            "NODE_OPTIONS",
+            "--import /tmp/child-lines.mjs --max-old-space-size=64",
+        );
         std::env::set_var("NODE_TEST_FOO", "1");
-        let timed = run_shell("printf '%s' \"$NODE_OPTIONS|$NODE_TEST_FOO\"", None, Duration::from_secs(5));
+        let timed = run_shell(
+            "printf '%s' \"$NODE_OPTIONS|$NODE_TEST_FOO\"",
+            None,
+            Duration::from_secs(5),
+        );
         std::env::remove_var("NODE_OPTIONS");
         std::env::remove_var("NODE_TEST_FOO");
         assert!(timed.spawned, "{}", timed.stderr);

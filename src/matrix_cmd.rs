@@ -6,7 +6,13 @@ use std::path::Path;
 use crate::envelope::Envelope;
 use crate::json::{self, Value};
 
-pub fn report(scores: &str, direct: &str, out: &Path, patch_dirs: &[String], kills: Option<&[(String, i64)]>) -> Result<Envelope, String> {
+pub fn report(
+    scores: &str,
+    direct: &str,
+    out: &Path,
+    patch_dirs: &[String],
+    kills: Option<&[(String, i64)]>,
+) -> Result<Envelope, String> {
     let mut rows = parse_union(scores)?;
     rows.extend(parse_direct(direct)?);
     if rows.is_empty() {
@@ -17,10 +23,20 @@ pub fn report(scores: &str, direct: &str, out: &Path, patch_dirs: &[String], kil
             "Pass --scores and --direct that contain the recorded table.",
         ));
     }
-    let reference = rows.iter().find(|row| row.source == "union" && row.holdout.is_some()).cloned();
-    let directs: Vec<Row> = rows.iter().filter(|row| row.source == "direct").cloned().collect();
+    let reference = rows
+        .iter()
+        .find(|row| row.source == "union" && row.holdout.is_some())
+        .cloned();
+    let directs: Vec<Row> = rows
+        .iter()
+        .filter(|row| row.source == "direct")
+        .cloned()
+        .collect();
     let gap_row = weakest(&directs);
-    let missed = gap_row.as_ref().map(|row| row.missed.clone()).unwrap_or_default();
+    let missed = gap_row
+        .as_ref()
+        .map(|row| row.missed.clone())
+        .unwrap_or_default();
     let gaps = resolve_gaps(&missed, patch_dirs);
     let batch2: Vec<Value> = rows
         .iter()
@@ -56,7 +72,10 @@ pub fn report(scores: &str, direct: &str, out: &Path, patch_dirs: &[String], kil
         .with_extra("rows", Value::Array(rows.iter().map(row_value).collect()))
         .with_extra(
             "collapse",
-            Value::object(vec![("batch2", Value::Array(batch2)), ("holdoutBelowReference", Value::Array(below))]),
+            Value::object(vec![
+                ("batch2", Value::Array(batch2)),
+                ("holdoutBelowReference", Value::Array(below)),
+            ]),
         )
         .with_extra("gaps", Value::Array(shown))
         .with_extra("rest", Value::Int(rest as i64))
@@ -75,7 +94,11 @@ pub fn report(scores: &str, direct: &str, out: &Path, patch_dirs: &[String], kil
             .with_extra("recordedKills", Value::Int(total))
             .with_extra("killTests", Value::Int(kills.len() as i64));
         if !kills.is_empty() {
-            envelope.summary = format!("{} Recorded kill counts cover {} tests.", envelope.summary, kills.len());
+            envelope.summary = format!(
+                "{} Recorded kill counts cover {} tests.",
+                envelope.summary,
+                kills.len()
+            );
         }
     }
     fs::create_dir_all(out).map_err(|error| error.to_string())?;
@@ -88,14 +111,19 @@ fn summarize(gap: Option<&Row>, batch2: &[Value], gap_count: usize) -> String {
     let mut parts = Vec::new();
     if let Some(row) = gap {
         if let Some((caught, total)) = row.holdout {
-            let train = row.real.map(|(caught, total)| format!(" Train real is {caught}/{total}.")).unwrap_or_default();
+            let train = row
+                .real
+                .map(|(caught, total)| format!(" Train real is {caught}/{total}."))
+                .unwrap_or_default();
             parts.push(format!("{} holdout is {caught}/{total}.{train}", row.set));
         }
     }
     if !batch2.is_empty() {
         parts.push(format!("Cover collapse on batch 2: {} rows.", batch2.len()));
     }
-    parts.push(format!("{gap_count} gaps. Pruning is advisory and deleted 0 tests."));
+    parts.push(format!(
+        "{gap_count} gaps. Pruning is advisory and deleted 0 tests."
+    ));
     parts.join(" ")
 }
 
@@ -140,7 +168,10 @@ fn empty(source: &'static str) -> Row {
 }
 
 fn parse_union(text: &str) -> Result<Vec<Row>, String> {
-    let lines: Vec<&str> = text.lines().filter(|line| !line.trim().is_empty()).collect();
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
     if lines.is_empty() {
         return Ok(Vec::new());
     }
@@ -155,7 +186,10 @@ fn parse_union(text: &str) -> Result<Vec<Row>, String> {
                 row.set = cell.to_string();
                 row.name = cell.to_string();
             } else if header.0 == "lines" {
-                row.lines = Some(cell.parse::<i64>().map_err(|_| format!("lines is not an integer: {cell}"))?);
+                row.lines = Some(
+                    cell.parse::<i64>()
+                        .map_err(|_| format!("lines is not an integer: {cell}"))?,
+                );
             } else if let Some(total) = header.1 {
                 assign(&mut row, &header.0, parse_caught(cell, total)?)?;
             }
@@ -174,16 +208,24 @@ fn parse_direct(text: &str) -> Result<Vec<Row>, String> {
             continue;
         }
         if let Some(caps) = metric(line) {
-            let row = current.as_mut().ok_or_else(|| format!("metric before a suite: {line}"))?;
+            let row = current
+                .as_mut()
+                .ok_or_else(|| format!("metric before a suite: {line}"))?;
             assign(row, &caps.0, (caps.1, caps.2))?;
             if !caps.3.is_empty() {
-                row.missed.extend(caps.3.split_whitespace().map(str::to_string));
+                row.missed
+                    .extend(caps.3.split_whitespace().map(str::to_string));
             }
             continue;
         }
         let mut row = empty("direct");
         row.name = line.to_string();
-        row.set = line.split('(').next().unwrap_or(line).split_whitespace().collect::<String>();
+        row.set = line
+            .split('(')
+            .next()
+            .unwrap_or(line)
+            .split_whitespace()
+            .collect::<String>();
         if let Some(done) = current.replace(row) {
             rows.push(done);
         }
@@ -195,17 +237,37 @@ fn parse_direct(text: &str) -> Result<Vec<Row>, String> {
 }
 
 fn metric(line: &str) -> Option<(String, i64, i64, String)> {
-    let rest = line.strip_prefix("holdout:")
+    let rest = line
+        .strip_prefix("holdout:")
         .map(|rest| ("holdout", rest))
-        .or_else(|| line.strip_prefix("real (train):").map(|rest| ("real", rest)))
-        .or_else(|| line.strip_prefix("synthetic-1:").map(|rest| ("synthetic1", rest)))
-        .or_else(|| line.strip_prefix("synthetic-2:").map(|rest| ("synthetic2", rest)))?;
+        .or_else(|| {
+            line.strip_prefix("real (train):")
+                .map(|rest| ("real", rest))
+        })
+        .or_else(|| {
+            line.strip_prefix("synthetic-1:")
+                .map(|rest| ("synthetic1", rest))
+        })
+        .or_else(|| {
+            line.strip_prefix("synthetic-2:")
+                .map(|rest| ("synthetic2", rest))
+        })?;
     let body = rest.1.trim();
-    let (nums, missed) = body.split_once("missed").map(|(left, right)| (left.trim(), right.trim().to_string())).unwrap_or((body, String::new()));
-    let nums = nums.trim().trim_end_matches(|ch: char| ch == ')' || ch.is_ascii_whitespace());
+    let (nums, missed) = body
+        .split_once("missed")
+        .map(|(left, right)| (left.trim(), right.trim().to_string()))
+        .unwrap_or((body, String::new()));
+    let nums = nums
+        .trim()
+        .trim_end_matches(|ch: char| ch == ')' || ch.is_ascii_whitespace());
     let (caught, total) = nums.split_once('/')?;
     let caught = caught.split_whitespace().next()?.parse().ok()?;
-    let total = total.split_whitespace().next()?.trim_end_matches(')').parse().ok()?;
+    let total = total
+        .split_whitespace()
+        .next()?
+        .trim_end_matches(')')
+        .parse()
+        .ok()?;
     Some((rest.0.to_string(), caught, total, missed))
 }
 
@@ -219,7 +281,14 @@ fn parse_header(cell: &str) -> (String, Option<i64>) {
             }
         }
     }
-    (if cell.is_empty() { "set".into() } else { cell.to_string() }, None)
+    (
+        if cell.is_empty() {
+            "set".into()
+        } else {
+            cell.to_string()
+        },
+        None,
+    )
 }
 
 fn metric_kind(name: &str) -> String {
@@ -233,7 +302,9 @@ fn metric_kind(name: &str) -> String {
 
 fn parse_caught(cell: &str, total: i64) -> Result<(i64, i64), String> {
     let digits: String = cell.chars().take_while(|ch| ch.is_ascii_digit()).collect();
-    let caught = digits.parse::<i64>().map_err(|_| format!("cannot read a count from \"{cell}\""))?;
+    let caught = digits
+        .parse::<i64>()
+        .map_err(|_| format!("cannot read a count from \"{cell}\""))?;
     Ok((caught, total))
 }
 
@@ -253,7 +324,9 @@ fn weakest(rows: &[Row]) -> Option<Row> {
     let mut best: Option<&Row> = None;
     let mut best_rate = f64::MAX;
     for row in rows {
-        let Some(rate) = rate(row.holdout) else { continue };
+        let Some(rate) = rate(row.holdout) else {
+            continue;
+        };
         if rate < best_rate {
             best = Some(row);
             best_rate = rate;
@@ -270,23 +343,44 @@ fn lower(left: Option<(i64, i64)>, right: Option<(i64, i64)>) -> bool {
 }
 
 fn rate(count: Option<(i64, i64)>) -> Option<f64> {
-    count.and_then(|(caught, total)| if total == 0 { None } else { Some(caught as f64 / total as f64) })
+    count.and_then(|(caught, total)| {
+        if total == 0 {
+            None
+        } else {
+            Some(caught as f64 / total as f64)
+        }
+    })
 }
 
 fn resolve_gaps(ids: &[String], patch_dirs: &[String]) -> Vec<Value> {
     let mut unique = ids.to_vec();
     unique.sort();
     unique.dedup();
-    unique.into_iter().map(|id| locate(&id, patch_dirs)).collect()
+    unique
+        .into_iter()
+        .map(|id| locate(&id, patch_dirs))
+        .collect()
 }
 
 fn locate(id: &str, patch_dirs: &[String]) -> Value {
-    let bare = id.trim_start_matches("ho-").trim_start_matches("h-").trim_start_matches("r-").trim_start_matches("v-");
-    let names = [format!("{id}.patch"), format!("r-{bare}.patch"), format!("h-{bare}.patch"), format!("{bare}.patch"), format!("ho-{bare}.patch")];
+    let bare = id
+        .trim_start_matches("ho-")
+        .trim_start_matches("h-")
+        .trim_start_matches("r-")
+        .trim_start_matches("v-");
+    let names = [
+        format!("{id}.patch"),
+        format!("r-{bare}.patch"),
+        format!("h-{bare}.patch"),
+        format!("{bare}.patch"),
+        format!("ho-{bare}.patch"),
+    ];
     for dir in patch_dirs {
         for name in &names {
             let path = Path::new(dir).join(name);
-            let Ok(raw) = fs::read_to_string(&path) else { continue };
+            let Ok(raw) = fs::read_to_string(&path) else {
+                continue;
+            };
             let (file, line) = first_hunk(&raw);
             return Value::object(vec![
                 ("id", Value::String(id.into())),
@@ -321,7 +415,11 @@ fn first_hunk(raw: &str) -> (Option<String>, Option<i64>) {
         if line.is_none() {
             if let Some(rest) = row.strip_prefix("@@ -") {
                 if let Some(plus) = rest.split_once(" +") {
-                    let digits: String = plus.1.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+                    let digits: String = plus
+                        .1
+                        .chars()
+                        .take_while(|ch| ch.is_ascii_digit())
+                        .collect();
                     line = digits.parse().ok();
                 }
             }
@@ -332,7 +430,10 @@ fn first_hunk(raw: &str) -> (Option<String>, Option<i64>) {
 
 fn count_value(count: Option<(i64, i64)>) -> Value {
     match count {
-        Some((caught, total)) => Value::object(vec![("caught", Value::Int(caught)), ("total", Value::Int(total))]),
+        Some((caught, total)) => Value::object(vec![
+            ("caught", Value::Int(caught)),
+            ("total", Value::Int(total)),
+        ]),
         None => Value::Null,
     }
 }
@@ -347,7 +448,10 @@ fn row_value(row: &Row) -> Value {
         ("real", count_value(row.real)),
         ("synthetic1", count_value(row.synthetic1)),
         ("synthetic2", count_value(row.synthetic2)),
-        ("missed", Value::Array(row.missed.iter().cloned().map(Value::String).collect())),
+        (
+            "missed",
+            Value::Array(row.missed.iter().cloned().map(Value::String).collect()),
+        ),
     ])
 }
 
@@ -360,10 +464,14 @@ pub fn read_kills(path: &Path) -> Result<Vec<(String, i64)>, String> {
     let mut kills = Vec::new();
     for (name, value) in entries {
         let Some(count) = value.as_int() else {
-            return Err(format!("kill count for {name} must be a non-negative integer"));
+            return Err(format!(
+                "kill count for {name} must be a non-negative integer"
+            ));
         };
         if count < 0 {
-            return Err(format!("kill count for {name} must be a non-negative integer"));
+            return Err(format!(
+                "kill count for {name} must be a non-negative integer"
+            ));
         }
         kills.push((name, count));
     }
@@ -379,16 +487,41 @@ mod tests {
         let dir = crate::testdir::TempDir::new("matrix");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("patches")).unwrap();
-        fs::write(dir.join("patches/m1.patch"), "--- a/src/a.py\n+++ b/src/a.py\n@@ -3,1 +3,1 @@\n-a and b\n+a or b\n").unwrap();
+        fs::write(
+            dir.join("patches/m1.patch"),
+            "--- a/src/a.py\n+++ b/src/a.py\n@@ -3,1 +3,1 @@\n-a and b\n+a or b\n",
+        )
+        .unwrap();
         let scores = "set\tholdout (4)\nfull\t3\n";
         let direct = "small suite\nholdout: 1/4 missed m1\n";
-        let envelope = report(scores, direct, &dir.join("out"), &[dir.join("patches").display().to_string()], None).unwrap();
+        let envelope = report(
+            scores,
+            direct,
+            &dir.join("out"),
+            &[dir.join("patches").display().to_string()],
+            None,
+        )
+        .unwrap();
         assert!(envelope.ok, "{}", envelope.summary);
         assert!(envelope.summary.contains("1 gaps"), "{}", envelope.summary);
         assert!(dir.join("out/matrix.json").is_file());
         let kills = vec![("A".into(), 2), ("B".into(), 1)];
-        let counted = report(scores, direct, &dir.join("out2"), &[dir.join("patches").display().to_string()], Some(&kills)).unwrap();
-        assert_eq!(counted.extra.iter().find(|(key, _)| key == "recordedKills").and_then(|(_, value)| value.as_int()), Some(3));
+        let counted = report(
+            scores,
+            direct,
+            &dir.join("out2"),
+            &[dir.join("patches").display().to_string()],
+            Some(&kills),
+        )
+        .unwrap();
+        assert_eq!(
+            counted
+                .extra
+                .iter()
+                .find(|(key, _)| key == "recordedKills")
+                .and_then(|(_, value)| value.as_int()),
+            Some(3)
+        );
         assert!(counted.summary.contains("2 tests"), "{}", counted.summary);
         let _ = fs::remove_dir_all(&dir);
     }

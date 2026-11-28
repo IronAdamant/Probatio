@@ -17,7 +17,11 @@ fn launch(args: &[&str]) -> (i32, String) {
     (code, stdout)
 }
 
-fn output_with_deadline(command: &mut Command, limit: Duration, label: &[&str]) -> std::process::Output {
+fn output_with_deadline(
+    command: &mut Command,
+    limit: Duration,
+    label: &[&str],
+) -> std::process::Output {
     let child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -73,7 +77,10 @@ impl Deadline {
                 kill_tree(pid);
             }
         });
-        Deadline { stop: Some(stop), thread: Some(thread) }
+        Deadline {
+            stop: Some(stop),
+            thread: Some(thread),
+        }
     }
 }
 
@@ -94,7 +101,8 @@ fn json_string(text: &str) -> String {
 
 fn one_envelope(stdout: &str) -> json::Value {
     let value = json::parse(stdout).unwrap_or_else(|error| panic!("{error}\n{stdout}"));
-    let (version, _ok, summary, next, next_call) = json::envelope_fields(&value).expect("five fields");
+    let (version, _ok, summary, next, next_call) =
+        json::envelope_fields(&value).expect("five fields");
     assert_eq!(version, 2);
     assert!(!summary.is_empty());
     assert!(!next.is_empty());
@@ -111,9 +119,15 @@ fn version_flag_reports_the_crate_version() {
     let (code, stdout) = launch(&["--version"]);
     assert_eq!(code, 0);
     let value = one_envelope(&stdout);
-    assert_eq!(value.get("command").and_then(json::Value::as_str), Some("version"));
+    assert_eq!(
+        value.get("command").and_then(json::Value::as_str),
+        Some("version")
+    );
     assert_eq!(value.get("ok").and_then(json::Value::as_bool), Some(true));
-    assert_eq!(value.get("summary").and_then(json::Value::as_str), Some(env!("CARGO_PKG_VERSION")));
+    assert_eq!(
+        value.get("summary").and_then(json::Value::as_str),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
     let (again, second) = launch(&["-V"]);
     assert_eq!(again, 0);
     assert_eq!(second, stdout);
@@ -142,7 +156,10 @@ fn every_command_prints_an_envelope() {
 fn a_windows_path_is_legal_json() {
     let encoded = json_string(r"C:\Users\runner\probatio");
     let value = json::parse(&format!(r#"{{"package":{encoded}}}"#)).unwrap();
-    assert_eq!(value.get("package").and_then(json::Value::as_str), Some(r"C:\Users\runner\probatio"));
+    assert_eq!(
+        value.get("package").and_then(json::Value::as_str),
+        Some(r"C:\Users\runner\probatio")
+    );
 }
 
 #[test]
@@ -163,22 +180,78 @@ fn mcp_lists_tools_and_a_serial_run_starts() {
         &mut stdout,
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}"#,
     );
-    assert_eq!(init.get("result").and_then(|value| value.get("serverInfo")).and_then(|value| value.get("name")).and_then(json::Value::as_str), Some("probatio"));
-    assert_eq!(init.get("result").and_then(|value| value.get("serverInfo")).and_then(|value| value.get("version")).and_then(json::Value::as_str), Some(env!("CARGO_PKG_VERSION")));
-    writeln!(stdin, r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#).unwrap();
+    assert_eq!(
+        init.get("result")
+            .and_then(|value| value.get("serverInfo"))
+            .and_then(|value| value.get("name"))
+            .and_then(json::Value::as_str),
+        Some("probatio")
+    );
+    assert_eq!(
+        init.get("result")
+            .and_then(|value| value.get("serverInfo"))
+            .and_then(|value| value.get("version"))
+            .and_then(json::Value::as_str),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+    )
+    .unwrap();
 
-    let pong = mcp_call(&mut stdin, &mut stdout, r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#);
+    let pong = mcp_call(
+        &mut stdin,
+        &mut stdout,
+        r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
+    );
     assert!(pong.get("result").is_some(), "{pong:?}");
 
-    let listed = mcp_call(&mut stdin, &mut stdout, r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#);
-    let names = listed.get("result").and_then(|value| value.get("tools")).and_then(|value| match value {
-        json::Value::Array(items) => Some(items.iter().filter_map(|item| item.get("name").and_then(json::Value::as_str)).collect::<Vec<_>>()),
-        _ => None,
-    }).unwrap();
-    assert_eq!(names, ["mutate_diff", "mutate_patch", "mutate_generate", "mutate_run", "mutate_tally", "job_status", "cancel_job", "schema", "probatio"]);
+    let listed = mcp_call(
+        &mut stdin,
+        &mut stdout,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
+    );
+    let names = listed
+        .get("result")
+        .and_then(|value| value.get("tools"))
+        .and_then(|value| match value {
+            json::Value::Array(items) => Some(
+                items
+                    .iter()
+                    .filter_map(|item| item.get("name").and_then(json::Value::as_str))
+                    .collect::<Vec<_>>(),
+            ),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        names,
+        [
+            "mutate_diff",
+            "mutate_patch",
+            "mutate_generate",
+            "mutate_run",
+            "mutate_tally",
+            "job_status",
+            "cancel_job",
+            "schema",
+            "probatio"
+        ]
+    );
 
-    let missing = mcp_call(&mut stdin, &mut stdout, r#"{"jsonrpc":"2.0","id":4,"method":"nope"}"#);
-    assert_eq!(missing.get("error").and_then(|value| value.get("code")).and_then(json::Value::as_int), Some(-32601));
+    let missing = mcp_call(
+        &mut stdin,
+        &mut stdout,
+        r#"{"jsonrpc":"2.0","id":4,"method":"nope"}"#,
+    );
+    assert_eq!(
+        missing
+            .get("error")
+            .and_then(|value| value.get("code"))
+            .and_then(json::Value::as_int),
+        Some(-32601)
+    );
 
     let root = common::TempDir::new("mcp");
     let _ = std::fs::remove_dir_all(&root);
@@ -196,9 +269,17 @@ fn mcp_lists_tools_and_a_serial_run_starts() {
         &mut stdout,
         5,
         "mutate_generate",
-        &format!(r#"{{"package":{},"out":{}}}"#, json_string(&root.display().to_string()), json_string(&patches.display().to_string())),
+        &format!(
+            r#"{{"package":{},"out":{}}}"#,
+            json_string(&root.display().to_string()),
+            json_string(&patches.display().to_string())
+        ),
     );
-    assert_eq!(generate.get("ok").and_then(json::Value::as_bool), Some(true), "{generate:?}");
+    assert_eq!(
+        generate.get("ok").and_then(json::Value::as_bool),
+        Some(true),
+        "{generate:?}"
+    );
 
     let stopped = tool_envelope(
         &mut stdin,
@@ -212,8 +293,19 @@ fn mcp_lists_tools_and_a_serial_run_starts() {
             json_string(&out.display().to_string())
         ),
     );
-    assert_eq!(stopped.get("ok").and_then(json::Value::as_bool), Some(false), "{stopped:?}");
-    assert!(stopped.get("summary").and_then(json::Value::as_str).unwrap_or("").contains("No line map"), "{stopped:?}");
+    assert_eq!(
+        stopped.get("ok").and_then(json::Value::as_bool),
+        Some(false),
+        "{stopped:?}"
+    );
+    assert!(
+        stopped
+            .get("summary")
+            .and_then(json::Value::as_str)
+            .unwrap_or("")
+            .contains("No line map"),
+        "{stopped:?}"
+    );
 
     let started = tool_envelope(
         &mut stdin,
@@ -227,10 +319,22 @@ fn mcp_lists_tools_and_a_serial_run_starts() {
             json_string(&out.display().to_string())
         ),
     );
-    assert_eq!(started.get("ok").and_then(json::Value::as_bool), Some(true), "{started:?}");
-    assert!(std::fs::read_to_string(out.join("lines.json")).unwrap().contains("lines"));
+    assert_eq!(
+        started.get("ok").and_then(json::Value::as_bool),
+        Some(true),
+        "{started:?}"
+    );
+    assert!(std::fs::read_to_string(out.join("lines.json"))
+        .unwrap()
+        .contains("lines"));
     assert_eq!(std::fs::read_dir(out.join("results")).unwrap().count(), 31);
-    assert!(started.get("nextCall").and_then(|call| call.get("argv")).is_some(), "{started:?}");
+    assert!(
+        started
+            .get("nextCall")
+            .and_then(|call| call.get("argv"))
+            .is_some(),
+        "{started:?}"
+    );
 
     drop(stdin);
     let _ = child.wait();
@@ -238,18 +342,37 @@ fn mcp_lists_tools_and_a_serial_run_starts() {
 }
 
 fn assert_named_suite(value: &json::Value, command: &str) {
-    assert_eq!(value.get("schemaVersion").and_then(json::Value::as_int), Some(2));
-    assert_eq!(value.get("suiteCommand").and_then(json::Value::as_str), Some(command));
+    assert_eq!(
+        value.get("schemaVersion").and_then(json::Value::as_int),
+        Some(2)
+    );
+    assert_eq!(
+        value.get("suiteCommand").and_then(json::Value::as_str),
+        Some(command)
+    );
     // `next` is prose, so a home path in it reads `~`. `suiteCommand` above stays runnable.
-    let next = value.get("next").and_then(json::Value::as_str).unwrap_or("");
+    let next = value
+        .get("next")
+        .and_then(json::Value::as_str)
+        .unwrap_or("");
     let shown = probatio::envelope::scrub(command, &probatio::envelope::home_dir());
     assert!(next.contains(&shown), "{next}");
 }
 
 fn assert_refused_without_kills(value: &json::Value) {
-    assert_eq!(value.get("ok").and_then(json::Value::as_bool), Some(false), "{value:?}");
-    let summary = value.get("summary").and_then(json::Value::as_str).unwrap_or("");
-    let next = value.get("next").and_then(json::Value::as_str).unwrap_or("");
+    assert_eq!(
+        value.get("ok").and_then(json::Value::as_bool),
+        Some(false),
+        "{value:?}"
+    );
+    let summary = value
+        .get("summary")
+        .and_then(json::Value::as_str)
+        .unwrap_or("");
+    let next = value
+        .get("next")
+        .and_then(json::Value::as_str)
+        .unwrap_or("");
     assert!(!summary.contains("killed"), "{summary}");
     assert!(!next.contains("killed"), "{next}");
     assert!(value.get("counts").is_none(), "{value:?}");
@@ -258,7 +381,9 @@ fn assert_refused_without_kills(value: &json::Value) {
 }
 
 fn result_count(out: &std::path::Path) -> usize {
-    std::fs::read_dir(out.join("results")).map(|entries| entries.count()).unwrap_or(0)
+    std::fs::read_dir(out.join("results"))
+        .map(|entries| entries.count())
+        .unwrap_or(0)
 }
 
 fn java_package(name: &str, ands: usize) -> common::TempDir {
@@ -273,15 +398,29 @@ fn java_package(name: &str, ands: usize) -> common::TempDir {
     std::fs::write(root.join("src/A.java"), body).unwrap();
     let patches = root.join("patches").display().to_string();
     let package = root.display().to_string();
-    let (_code, stdout) = launch(&["mutate", "generate", "--package", &package, "--out", &patches]);
+    let (_code, stdout) = launch(&[
+        "mutate",
+        "generate",
+        "--package",
+        &package,
+        "--out",
+        &patches,
+    ]);
     let generated = one_envelope(&stdout);
-    assert_eq!(generated.get("ok").and_then(json::Value::as_bool), Some(true), "{stdout}");
+    assert_eq!(
+        generated.get("ok").and_then(json::Value::as_bool),
+        Some(true),
+        "{stdout}"
+    );
     root
 }
 
 fn argv_strings(value: &json::Value) -> Vec<String> {
     match value.get("nextCall").and_then(|call| call.get("argv")) {
-        Some(json::Value::Array(items)) => items.iter().map(|item| item.as_str().unwrap_or("").to_string()).collect(),
+        Some(json::Value::Array(items)) => items
+            .iter()
+            .map(|item| item.as_str().unwrap_or("").to_string())
+            .collect(),
         other => panic!("missing nextCall argv: {other:?} in {value:?}"),
     }
 }
@@ -311,7 +450,11 @@ fn shipped_run_names_the_suite_on_refusals() {
     );
     assert_refused_without_kills(&red);
     assert_named_suite(&red, "echo fail; exit 1");
-    assert!(red.get("summary").and_then(json::Value::as_str).unwrap_or("").contains("already failing"));
+    assert!(red
+        .get("summary")
+        .and_then(json::Value::as_str)
+        .unwrap_or("")
+        .contains("already failing"));
 
     let missing_report = one_envelope(
         &launch(&[
@@ -352,7 +495,11 @@ fn shipped_run_names_the_suite_on_refusals() {
     );
     assert_refused_without_kills(&timed_out);
     assert_named_suite(&timed_out, "sleep 30");
-    assert!(timed_out.get("summary").and_then(json::Value::as_str).unwrap_or("").contains("timed out"));
+    assert!(timed_out
+        .get("summary")
+        .and_then(json::Value::as_str)
+        .unwrap_or("")
+        .contains("timed out"));
 
     let missing_tool = one_envelope(
         &launch(&[
@@ -378,7 +525,11 @@ fn shipped_run_names_the_suite_on_refusals() {
     std::fs::create_dir_all(&discovered).unwrap();
     std::fs::write(discovered.join("package.json"), "{}\n").unwrap();
     std::fs::create_dir_all(discovered.join("patches")).unwrap();
-    std::fs::write(discovered.join("patches/mutants.json"), "{\"mutants\":[]}\n").unwrap();
+    std::fs::write(
+        discovered.join("patches/mutants.json"),
+        "{\"mutants\":[]}\n",
+    )
+    .unwrap();
     let found = one_envelope(
         &launch(&[
             "mutate",
@@ -425,7 +576,11 @@ fn shipped_run_reads_probatio_json_and_the_flag_wins() {
         ])
         .1,
     );
-    assert_eq!(from_file.get("ok").and_then(json::Value::as_bool), Some(true), "{from_file:?}");
+    assert_eq!(
+        from_file.get("ok").and_then(json::Value::as_bool),
+        Some(true),
+        "{from_file:?}"
+    );
     assert_named_suite(&from_file, "echo from-file");
     assert_eq!(result_count(&root.join("file")), 1);
 
@@ -448,7 +603,11 @@ fn shipped_run_reads_probatio_json_and_the_flag_wins() {
     );
     assert_refused_without_kills(&from_flag);
     assert_named_suite(&from_flag, "echo from-flag; exit 1");
-    assert!(from_flag.get("summary").and_then(json::Value::as_str).unwrap_or("").contains("already failing"));
+    assert!(from_flag
+        .get("summary")
+        .and_then(json::Value::as_str)
+        .unwrap_or("")
+        .contains("already failing"));
 
     std::fs::write(root.join(".probatio.json"), "{\n").unwrap();
     let invalid = one_envelope(
@@ -468,8 +627,14 @@ fn shipped_run_reads_probatio_json_and_the_flag_wins() {
     );
     assert_refused_without_kills(&invalid);
     assert!(invalid.get("suiteCommand").is_none(), "{invalid:?}");
-    let summary = invalid.get("summary").and_then(json::Value::as_str).unwrap_or("");
-    let next = invalid.get("next").and_then(json::Value::as_str).unwrap_or("");
+    let summary = invalid
+        .get("summary")
+        .and_then(json::Value::as_str)
+        .unwrap_or("");
+    let next = invalid
+        .get("next")
+        .and_then(json::Value::as_str)
+        .unwrap_or("");
     assert!(summary.contains("not valid JSON"), "{summary}");
     assert!(next.contains("Discovery was not used"), "{next}");
     assert!(!summary.contains("node --test"), "{summary}");
@@ -508,10 +673,22 @@ fn shipped_run_chunks_a_mapped_batch_and_confirm_count() {
     );
     assert_refused_without_kills(&unmapped);
     assert_named_suite(&unmapped, "echo ok");
-    let unmapped_summary = unmapped.get("summary").and_then(json::Value::as_str).unwrap_or("");
-    assert!(unmapped_summary.contains("No line map"), "{unmapped_summary}");
+    let unmapped_summary = unmapped
+        .get("summary")
+        .and_then(json::Value::as_str)
+        .unwrap_or("");
+    assert!(
+        unmapped_summary.contains("No line map"),
+        "{unmapped_summary}"
+    );
     assert!(unmapped_summary.contains("31"), "{unmapped_summary}");
-    assert_eq!(std::fs::read_to_string(unmapped_out.join("not-started.txt")).unwrap().lines().count(), 31);
+    assert_eq!(
+        std::fs::read_to_string(unmapped_out.join("not-started.txt"))
+            .unwrap()
+            .lines()
+            .count(),
+        31
+    );
     assert_eq!(result_count(&unmapped_out), 0);
 
     let out = root.join("out");
@@ -535,14 +712,23 @@ fn shipped_run_chunks_a_mapped_batch_and_confirm_count() {
         ])
         .1,
     );
-    assert_eq!(first.get("ok").and_then(json::Value::as_bool), Some(true), "{first:?}");
+    assert_eq!(
+        first.get("ok").and_then(json::Value::as_bool),
+        Some(true),
+        "{first:?}"
+    );
     assert_named_suite(&first, "echo ok");
     assert_eq!(result_count(&out), 31);
-    let first_next = first.get("next").and_then(json::Value::as_str).unwrap_or("");
+    let first_next = first
+        .get("next")
+        .and_then(json::Value::as_str)
+        .unwrap_or("");
     assert!(first_next.contains("did not choose tests"), "{first_next}");
     assert!(first_next.contains("tally"), "{first_next}");
     let argv = argv_strings(&first);
-    assert!(argv.windows(2).any(|pair| pair[0] == "tally" || pair[0] == "--out"));
+    assert!(argv
+        .windows(2)
+        .any(|pair| pair[0] == "tally" || pair[0] == "--out"));
     assert!(!out.join("not-started.txt").exists());
 
     let wrong_out = root.join("wrong");
@@ -569,7 +755,14 @@ fn shipped_run_chunks_a_mapped_batch_and_confirm_count() {
     );
     assert_refused_without_kills(&wrong);
     assert_named_suite(&wrong, "echo ok");
-    assert!(wrong.get("next").and_then(json::Value::as_str).unwrap_or("").contains("31"), "{wrong:?}");
+    assert!(
+        wrong
+            .get("next")
+            .and_then(json::Value::as_str)
+            .unwrap_or("")
+            .contains("31"),
+        "{wrong:?}"
+    );
     assert_eq!(result_count(&wrong_out), 0);
 
     let all_out = root.join("all");
@@ -594,9 +787,16 @@ fn shipped_run_chunks_a_mapped_batch_and_confirm_count() {
         ])
         .1,
     );
-    assert_eq!(all.get("ok").and_then(json::Value::as_bool), Some(true), "{all:?}");
+    assert_eq!(
+        all.get("ok").and_then(json::Value::as_bool),
+        Some(true),
+        "{all:?}"
+    );
     let tally = all.get("nextCall").and_then(|call| call.get("argv"));
-    assert!(matches!(tally, Some(json::Value::Array(items)) if items.iter().any(|item| item.as_str() == Some("tally"))), "{all:?}");
+    assert!(
+        matches!(tally, Some(json::Value::Array(items)) if items.iter().any(|item| item.as_str() == Some("tally"))),
+        "{all:?}"
+    );
     assert_eq!(result_count(&all_out), 31);
 
     let _ = std::fs::remove_dir_all(&root);
@@ -611,7 +811,10 @@ fn shipped_run_substitutes_test_tokens() {
     std::fs::write(&tests, "Foo\nBar\n").unwrap();
     let tests_arg = tests.display().to_string();
     let log = root.join("ran.log");
-    let command = format!("printf '%s\\n' {{tests}} >> '{}'; printf '%s\\n' {{tests}}", log.display());
+    let command = format!(
+        "printf '%s\\n' {{tests}} >> '{}'; printf '%s\\n' {{tests}}",
+        log.display()
+    );
     let out = root.join("out");
     std::fs::write(root.join("map-names.txt"), "OnlyFromMap\n").unwrap();
     let spaced = one_envelope(
@@ -635,17 +838,27 @@ fn shipped_run_substitutes_test_tokens() {
         ])
         .1,
     );
-    assert_eq!(spaced.get("ok").and_then(json::Value::as_bool), Some(true), "{spaced:?}");
+    assert_eq!(
+        spaced.get("ok").and_then(json::Value::as_bool),
+        Some(true),
+        "{spaced:?}"
+    );
     assert_named_suite(&spaced, &command);
     let ran = std::fs::read_to_string(&log).unwrap();
     assert!(ran.contains("Foo"), "{ran}");
     assert!(ran.contains("Bar"), "{ran}");
     assert!(!ran.contains("OnlyFromMap"), "{ran}");
-    let next = spaced.get("next").and_then(json::Value::as_str).unwrap_or("");
+    let next = spaced
+        .get("next")
+        .and_then(json::Value::as_str)
+        .unwrap_or("");
     assert!(!next.contains("ran whole"), "{next}");
 
     let comma_log = root.join("comma.log");
-    let comma = format!("printf '%s\\n' {{tests,}} >> '{}'; echo reported", comma_log.display());
+    let comma = format!(
+        "printf '%s\\n' {{tests,}} >> '{}'; echo reported",
+        comma_log.display()
+    );
     let comma_value = one_envelope(
         &launch(&[
             "mutate",
@@ -665,8 +878,14 @@ fn shipped_run_substitutes_test_tokens() {
         ])
         .1,
     );
-    assert_eq!(comma_value.get("ok").and_then(json::Value::as_bool), Some(true), "{comma_value:?}");
-    assert!(std::fs::read_to_string(&comma_log).unwrap().contains("Foo,Bar"));
+    assert_eq!(
+        comma_value.get("ok").and_then(json::Value::as_bool),
+        Some(true),
+        "{comma_value:?}"
+    );
+    assert!(std::fs::read_to_string(&comma_log)
+        .unwrap()
+        .contains("Foo,Bar"));
 
     let whole = one_envelope(
         &launch(&[
@@ -689,8 +908,15 @@ fn shipped_run_substitutes_test_tokens() {
         ])
         .1,
     );
-    assert_eq!(whole.get("ok").and_then(json::Value::as_bool), Some(true), "{whole:?}");
-    let whole_next = whole.get("next").and_then(json::Value::as_str).unwrap_or("");
+    assert_eq!(
+        whole.get("ok").and_then(json::Value::as_bool),
+        Some(true),
+        "{whole:?}"
+    );
+    let whole_next = whole
+        .get("next")
+        .and_then(json::Value::as_str)
+        .unwrap_or("");
     assert!(whole_next.contains("The suite ran whole."), "{whole_next}");
     assert!(!whole_next.contains("Workers stay at 1."), "{whole_next}");
 
@@ -718,9 +944,18 @@ fn shipped_run_substitutes_test_tokens() {
     );
     assert_refused_without_kills(&bad);
     assert_named_suite(&bad, &command);
-    assert!(bad.get("summary").and_then(json::Value::as_str).unwrap_or("").contains("a'b"), "{bad:?}");
+    assert!(
+        bad.get("summary")
+            .and_then(json::Value::as_str)
+            .unwrap_or("")
+            .contains("a'b"),
+        "{bad:?}"
+    );
     assert_eq!(result_count(&bad_out), 0);
-    assert_eq!(std::fs::read_to_string(&log).unwrap_or_default(), before_bad);
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap_or_default(),
+        before_bad
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -750,9 +985,17 @@ fn shipped_run_discovers_scripts_test_and_refuses_invalid_package_json() {
         ])
         .1,
     );
-    assert_eq!(from_script.get("ok").and_then(json::Value::as_bool), Some(true), "{from_script:?}");
+    assert_eq!(
+        from_script.get("ok").and_then(json::Value::as_bool),
+        Some(true),
+        "{from_script:?}"
+    );
     assert_named_suite(&from_script, "echo from-script");
-    assert!(!from_script.get("summary").and_then(json::Value::as_str).unwrap_or("").contains("node --test"));
+    assert!(!from_script
+        .get("summary")
+        .and_then(json::Value::as_str)
+        .unwrap_or("")
+        .contains("node --test"));
 
     let plain = root.join("plain");
     std::fs::create_dir_all(plain.join("patches")).unwrap();
@@ -773,7 +1016,10 @@ fn shipped_run_discovers_scripts_test_and_refuses_invalid_package_json() {
     );
     assert_named_suite(&plain_value, "node --test");
 
-    for body in ["{\"scripts\":{\"test\":\"\"}}\n", "{\"scripts\":{\"test\":1}}\n"] {
+    for body in [
+        "{\"scripts\":{\"test\":\"\"}}\n",
+        "{\"scripts\":{\"test\":1}}\n",
+    ] {
         let empty = root.join(format!("empty-{}", body.len()));
         std::fs::create_dir_all(empty.join("patches")).unwrap();
         std::fs::write(empty.join("package.json"), body).unwrap();
@@ -812,11 +1058,20 @@ fn shipped_run_discovers_scripts_test_and_refuses_invalid_package_json() {
     );
     assert_refused_without_kills(&invalid);
     assert!(invalid.get("suiteCommand").is_none(), "{invalid:?}");
-    let summary = invalid.get("summary").and_then(json::Value::as_str).unwrap_or("");
-    let next = invalid.get("next").and_then(json::Value::as_str).unwrap_or("");
+    let summary = invalid
+        .get("summary")
+        .and_then(json::Value::as_str)
+        .unwrap_or("");
+    let next = invalid
+        .get("next")
+        .and_then(json::Value::as_str)
+        .unwrap_or("");
     assert!(summary.contains("package.json"), "{summary}");
     assert!(next.contains("Discovery was not used"), "{next}");
-    assert!(!summary.contains("node --test") && !next.contains("node --test"), "{invalid:?}");
+    assert!(
+        !summary.contains("node --test") && !next.contains("node --test"),
+        "{invalid:?}"
+    );
 
     let from_flag = one_envelope(
         &launch(&[
@@ -835,10 +1090,18 @@ fn shipped_run_discovers_scripts_test_and_refuses_invalid_package_json() {
         ])
         .1,
     );
-    assert_eq!(from_flag.get("ok").and_then(json::Value::as_bool), Some(true), "{from_flag:?}");
+    assert_eq!(
+        from_flag.get("ok").and_then(json::Value::as_bool),
+        Some(true),
+        "{from_flag:?}"
+    );
     assert_named_suite(&from_flag, "echo from-flag");
 
-    std::fs::write(root.join(".probatio.json"), "{\"suiteCommand\":\"echo from-file\"}\n").unwrap();
+    std::fs::write(
+        root.join(".probatio.json"),
+        "{\"suiteCommand\":\"echo from-file\"}\n",
+    )
+    .unwrap();
     let from_file = one_envelope(
         &launch(&[
             "mutate",
@@ -854,7 +1117,11 @@ fn shipped_run_discovers_scripts_test_and_refuses_invalid_package_json() {
         ])
         .1,
     );
-    assert_eq!(from_file.get("ok").and_then(json::Value::as_bool), Some(true), "{from_file:?}");
+    assert_eq!(
+        from_file.get("ok").and_then(json::Value::as_bool),
+        Some(true),
+        "{from_file:?}"
+    );
     assert_named_suite(&from_file, "echo from-file");
 
     let _ = std::fs::remove_dir_all(&root);
@@ -877,7 +1144,11 @@ fn shipped_run_uses_node_bin_from_scripts_test() {
     use std::os::unix::fs::PermissionsExt;
     permissions.set_mode(0o755);
     std::fs::set_permissions(&tool, permissions).unwrap();
-    std::fs::write(root.join("package.json"), "{\"scripts\":{\"test\":\"probatio-local-ok\"}}\n").unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        "{\"scripts\":{\"test\":\"probatio-local-ok\"}}\n",
+    )
+    .unwrap();
 
     let out = root.join("out");
     let value = one_envelope(
@@ -895,19 +1166,44 @@ fn shipped_run_uses_node_bin_from_scripts_test() {
         ])
         .1,
     );
-    assert_eq!(value.get("ok").and_then(json::Value::as_bool), Some(true), "{value:?}");
+    assert_eq!(
+        value.get("ok").and_then(json::Value::as_bool),
+        Some(true),
+        "{value:?}"
+    );
     assert_named_suite(&value, "probatio-local-ok");
     let baseline = std::fs::read_to_string(out.join("baseline.json")).unwrap();
     assert!(baseline.contains("\"green\""), "{baseline}");
     assert!(baseline.contains("probatio-local-ok"), "{baseline}");
     let lines = marker_lines(&marker);
-    assert!(lines.iter().any(|line| line.contains("probatio-test-cli-nodebin-")), "{lines:?}");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("probatio-test-cli-nodebin-")),
+        "{lines:?}"
+    );
     // A mutant ran in its slot's tree in the mutant cache.
-    assert!(lines.iter().any(|line| line.contains("probatio-test-cache") && line.ends_with("/t")), "{lines:?}");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("probatio-test-cache") && line.ends_with("/t")),
+        "{lines:?}"
+    );
     assert_survived_mutants(&out);
-    assert_eq!(value.get("counts").and_then(|counts| counts.get("killed")).and_then(json::Value::as_int), Some(0), "{value:?}");
+    assert_eq!(
+        value
+            .get("counts")
+            .and_then(|counts| counts.get("killed"))
+            .and_then(json::Value::as_int),
+        Some(0),
+        "{value:?}"
+    );
 
-    std::fs::write(root.join("package.json"), "{\"scripts\":{\"test\":\"probatio-not-installed\"}}\n").unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        "{\"scripts\":{\"test\":\"probatio-not-installed\"}}\n",
+    )
+    .unwrap();
     let missing_out = root.join("missing");
     let missing = one_envelope(
         &launch(&[
@@ -926,11 +1222,17 @@ fn shipped_run_uses_node_bin_from_scripts_test() {
     );
     assert_refused_without_kills(&missing);
     assert_named_suite(&missing, "probatio-not-installed");
-    let summary = missing.get("summary").and_then(json::Value::as_str).unwrap_or("");
+    let summary = missing
+        .get("summary")
+        .and_then(json::Value::as_str)
+        .unwrap_or("");
     assert!(summary.contains("suite tool is missing"), "{summary}");
     assert!(!summary.contains("already failing"), "{summary}");
     let missing_baseline = std::fs::read_to_string(missing_out.join("baseline.json")).unwrap();
-    assert!(missing_baseline.contains("missing-tool"), "{missing_baseline}");
+    assert!(
+        missing_baseline.contains("missing-tool"),
+        "{missing_baseline}"
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -953,7 +1255,11 @@ fn shipped_run_uses_node_bin_from_a_git_worktree() {
     use std::os::unix::fs::PermissionsExt;
     permissions.set_mode(0o755);
     std::fs::set_permissions(&tool, permissions).unwrap();
-    std::fs::write(root.join("package.json"), "{\"scripts\":{\"test\":\"probatio-local-ok\"}}\n").unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        "{\"scripts\":{\"test\":\"probatio-local-ok\"}}\n",
+    )
+    .unwrap();
 
     let out = root.join("out");
     let value = one_envelope(
@@ -971,14 +1277,35 @@ fn shipped_run_uses_node_bin_from_a_git_worktree() {
         ])
         .1,
     );
-    assert_eq!(value.get("ok").and_then(json::Value::as_bool), Some(true), "{value:?}");
+    assert_eq!(
+        value.get("ok").and_then(json::Value::as_bool),
+        Some(true),
+        "{value:?}"
+    );
     assert_named_suite(&value, "probatio-local-ok");
     let lines = marker_lines(&marker);
-    assert!(lines.iter().any(|line| line.contains("probatio-test-cli-nodegit-")), "{lines:?}");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("probatio-test-cli-nodegit-")),
+        "{lines:?}"
+    );
     // A mutant ran in the slot's worktree in the mutant cache.
-    assert!(lines.iter().any(|line| line.contains("probatio-test-cache") && line.ends_with("/0/t")), "{lines:?}");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("probatio-test-cache") && line.ends_with("/0/t")),
+        "{lines:?}"
+    );
     assert_survived_mutants(&out);
-    assert_eq!(value.get("counts").and_then(|counts| counts.get("killed")).and_then(json::Value::as_int), Some(0), "{value:?}");
+    assert_eq!(
+        value
+            .get("counts")
+            .and_then(|counts| counts.get("killed"))
+            .and_then(json::Value::as_int),
+        Some(0),
+        "{value:?}"
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -999,7 +1326,11 @@ fn assert_survived_mutants(out: &std::path::Path) {
     let mut survived = 0usize;
     for entry in std::fs::read_dir(out.join("results")).unwrap() {
         let body = json::parse(&std::fs::read_to_string(entry.unwrap().path()).unwrap()).unwrap();
-        assert_eq!(body.get("outcome").and_then(json::Value::as_str), Some("survived"), "{body:?}");
+        assert_eq!(
+            body.get("outcome").and_then(json::Value::as_str),
+            Some("survived"),
+            "{body:?}"
+        );
         survived += 1;
     }
     assert!(survived >= 1, "no mutant result in {}", out.display());
@@ -1031,7 +1362,8 @@ fn shipped_run_uses_a_files_map_and_records_the_command() {
     let package = root.display().to_string();
     let patches = root.join("patches").display().to_string();
     let source = std::fs::read_to_string(root.join("src/A.java")).unwrap();
-    let listed = json::parse(&std::fs::read_to_string(root.join("patches/mutants.json")).unwrap()).unwrap();
+    let listed =
+        json::parse(&std::fs::read_to_string(root.join("patches/mutants.json")).unwrap()).unwrap();
     let items = match listed.get("mutants") {
         Some(json::Value::Array(items)) => items.clone(),
         other => panic!("mutants was {other:?}"),
@@ -1039,7 +1371,13 @@ fn shipped_run_uses_a_files_map_and_records_the_command() {
     let mut lines = Vec::new();
     for item in &items {
         let start = item.get("start").and_then(json::Value::as_int).unwrap() as usize;
-        lines.push(source.as_bytes()[..start.min(source.len())].iter().filter(|byte| **byte == b'\n').count() + 1);
+        lines.push(
+            source.as_bytes()[..start.min(source.len())]
+                .iter()
+                .filter(|byte| **byte == b'\n')
+                .count()
+                + 1,
+        );
     }
     let covered = *lines.iter().min().unwrap();
     assert!(lines.iter().any(|line| *line != covered));
@@ -1052,7 +1390,10 @@ fn shipped_run_uses_a_files_map_and_records_the_command() {
     let tests = root.join("tests.txt");
     std::fs::write(&tests, "Bar\n").unwrap();
     let log = root.join("ran.log");
-    let command = format!("printf '%s\\n' {{tests}} >> '{}'; printf '%s\\n' {{tests}}", log.display());
+    let command = format!(
+        "printf '%s\\n' {{tests}} >> '{}'; printf '%s\\n' {{tests}}",
+        log.display()
+    );
     let out = root.join("out");
     let value = one_envelope(
         &launch(&[
@@ -1075,14 +1416,28 @@ fn shipped_run_uses_a_files_map_and_records_the_command() {
         ])
         .1,
     );
-    assert_eq!(value.get("schemaVersion").and_then(json::Value::as_int), Some(2));
-    assert_eq!(value.get("ok").and_then(json::Value::as_bool), Some(true), "{value:?}");
+    assert_eq!(
+        value.get("schemaVersion").and_then(json::Value::as_int),
+        Some(2)
+    );
+    assert_eq!(
+        value.get("ok").and_then(json::Value::as_bool),
+        Some(true),
+        "{value:?}"
+    );
     assert_named_suite(&value, &command);
-    let next = value.get("next").and_then(json::Value::as_str).unwrap_or("");
+    let next = value
+        .get("next")
+        .and_then(json::Value::as_str)
+        .unwrap_or("");
     assert!(next.contains("The line map named tests."), "{next}");
     assert!(!next.contains("did not choose tests"), "{next}");
-    let baseline = json::parse(&std::fs::read_to_string(out.join("baseline.json")).unwrap()).unwrap();
-    assert_eq!(baseline.get("command").and_then(json::Value::as_str), Some(command.as_str()));
+    let baseline =
+        json::parse(&std::fs::read_to_string(out.join("baseline.json")).unwrap()).unwrap();
+    assert_eq!(
+        baseline.get("command").and_then(json::Value::as_str),
+        Some(command.as_str())
+    );
     let mut spawned = 0usize;
     let mut uncovered = 0usize;
     for entry in std::fs::read_dir(out.join("results")).unwrap() {
@@ -1094,7 +1449,10 @@ fn shipped_run_uses_a_files_map_and_records_the_command() {
                 spawned += 1;
             }
             None => {
-                assert_eq!(body.get("outcome").and_then(json::Value::as_str), Some("no coverage"));
+                assert_eq!(
+                    body.get("outcome").and_then(json::Value::as_str),
+                    Some("no coverage")
+                );
                 uncovered += 1;
             }
         }
@@ -1102,8 +1460,17 @@ fn shipped_run_uses_a_files_map_and_records_the_command() {
     assert!(spawned >= 1, "{value:?}");
     assert!(uncovered >= 1, "{value:?}");
     // The baseline, one unmutated run in the mutant tree, and each spawned mutant.
-    assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), spawned + 2);
-    assert_eq!(value.get("counts").and_then(|counts| counts.get("killed")).and_then(json::Value::as_int), Some(0));
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap().lines().count(),
+        spawned + 2
+    );
+    assert_eq!(
+        value
+            .get("counts")
+            .and_then(|counts| counts.get("killed"))
+            .and_then(json::Value::as_int),
+        Some(0)
+    );
 
     let stopped_out = root.join("stopped");
     let stopped = one_envelope(
@@ -1126,7 +1493,14 @@ fn shipped_run_uses_a_files_map_and_records_the_command() {
         .1,
     );
     assert_refused_without_kills(&stopped);
-    assert!(stopped.get("next").and_then(json::Value::as_str).unwrap_or("").contains("{tests}"), "{stopped:?}");
+    assert!(
+        stopped
+            .get("next")
+            .and_then(json::Value::as_str)
+            .unwrap_or("")
+            .contains("{tests}"),
+        "{stopped:?}"
+    );
     assert_eq!(result_count(&stopped_out), 0);
 
     let bad_map = root.join("bad-map.json");
@@ -1157,7 +1531,13 @@ fn shipped_run_uses_a_files_map_and_records_the_command() {
         .1,
     );
     assert_refused_without_kills(&bad);
-    assert!(bad.get("summary").and_then(json::Value::as_str).unwrap_or("").contains("a'b"), "{bad:?}");
+    assert!(
+        bad.get("summary")
+            .and_then(json::Value::as_str)
+            .unwrap_or("")
+            .contains("a'b"),
+        "{bad:?}"
+    );
     assert_eq!(result_count(&bad_out), 0);
     assert_eq!(std::fs::read_to_string(&log).unwrap(), before);
 
@@ -1180,7 +1560,14 @@ fn shipped_run_uses_a_files_map_and_records_the_command() {
         .1,
     );
     assert_refused_without_kills(&unnamed);
-    assert!(unnamed.get("summary").and_then(json::Value::as_str).unwrap_or("").contains("asks for test names"), "{unnamed:?}");
+    assert!(
+        unnamed
+            .get("summary")
+            .and_then(json::Value::as_str)
+            .unwrap_or("")
+            .contains("asks for test names"),
+        "{unnamed:?}"
+    );
     assert_eq!(result_count(&unnamed_out), 0);
     assert_eq!(std::fs::read_to_string(&log).unwrap(), before);
 
@@ -1202,9 +1589,16 @@ fn shipped_run_uses_a_files_map_and_records_the_command() {
         ])
         .1,
     );
-    assert_eq!(first.get("ok").and_then(json::Value::as_bool), Some(true), "{first:?}");
+    assert_eq!(
+        first.get("ok").and_then(json::Value::as_bool),
+        Some(true),
+        "{first:?}"
+    );
     let saved = json::parse(&std::fs::read_to_string(same.join("baseline.json")).unwrap()).unwrap();
-    assert_eq!(saved.get("command").and_then(json::Value::as_str), Some("echo ok"));
+    assert_eq!(
+        saved.get("command").and_then(json::Value::as_str),
+        Some("echo ok")
+    );
     let second = one_envelope(
         &launch(&[
             "mutate",
@@ -1223,9 +1617,19 @@ fn shipped_run_uses_a_files_map_and_records_the_command() {
         .1,
     );
     assert_refused_without_kills(&second);
-    assert!(second.get("summary").and_then(json::Value::as_str).unwrap_or("").contains("already failing"), "{second:?}");
+    assert!(
+        second
+            .get("summary")
+            .and_then(json::Value::as_str)
+            .unwrap_or("")
+            .contains("already failing"),
+        "{second:?}"
+    );
     let saved = json::parse(&std::fs::read_to_string(same.join("baseline.json")).unwrap()).unwrap();
-    assert_eq!(saved.get("command").and_then(json::Value::as_str), Some("echo fail; exit 1"));
+    assert_eq!(
+        saved.get("command").and_then(json::Value::as_str),
+        Some("echo fail; exit 1")
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -1241,11 +1645,19 @@ fn mcp_call(stdin: &mut impl Write, stdout: &mut impl BufRead, line: &str) -> js
     json::parse(response.trim()).unwrap_or_else(|error| panic!("{error}\n{response}"))
 }
 
-fn tool_envelope(stdin: &mut impl Write, stdout: &mut impl BufRead, id: i64, name: &str, arguments: &str) -> json::Value {
+fn tool_envelope(
+    stdin: &mut impl Write,
+    stdout: &mut impl BufRead,
+    id: i64,
+    name: &str,
+    arguments: &str,
+) -> json::Value {
     let response = mcp_call(
         stdin,
         stdout,
-        &format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{name}","arguments":{arguments}}}}}"#),
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{name}","arguments":{arguments}}}}}"#
+        ),
     );
     let text = response
         .get("result")
@@ -1263,9 +1675,21 @@ fn tool_envelope(stdin: &mut impl Write, stdout: &mut impl BufRead, id: i64, nam
 #[test]
 fn mcp_exits_2_on_an_unknown_or_core_group_in_the_env() {
     for (key, value, expected) in [
-        ("PROBATIO_DISABLE", "lokcs", "PROBATIO_DISABLE: unknown group \"lokcs\"; groups: core, diagnostics, cli; tools: "),
-        ("PROBATIO_TOOLS", "mutate", "PROBATIO_TOOLS: unknown group \"mutate\"; groups: "),
-        ("PROBATIO_DISABLE", "core", "PROBATIO_DISABLE: group \"core\" is always on and cannot be disabled"),
+        (
+            "PROBATIO_DISABLE",
+            "lokcs",
+            "PROBATIO_DISABLE: unknown group \"lokcs\"; groups: core, diagnostics, cli; tools: ",
+        ),
+        (
+            "PROBATIO_TOOLS",
+            "mutate",
+            "PROBATIO_TOOLS: unknown group \"mutate\"; groups: ",
+        ),
+        (
+            "PROBATIO_DISABLE",
+            "core",
+            "PROBATIO_DISABLE: group \"core\" is always on and cannot be disabled",
+        ),
     ] {
         let output = probatio_command()
             .arg("mcp")
@@ -1299,22 +1723,48 @@ fn mcp_sends_list_changed_when_agents_md_changes_the_groups() {
     let _deadline = Deadline::arm(child.id(), Duration::from_secs(60));
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
-    let count = |listed: &json::Value| match listed.get("result").and_then(|value| value.get("tools")) {
-        Some(json::Value::Array(items)) => items.len(),
-        other => panic!("{other:?}"),
-    };
-    let first = mcp_call(&mut stdin, &mut stdout, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
+    let count =
+        |listed: &json::Value| match listed.get("result").and_then(|value| value.get("tools")) {
+            Some(json::Value::Array(items)) => items.len(),
+            other => panic!("{other:?}"),
+        };
+    let first = mcp_call(
+        &mut stdin,
+        &mut stdout,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+    );
     assert_eq!(count(&first), 9);
-    std::fs::write(dir.join("AGENTS.md"), "```agent-tools\nprobatio: disable cli, diagnostics\n```\n").unwrap();
-    let notice = mcp_call(&mut stdin, &mut stdout, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#);
-    assert_eq!(notice.get("method").and_then(json::Value::as_str), Some("notifications/tools/list_changed"), "{notice:?}");
+    std::fs::write(
+        dir.join("AGENTS.md"),
+        "```agent-tools\nprobatio: disable cli, diagnostics\n```\n",
+    )
+    .unwrap();
+    let notice = mcp_call(
+        &mut stdin,
+        &mut stdout,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+    );
+    assert_eq!(
+        notice.get("method").and_then(json::Value::as_str),
+        Some("notifications/tools/list_changed"),
+        "{notice:?}"
+    );
     let mut line = String::new();
     stdout.read_line(&mut line).unwrap();
     let second = json::parse(line.trim()).unwrap();
     assert_eq!(count(&second), 7);
-    let refused = mcp_call(&mut stdin, &mut stdout, r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"schema","arguments":{}}}"#);
+    let refused = mcp_call(
+        &mut stdin,
+        &mut stdout,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"schema","arguments":{}}}"#,
+    );
     let text = json::stringify_compact(&refused);
-    assert!(text.contains("is disabled (group \\\"diagnostics\\\") by the probatio: disable line in AGENTS.md"), "{text}");
+    assert!(
+        text.contains(
+            "is disabled (group \\\"diagnostics\\\") by the probatio: disable line in AGENTS.md"
+        ),
+        "{text}"
+    );
     drop(stdin);
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&dir);
@@ -1327,9 +1777,20 @@ fn mcp_stops_a_running_call_when_the_client_leaves() {
     let root = common::TempDir::new("mcp-leave");
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("src")).unwrap();
-    std::fs::write(root.join("src/A.java"), "class A { boolean f(boolean a, boolean b) { return a && b; } }\n").unwrap();
+    std::fs::write(
+        root.join("src/A.java"),
+        "class A { boolean f(boolean a, boolean b) { return a && b; } }\n",
+    )
+    .unwrap();
     let marker = root.join("finished.txt");
-    let (code, generated) = launch(&["mutate", "generate", "--package", &root.display().to_string(), "--out", &root.join("patches").display().to_string()]);
+    let (code, generated) = launch(&[
+        "mutate",
+        "generate",
+        "--package",
+        &root.display().to_string(),
+        "--out",
+        &root.join("patches").display().to_string(),
+    ]);
     assert_eq!(code, 0, "{generated}");
     let mut child = probatio_command()
         .arg("mcp")
@@ -1341,7 +1802,10 @@ fn mcp_stops_a_running_call_when_the_client_leaves() {
         .expect("spawn mcp");
     let _deadline = Deadline::arm(child.id(), Duration::from_secs(60));
     let mut stdin = child.stdin.take().unwrap();
-    let suite = format!("sleep 4; echo done > '{}'", marker.display().to_string().replace('\\', "/"));
+    let suite = format!(
+        "sleep 4; echo done > '{}'",
+        marker.display().to_string().replace('\\', "/")
+    );
     let call = format!(
         r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"mutate_run","arguments":{{"package":{},"patches":{},"out":{},"suiteCommand":{}}}}}}}"#,
         json_string(&root.display().to_string()),
@@ -1356,9 +1820,16 @@ fn mcp_stops_a_running_call_when_the_client_leaves() {
     drop(stdin);
     let status = child.wait().unwrap();
     assert!(status.success(), "{status:?}");
-    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
     thread::sleep(Duration::from_secs(5));
-    assert!(!marker.exists(), "the suite kept running after the server left");
+    assert!(
+        !marker.exists(),
+        "the suite kept running after the server left"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -1369,9 +1840,20 @@ fn mcp_stops_a_running_call_when_only_the_server_is_killed() {
     let root = common::TempDir::new("mcp-killed");
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("src")).unwrap();
-    std::fs::write(root.join("src/A.java"), "class A { boolean f(boolean a, boolean b) { return a && b; } }\n").unwrap();
+    std::fs::write(
+        root.join("src/A.java"),
+        "class A { boolean f(boolean a, boolean b) { return a && b; } }\n",
+    )
+    .unwrap();
     let marker = root.join("finished.txt");
-    let (code, generated) = launch(&["mutate", "generate", "--package", &root.display().to_string(), "--out", &root.join("patches").display().to_string()]);
+    let (code, generated) = launch(&[
+        "mutate",
+        "generate",
+        "--package",
+        &root.display().to_string(),
+        "--out",
+        &root.join("patches").display().to_string(),
+    ]);
     assert_eq!(code, 0, "{generated}");
     let mut child = probatio_command()
         .arg("mcp")
@@ -1383,7 +1865,10 @@ fn mcp_stops_a_running_call_when_only_the_server_is_killed() {
         .expect("spawn mcp");
     let _deadline = Deadline::arm(child.id(), Duration::from_secs(60));
     let mut stdin = child.stdin.take().unwrap();
-    let suite = format!("sleep 4; echo done > '{}'", marker.display().to_string().replace('\\', "/"));
+    let suite = format!(
+        "sleep 4; echo done > '{}'",
+        marker.display().to_string().replace('\\', "/")
+    );
     let call = format!(
         r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"mutate_run","arguments":{{"package":{},"patches":{},"out":{},"suiteCommand":{}}}}}}}"#,
         json_string(&root.display().to_string()),
@@ -1397,14 +1882,26 @@ fn mcp_stops_a_running_call_when_only_the_server_is_killed() {
     child.kill().unwrap();
     let _ = child.wait();
     thread::sleep(Duration::from_secs(5));
-    assert!(!marker.exists(), "the suite kept running after the server was killed");
+    assert!(
+        !marker.exists(),
+        "the suite kept running after the server was killed"
+    );
     drop(stdin);
     let _ = std::fs::remove_dir_all(&root);
 }
 
 fn git_in(dir: &std::path::Path, args: &[&str]) {
-    let output = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
-    assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 /// A checkout with one commit and `src/A.java` added after it, uncommitted: every line of it is
@@ -1426,7 +1923,12 @@ fn repo_with_new_file(name: &str, java: &str) -> common::TempDir {
 
 /// The priority each suite run reports, one line per run.
 fn priority_lines(path: &std::path::Path) -> Vec<String> {
-    std::fs::read_to_string(path).unwrap_or_default().lines().map(|line| line.trim().to_string()).filter(|line| !line.is_empty()).collect()
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect()
 }
 
 /// A large Rust workspace: a run competed with the gate for one machine, so it was never started on the big
@@ -1434,7 +1936,10 @@ fn priority_lines(path: &std::path::Path) -> Vec<String> {
 /// priority: Windows' below-normal class, Unix niceness 10, both inherited by what they start.
 #[test]
 fn low_priority_runs_every_suite_below_normal_priority() {
-    let root = repo_with_new_file("low-priority", "class A { boolean f(int n) { return n > 0; } }\n");
+    let root = repo_with_new_file(
+        "low-priority",
+        "class A { boolean f(int n) { return n > 0; } }\n",
+    );
     let log = |name: &str| root.join(name).display().to_string().replace('\\', "/");
     let probe = |path: &str| {
         if cfg!(windows) {
@@ -1445,9 +1950,24 @@ fn low_priority_runs_every_suite_below_normal_priority() {
             format!("ps -o nice= -p $$ >> '{path}'; echo ok")
         }
     };
-    let low = |line: &str| if cfg!(windows) { line == "BelowNormal" } else { line.parse::<i32>().is_ok_and(|nice| nice >= 10) };
+    let low = |line: &str| {
+        if cfg!(windows) {
+            line == "BelowNormal"
+        } else {
+            line.parse::<i32>().is_ok_and(|nice| nice >= 10)
+        }
+    };
     let package = root.display().to_string();
-    let (code, stdout) = launch(&["mutate", "diff", "--package", &package, "--suite-command", &probe(&log("low.txt")), "--no-confirm", "--low-priority"]);
+    let (code, stdout) = launch(&[
+        "mutate",
+        "diff",
+        "--package",
+        &package,
+        "--suite-command",
+        &probe(&log("low.txt")),
+        "--no-confirm",
+        "--low-priority",
+    ]);
     assert_eq!(code, 0, "{stdout}");
     let lines = priority_lines(&root.join("low.txt"));
     // The baseline, the unmutated run in the tree, and each mutant.
@@ -1456,15 +1976,36 @@ fn low_priority_runs_every_suite_below_normal_priority() {
     // Without the flag a suite runs at the caller's priority. A CI runner may already start
     // jobs below normal, so the caller's own is read first, the same way.
     let own = if cfg!(windows) {
-        Command::new("powershell").args(["-NoProfile", "-Command", "[System.Diagnostics.Process]::GetCurrentProcess().PriorityClass"]).output().unwrap()
+        Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "[System.Diagnostics.Process]::GetCurrentProcess().PriorityClass",
+            ])
+            .output()
+            .unwrap()
     } else {
-        Command::new("sh").args(["-c", "ps -o nice= -p $$"]).output().unwrap()
+        Command::new("sh")
+            .args(["-c", "ps -o nice= -p $$"])
+            .output()
+            .unwrap()
     };
     let own = String::from_utf8_lossy(&own.stdout).trim().to_string();
-    let (code, stdout) = launch(&["mutate", "diff", "--package", &package, "--suite-command", &probe(&log("normal.txt")), "--no-confirm"]);
+    let (code, stdout) = launch(&[
+        "mutate",
+        "diff",
+        "--package",
+        &package,
+        "--suite-command",
+        &probe(&log("normal.txt")),
+        "--no-confirm",
+    ]);
     assert_eq!(code, 0, "{stdout}");
     let normal = priority_lines(&root.join("normal.txt"));
-    assert!(!normal.is_empty() && normal.iter().all(|line| *line == own), "without the flag the suite runs at the caller's priority ({own}): {normal:?}");
+    assert!(
+        !normal.is_empty() && normal.iter().all(|line| *line == own),
+        "without the flag the suite runs at the caller's priority ({own}): {normal:?}"
+    );
     if !low(&own) {
         assert!(normal.iter().all(|line| !low(line)), "{normal:?}");
     }
@@ -1496,9 +2037,21 @@ fn mcp_replies_carry_raw_operator_characters_and_score_a_patch() {
     let mut raw = String::new();
     stdout.read_line(&mut raw).unwrap();
     assert!(raw.contains(r#""status":"completed""#), "{raw}");
-    assert!(raw.contains(r#""original":"&&","replacement":"||""#), "{raw}");
-    assert!(raw.contains(r#""original":">","replacement":">=""#), "{raw}");
-    assert!(!raw.contains("&amp;") && !raw.contains("&gt;") && !raw.contains("\\u003e") && !raw.contains("\\u0026"), "{raw}");
+    assert!(
+        raw.contains(r#""original":"&&","replacement":"||""#),
+        "{raw}"
+    );
+    assert!(
+        raw.contains(r#""original":">","replacement":">=""#),
+        "{raw}"
+    );
+    assert!(
+        !raw.contains("&amp;")
+            && !raw.contains("&gt;")
+            && !raw.contains("\\u003e")
+            && !raw.contains("\\u0026"),
+        "{raw}"
+    );
 
     let undo = "--- a/src/A.java\n+++ b/src/A.java\n@@ -2,2 +2,2 @@\n   boolean f(boolean a, boolean b) { return a && b; }\n-  boolean g(int n) { return n > 0; }\n+  boolean g(int n) { return n >= 0; }\n";
     let arguments = format!(
@@ -1507,10 +2060,26 @@ fn mcp_replies_carry_raw_operator_characters_and_score_a_patch() {
         json_string(undo)
     );
     let patched = tool_envelope(&mut stdin, &mut stdout, 2, "mutate_patch", &arguments);
-    assert_eq!(patched.get("ok").and_then(json::Value::as_bool), Some(true), "{patched:?}");
-    assert_eq!(patched.get("outcome").and_then(json::Value::as_str), Some("killed"), "{patched:?}");
-    assert_eq!(patched.get("suiteCommand").and_then(json::Value::as_str), Some("echo 'g'; grep -q 'n > 0' src/A.java"));
-    assert!(std::fs::read_to_string(root.join("src/A.java")).unwrap().contains("n > 0"), "the package was edited");
+    assert_eq!(
+        patched.get("ok").and_then(json::Value::as_bool),
+        Some(true),
+        "{patched:?}"
+    );
+    assert_eq!(
+        patched.get("outcome").and_then(json::Value::as_str),
+        Some("killed"),
+        "{patched:?}"
+    );
+    assert_eq!(
+        patched.get("suiteCommand").and_then(json::Value::as_str),
+        Some("echo 'g'; grep -q 'n > 0' src/A.java")
+    );
+    assert!(
+        std::fs::read_to_string(root.join("src/A.java"))
+            .unwrap()
+            .contains("n > 0"),
+        "the package was edited"
+    );
     drop(stdin);
     let _ = child.wait();
 }
@@ -1521,31 +2090,66 @@ fn mcp_replies_carry_raw_operator_characters_and_score_a_patch() {
 #[cfg(windows)]
 #[test]
 fn a_cache_folder_too_deep_for_windows_is_refused_by_name() {
-    let root = repo_with_new_file("deep-cache", "class A { boolean f(int n) { return n > 0; } }\n");
+    let root = repo_with_new_file(
+        "deep-cache",
+        "class A { boolean f(int n) { return n > 0; } }\n",
+    );
     let cache = common::TempDir::new("deep");
-    let deep = ["d", "e", "f", "g"].iter().fold(cache.to_path_buf(), |path, part| path.join(part.repeat(50)));
+    let deep = ["d", "e", "f", "g"]
+        .iter()
+        .fold(cache.to_path_buf(), |path, part| path.join(part.repeat(50)));
     let output = output_with_deadline(
-        probatio_command()
-            .env("PROBATIO_CACHE_DIR", &deep)
-            .args(["mutate", "diff", "--package", &root.display().to_string(), "--suite-command", "echo ok", "--no-confirm"]),
+        probatio_command().env("PROBATIO_CACHE_DIR", &deep).args([
+            "mutate",
+            "diff",
+            "--package",
+            &root.display().to_string(),
+            "--suite-command",
+            "echo ok",
+            "--no-confirm",
+        ]),
         Duration::from_secs(90),
         &["mutate", "diff", "deep cache"],
     );
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let value = one_envelope(&stdout);
-    assert_eq!(value.get("ok").and_then(json::Value::as_bool), Some(false), "{stdout}");
-    let summary = value.get("summary").and_then(json::Value::as_str).unwrap_or("");
-    assert!(summary.contains("Windows tools fail at 260") && summary.contains("PROBATIO_CACHE_DIR"), "{summary}");
-    let (code, normal) = launch(&["mutate", "diff", "--package", &root.display().to_string(), "--suite-command", "echo ok", "--no-confirm"]);
+    assert_eq!(
+        value.get("ok").and_then(json::Value::as_bool),
+        Some(false),
+        "{stdout}"
+    );
+    let summary = value
+        .get("summary")
+        .and_then(json::Value::as_str)
+        .unwrap_or("");
+    assert!(
+        summary.contains("Windows tools fail at 260") && summary.contains("PROBATIO_CACHE_DIR"),
+        "{summary}"
+    );
+    let (code, normal) = launch(&[
+        "mutate",
+        "diff",
+        "--package",
+        &root.display().to_string(),
+        "--suite-command",
+        "echo ok",
+        "--no-confirm",
+    ]);
     assert_eq!(code, 0, "{normal}");
     let value = one_envelope(&normal);
-    let length = value.get("longestTreePathLength").and_then(json::Value::as_int).unwrap_or(0);
+    let length = value
+        .get("longestTreePathLength")
+        .and_then(json::Value::as_int)
+        .unwrap_or(0);
     assert!(length > 0 && length < 260, "{normal}");
 }
 
 /// The binary, with its mutant cache in the temp folder instead of the user's cache folder.
 fn probatio_command() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_probatio"));
-    command.env("PROBATIO_CACHE_DIR", std::env::temp_dir().join("probatio-test-cache"));
+    command.env(
+        "PROBATIO_CACHE_DIR",
+        std::env::temp_dir().join("probatio-test-cache"),
+    );
     command
 }

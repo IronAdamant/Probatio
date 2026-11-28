@@ -12,7 +12,8 @@ impl TempDir {
     pub fn new(name: &str) -> TempDir {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("probatio-test-{name}-{}-{n}", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("probatio-test-{name}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         TempDir(path)
     }
@@ -43,7 +44,9 @@ impl Drop for TempDir {
             return;
         }
         // The mutant cache its runs made, in the test cache `probatio_command` points at.
-        let key = std::env::temp_dir().join("probatio-test-cache").join(probatio::slots::key_for(&self.0));
+        let key = std::env::temp_dir()
+            .join("probatio-test-cache")
+            .join(probatio::slots::key_for(&self.0));
         let _ = probatio::slots::remove_dir_robust(&key);
         // A suite process that just exited can hold a handle on Windows for a moment.
         for attempt in 0..6u64 {

@@ -34,7 +34,12 @@ impl Server {
             .expect("spawn mcp");
         let stdin = child.stdin.take().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
-        Server { child, stdin, stdout, next: 1 }
+        Server {
+            child,
+            stdin,
+            stdout,
+            next: 1,
+        }
     }
 
     /// One tools/call, and its `structuredContent` (or the text of a tool error).
@@ -46,7 +51,10 @@ impl Server {
         loop {
             let mut line = String::new();
             self.stdout.read_line(&mut line).unwrap();
-            assert!(!line.trim().is_empty(), "the server closed stdout during {name}");
+            assert!(
+                !line.trim().is_empty(),
+                "the server closed stdout during {name}"
+            );
             let reply = json::parse(line.trim()).unwrap();
             if reply.get("id").and_then(Value::as_int) != Some(id as i64) {
                 continue;
@@ -68,8 +76,17 @@ impl Drop for Server {
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let output = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
-    assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
@@ -80,30 +97,66 @@ fn edited_repo(name: &str) -> common::TempDir {
     std::fs::create_dir_all(dir.join("src")).unwrap();
     git(&dir, &["init", "-q"]);
     git(&dir, &["config", "core.autocrlf", "false"]);
-    std::fs::write(dir.join("src/A.java"), "class A {\n  boolean g(int n) { return n == 0; }\n}\n").unwrap();
+    std::fs::write(
+        dir.join("src/A.java"),
+        "class A {\n  boolean g(int n) { return n == 0; }\n}\n",
+    )
+    .unwrap();
     git(&dir, &["add", "."]);
-    git(&dir, &["-c", "user.email=a@b.c", "-c", "user.name=a", "commit", "-q", "-m", "init"]);
-    std::fs::write(dir.join("src/A.java"), "class A {\n  boolean g(int n) { return n > 0; }\n}\n").unwrap();
+    git(
+        &dir,
+        &[
+            "-c",
+            "user.email=a@b.c",
+            "-c",
+            "user.name=a",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ],
+    );
+    std::fs::write(
+        dir.join("src/A.java"),
+        "class A {\n  boolean g(int n) { return n > 0; }\n}\n",
+    )
+    .unwrap();
     dir
 }
 
 fn text(value: &Value, key: &str) -> String {
-    value.get(key).and_then(Value::as_str).unwrap_or("").to_string()
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
 }
 
 fn is_tree(name: &str) -> bool {
-    name.strip_prefix('t').is_some_and(|rest| rest.bytes().all(|byte| byte.is_ascii_digit()))
+    name.strip_prefix('t')
+        .is_some_and(|rest| rest.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 fn trees_in(cache: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
-    let Ok(keys) = std::fs::read_dir(cache) else { return found };
+    let Ok(keys) = std::fs::read_dir(cache) else {
+        return found;
+    };
     for key in keys.flatten() {
-        let Ok(slots) = std::fs::read_dir(key.path()) else { continue };
+        let Ok(slots) = std::fs::read_dir(key.path()) else {
+            continue;
+        };
         for slot in slots.flatten() {
-            let Ok(entries) = std::fs::read_dir(slot.path()) else { continue };
+            let Ok(entries) = std::fs::read_dir(slot.path()) else {
+                continue;
+            };
             // A slot's tree is `t` (or `t1` to `t7` beside one still held).
-            found.extend(entries.flatten().filter(|entry| is_tree(&entry.file_name().to_string_lossy())).map(|entry| entry.path()));
+            found.extend(
+                entries
+                    .flatten()
+                    .filter(|entry| is_tree(&entry.file_name().to_string_lossy()))
+                    .map(|entry| entry.path()),
+            );
         }
     }
     found
@@ -121,30 +174,66 @@ fn a_slow_diff_answers_with_a_job_and_status_returns_the_summary_after_it_ends()
     );
     let started = Instant::now();
     let first = server.call("mutate_diff", &args);
-    assert!(started.elapsed() < Duration::from_secs(5), "the call held on: {:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the call held on: {:?}",
+        started.elapsed()
+    );
     assert_eq!(text(&first, "status"), "running", "{first:?}");
     let job = text(&first, "job_id");
     assert!(job.starts_with("job-"), "{first:?}");
     assert!(text(&first, "next").contains("job_status"), "{first:?}");
-    let progress = server.call("job_status", &format!(r#"{{"job_id":"{job}","waitSeconds":0}}"#));
+    let progress = server.call(
+        "job_status",
+        &format!(r#"{{"job_id":"{job}","waitSeconds":0}}"#),
+    );
     assert_eq!(text(&progress, "status"), "running");
-    assert!(progress.get("progress").and_then(|p| p.get("phase")).is_some(), "{progress:?}");
+    assert!(
+        progress
+            .get("progress")
+            .and_then(|p| p.get("phase"))
+            .is_some(),
+        "{progress:?}"
+    );
 
-    let done = server.call("job_status", &format!(r#"{{"job_id":"{job}","waitSeconds":120}}"#));
+    let done = server.call(
+        "job_status",
+        &format!(r#"{{"job_id":"{job}","waitSeconds":120}}"#),
+    );
     assert_eq!(text(&done, "status"), "completed", "{done:?}");
     assert_eq!(text(&done, "command"), "mutate.diff");
-    assert!(text(&done, "summary").starts_with("1 changed line in 1 file since HEAD: 1 mutant."), "{done:?}");
-    assert_eq!(done.get("survivors").map(json::stringify_compact).unwrap_or_default().matches("\"line\":2").count(), 1, "{done:?}");
-    let again = server.call("job_status", &format!(r#"{{"job_id":"{job}","waitSeconds":0}}"#));
+    assert!(
+        text(&done, "summary").starts_with("1 changed line in 1 file since HEAD: 1 mutant."),
+        "{done:?}"
+    );
+    assert_eq!(
+        done.get("survivors")
+            .map(json::stringify_compact)
+            .unwrap_or_default()
+            .matches("\"line\":2")
+            .count(),
+        1,
+        "{done:?}"
+    );
+    let again = server.call(
+        "job_status",
+        &format!(r#"{{"job_id":"{job}","waitSeconds":0}}"#),
+    );
     assert_eq!(text(&again, "summary"), text(&done, "summary"));
     drop(server);
 
     // A new server (a restarted session) reads the job's record.
     let mut fresh = Server::start(&repo, &cache);
-    let later = fresh.call("job_status", &format!(r#"{{"job_id":"{job}","waitSeconds":0}}"#));
+    let later = fresh.call(
+        "job_status",
+        &format!(r#"{{"job_id":"{job}","waitSeconds":0}}"#),
+    );
     assert_eq!(text(&later, "summary"), text(&done, "summary"), "{later:?}");
     let unknown = fresh.call("job_status", r#"{"job_id":"job-0","waitSeconds":0}"#);
-    assert!(json::stringify_compact(&unknown).contains("unknown job_id"), "{unknown:?}");
+    assert!(
+        json::stringify_compact(&unknown).contains("unknown job_id"),
+        "{unknown:?}"
+    );
     assert!(trees_in(&cache).is_empty(), "{:?}", trees_in(&cache));
     drop(fresh);
     let _ = std::fs::remove_dir_all(&repo);
@@ -156,7 +245,10 @@ fn a_fast_diff_answers_with_its_result_in_the_same_call() {
     let repo = edited_repo("fast");
     let cache = common::TempDir::new("jobs-cache");
     let mut server = Server::start(&repo, &cache);
-    let args = format!(r#"{{"package":{},"suiteCommand":"echo ok","confirm":false}}"#, json::stringify_compact(&Value::String(repo.display().to_string())));
+    let args = format!(
+        r#"{{"package":{},"suiteCommand":"echo ok","confirm":false}}"#,
+        json::stringify_compact(&Value::String(repo.display().to_string()))
+    );
     let reply = server.call("mutate_diff", &args);
     assert_eq!(text(&reply, "status"), "completed", "{reply:?}");
     assert_eq!(text(&reply, "command"), "mutate.diff");
@@ -188,20 +280,33 @@ fn cancel_job_stops_the_run_and_removes_its_mutant_tree() {
     assert!(job.starts_with("job-"), "{first:?}");
     let started = Instant::now();
     while trees_in(&cache).is_empty() {
-        assert!(started.elapsed() < Duration::from_secs(40), "no mutant tree was made");
+        assert!(
+            started.elapsed() < Duration::from_secs(40),
+            "no mutant tree was made"
+        );
         std::thread::sleep(Duration::from_millis(200));
     }
     std::thread::sleep(Duration::from_millis(1500));
-    let worktrees = git(&repo, &["worktree", "list", "--porcelain"]).matches("worktree ").count();
+    let worktrees = git(&repo, &["worktree", "list", "--porcelain"])
+        .matches("worktree ")
+        .count();
     assert_eq!(worktrees, 2, "the mutant tree is a worktree while it runs");
 
     let cancelled = server.call("cancel_job", &format!(r#"{{"job_id":"{job}"}}"#));
     assert_eq!(text(&cancelled, "status"), "cancelled", "{cancelled:?}");
-    assert!(text(&cancelled, "summary").contains("1 mutant tree removed"), "{cancelled:?}");
+    assert!(
+        text(&cancelled, "summary").contains("1 mutant tree removed"),
+        "{cancelled:?}"
+    );
     assert!(trees_in(&cache).is_empty(), "{:?}", trees_in(&cache));
-    let worktrees = git(&repo, &["worktree", "list", "--porcelain"]).matches("worktree ").count();
+    let worktrees = git(&repo, &["worktree", "list", "--porcelain"])
+        .matches("worktree ")
+        .count();
     assert_eq!(worktrees, 1, "the worktree is still registered");
-    let status = server.call("job_status", &format!(r#"{{"job_id":"{job}","waitSeconds":0}}"#));
+    let status = server.call(
+        "job_status",
+        &format!(r#"{{"job_id":"{job}","waitSeconds":0}}"#),
+    );
     assert_eq!(text(&status, "status"), "cancelled");
     drop(server);
     std::thread::sleep(Duration::from_secs(2));

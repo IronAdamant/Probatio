@@ -12,7 +12,8 @@ impl TempDir {
     pub fn new(name: &str) -> TempDir {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("probatio-test-{name}-{}-{n}", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("probatio-test-{name}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         TempDir(path)
     }
@@ -45,7 +46,9 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         if !std::thread::panicking() {
             // The mutant cache this folder's runs made (its kept target directories) goes too.
-            crate::slots::remove_dir_robust(&crate::slots::cache_root().join(crate::slots::key_for(&self.0)));
+            crate::slots::remove_dir_robust(
+                &crate::slots::cache_root().join(crate::slots::key_for(&self.0)),
+            );
             crate::slots::remove_dir_robust(&self.0);
         }
     }

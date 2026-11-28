@@ -32,7 +32,10 @@ impl Flags {
                 if !seen_flag {
                     positionals.push(token.clone());
                 } else {
-                    values.entry("_".into()).or_default().push(FlagValue::Text(token.clone()));
+                    values
+                        .entry("_".into())
+                        .or_default()
+                        .push(FlagValue::Text(token.clone()));
                 }
                 index += 1;
                 continue;
@@ -40,27 +43,42 @@ impl Flags {
             seen_flag = true;
             let body = &token[2..];
             if let Some((key, value)) = body.split_once('=') {
-                values.entry(key.to_string()).or_default().push(FlagValue::Text(value.to_string()));
+                values
+                    .entry(key.to_string())
+                    .or_default()
+                    .push(FlagValue::Text(value.to_string()));
                 index += 1;
                 continue;
             }
             if let Some(key) = body.strip_prefix("no-") {
                 if !key.is_empty() {
-                    values.entry(key.to_string()).or_default().push(FlagValue::Bool(false));
+                    values
+                        .entry(key.to_string())
+                        .or_default()
+                        .push(FlagValue::Bool(false));
                     index += 1;
                     continue;
                 }
             }
             match args.get(index + 1) {
                 Some(next) if !next.starts_with("--") => {
-                    values.entry(body.to_string()).or_default().push(FlagValue::Text(next.clone()));
+                    values
+                        .entry(body.to_string())
+                        .or_default()
+                        .push(FlagValue::Text(next.clone()));
                     index += 1;
                 }
-                _ => values.entry(body.to_string()).or_default().push(FlagValue::Bool(true)),
+                _ => values
+                    .entry(body.to_string())
+                    .or_default()
+                    .push(FlagValue::Bool(true)),
             }
             index += 1;
         }
-        Flags { values, positionals }
+        Flags {
+            values,
+            positionals,
+        }
     }
 
     pub fn human(&self) -> bool {
@@ -104,7 +122,9 @@ impl Flags {
     }
 
     pub fn need(&self, key: &str) -> Result<&str, String> {
-        self.get(key).filter(|value| !value.is_empty()).ok_or_else(|| format!("missing --{key}"))
+        self.get(key)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| format!("missing --{key}"))
     }
 
     /// Last value, or `default` when the flag was omitted. A present non-integer is an error.
@@ -325,7 +345,12 @@ pub fn command_flags(command: &str) -> Option<&'static [(&'static str, bool)]> {
             ("root", false),
         ]),
         "gap.revert" => Some(&[("state", true), ("id", true)]),
-        "guard.check" => Some(&[("state", true), ("guard", true), ("message", false), ("root", false)]),
+        "guard.check" => Some(&[
+            ("state", true),
+            ("guard", true),
+            ("message", false),
+            ("root", false),
+        ]),
         "findings.add" => Some(&[
             ("state", true),
             ("status", true),
@@ -354,7 +379,12 @@ pub fn command_flags(command: &str) -> Option<&'static [(&'static str, bool)]> {
             ("seed", false),
             ("out", false),
         ]),
-        "queue.seed" => Some(&[("state", true), ("id", false), ("out", false), ("root", false)]),
+        "queue.seed" => Some(&[
+            ("state", true),
+            ("id", false),
+            ("out", false),
+            ("root", false),
+        ]),
         "queue.claim" => Some(&[
             ("state", true),
             ("now", false),
@@ -364,7 +394,12 @@ pub fn command_flags(command: &str) -> Option<&'static [(&'static str, bool)]> {
             ("out", false),
             ("root", false),
         ]),
-        "queue.reap" => Some(&[("state", true), ("now", false), ("out", false), ("root", false)]),
+        "queue.reap" => Some(&[
+            ("state", true),
+            ("now", false),
+            ("out", false),
+            ("root", false),
+        ]),
         "check-kill" => Some(&[
             ("package", true),
             ("patches", true),
@@ -400,7 +435,11 @@ pub fn command_flags(command: &str) -> Option<&'static [(&'static str, bool)]> {
 }
 
 pub fn unknown_summary(names: &[String]) -> String {
-    let named = names.iter().map(|name| format!("--{name}")).collect::<Vec<_>>().join(", ");
+    let named = names
+        .iter()
+        .map(|name| format!("--{name}"))
+        .collect::<Vec<_>>()
+        .join(", ");
     if names.len() == 1 {
         format!("Unknown flag {named}.")
     } else {
@@ -416,9 +455,16 @@ mod tests {
     fn command_flags_match_schema_files() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("schemas");
         let mut paths = Vec::new();
-        for entry in std::fs::read_dir(&dir).unwrap_or_else(|error| panic!("{}: {error}", dir.display())) {
-            let path = entry.unwrap_or_else(|error| panic!("{}: {error}", dir.display())).path();
-            let name = path.file_name().and_then(|item| item.to_str()).unwrap_or("");
+        for entry in
+            std::fs::read_dir(&dir).unwrap_or_else(|error| panic!("{}: {error}", dir.display()))
+        {
+            let path = entry
+                .unwrap_or_else(|error| panic!("{}: {error}", dir.display()))
+                .path();
+            let name = path
+                .file_name()
+                .and_then(|item| item.to_str())
+                .unwrap_or("");
             if name.ends_with(".schema.json") {
                 paths.push(path);
             }
@@ -426,15 +472,19 @@ mod tests {
         paths.sort();
         assert!(!paths.is_empty(), "no schema files in {}", dir.display());
         for path in paths {
-            let text = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-            let value = crate::json::parse(&text).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            let value = crate::json::parse(&text)
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
             let command = value
                 .get("properties")
                 .and_then(|item| item.get("command"))
                 .and_then(|item| item.get("const"))
                 .and_then(|item| item.as_str())
                 .unwrap_or_else(|| panic!("{} has no command const", path.display()));
-            let flags = value.get("flags").unwrap_or_else(|| panic!("{} has no flags key", path.display()));
+            let flags = value
+                .get("flags")
+                .unwrap_or_else(|| panic!("{} has no flags key", path.display()));
             let crate::json::Value::Array(items) = flags else {
                 panic!("{} flags is not an array", path.display());
             };
@@ -444,9 +494,10 @@ mod tests {
                     .get("name")
                     .and_then(|value| value.as_str())
                     .unwrap_or_else(|| panic!("{} flag is missing name", path.display()));
-                let required = item.get("required").and_then(|value| value.as_bool()).unwrap_or_else(|| {
-                    panic!("{command} flag {name} is missing required")
-                });
+                let required = item
+                    .get("required")
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or_else(|| panic!("{command} flag {name} is missing required"));
                 rows.push((name, required));
             }
             let Some(table) = command_flags(command) else {

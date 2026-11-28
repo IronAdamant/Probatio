@@ -58,7 +58,8 @@ const GROUPS: &[&str] = &["core", "diagnostics", "cli"];
 
 const WAIT_HELP: &str = "Seconds to wait for the result (0-600, default 20; about 100 is safe, a client may cut a longer call off). Past that the reply has job_id; the run goes on.";
 const PACKAGE_HELP: &str = "Project directory. Default: the git root of the working directory.";
-const LOW_PRIORITY_HELP: &str = "Run the tests and builds below normal priority, beside other work. Default false.";
+const LOW_PRIORITY_HELP: &str =
+    "Run the tests and builds below normal priority, beside other work. Default false.";
 
 const TOOLS: &[ToolSpec] = &[
     ToolSpec {
@@ -228,7 +229,11 @@ impl Surface {
     /// `PROBATIO_TOOLS` and `PROBATIO_DISABLE` (env), then the `probatio:` lines of the first
     /// `agent-tools` block in `AGENTS.md`. A bad env value is an error. A bad file line is a warning,
     /// and that line is ignored.
-    pub fn resolve(env_tools: Option<&str>, env_disable: Option<&str>, agents_md: Option<&str>) -> Result<Surface, String> {
+    pub fn resolve(
+        env_tools: Option<&str>,
+        env_disable: Option<&str>,
+        agents_md: Option<&str>,
+    ) -> Result<Surface, String> {
         let env_tools = names_of(env_tools);
         let env_disable = names_of(env_disable);
         if let Some(names) = &env_tools {
@@ -261,8 +266,12 @@ impl Surface {
                 )),
             }
         }
-        let tools = env_tools.map(|names| (names, Source::Env)).or(file_tools.map(|names| (names, Source::AgentsMd)));
-        let disable = env_disable.map(|names| (names, Source::Env)).or(file_disable.map(|names| (names, Source::AgentsMd)));
+        let tools = env_tools
+            .map(|names| (names, Source::Env))
+            .or(file_tools.map(|names| (names, Source::AgentsMd)));
+        let disable = env_disable
+            .map(|names| (names, Source::Env))
+            .or(file_disable.map(|names| (names, Source::AgentsMd)));
         let mut surface = Surface::all();
         surface.warnings = warnings;
         if let Some((names, source)) = tools {
@@ -270,7 +279,12 @@ impl Surface {
             if !names.iter().any(|name| name == "all") {
                 surface.enabled = TOOLS
                     .iter()
-                    .filter(|tool| tool.group == CORE || names.iter().any(|name| name == tool.group || name == tool.name))
+                    .filter(|tool| {
+                        tool.group == CORE
+                            || names
+                                .iter()
+                                .any(|name| name == tool.group || name == tool.name)
+                    })
                     .map(|tool| tool.name)
                     .collect();
             }
@@ -295,7 +309,11 @@ impl Surface {
     }
 
     fn disabled_message(&self, tool: &ToolSpec) -> String {
-        if let Some(name) = self.disabled_by.iter().find(|name| *name == tool.name || *name == tool.group) {
+        if let Some(name) = self
+            .disabled_by
+            .iter()
+            .find(|name| *name == tool.name || *name == tool.group)
+        {
             return match self.disable_source {
                 Some(Source::AgentsMd) => format!(
                     "tool \"{}\" is disabled (group \"{}\") by the probatio: disable line in AGENTS.md agent-tools; remove \"{name}\" from it to enable",
@@ -321,10 +339,16 @@ impl Surface {
 
     /// The groups that are on and off, and where to change them. One line.
     pub fn groups_line(&self) -> String {
-        let (on, off): (Vec<&str>, Vec<&str>) = GROUPS
-            .iter()
-            .partition(|group| TOOLS.iter().any(|tool| tool.group == **group && self.is_enabled(tool.name)));
-        let off = if off.is_empty() { "none".to_string() } else { off.join(", ") };
+        let (on, off): (Vec<&str>, Vec<&str>) = GROUPS.iter().partition(|group| {
+            TOOLS
+                .iter()
+                .any(|tool| tool.group == **group && self.is_enabled(tool.name))
+        });
+        let off = if off.is_empty() {
+            "none".to_string()
+        } else {
+            off.join(", ")
+        };
         format!(
             "Tool groups on: {}. Off: {off}. Change them with a \"probatio: disable <groups>\" line in an agent-tools block in AGENTS.md.",
             on.join(", ")
@@ -353,7 +377,11 @@ fn check(names: &[String], disable: bool) -> Result<(), Refusal> {
             return Err(Refusal::Unknown(name.clone()));
         }
         if disable && (name == CORE || spec(name).is_some_and(|tool| tool.group == CORE)) {
-            let what = if name == CORE { "group \"core\"".to_string() } else { format!("tool \"{name}\" (group \"core\")") };
+            let what = if name == CORE {
+                "group \"core\"".to_string()
+            } else {
+                format!("tool \"{name}\" (group \"core\")")
+            };
             return Err(Refusal::Core(what));
         }
     }
@@ -364,13 +392,21 @@ fn env_message(var: &str, refusal: Refusal) -> String {
     match refusal {
         Refusal::Unknown(name) => unknown(var, &name),
         Refusal::Core(what) => {
-            format!("{var}: {what} is always on and cannot be disabled; groups you can disable: {}", optional_groups())
+            format!(
+                "{var}: {what} is always on and cannot be disabled; groups you can disable: {}",
+                optional_groups()
+            )
         }
     }
 }
 
 fn optional_groups() -> String {
-    GROUPS.iter().filter(|group| **group != CORE).copied().collect::<Vec<_>>().join(", ")
+    GROUPS
+        .iter()
+        .filter(|group| **group != CORE)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn names_of(value: Option<&str>) -> Option<Vec<String>> {
@@ -399,14 +435,20 @@ fn agent_tools_lines(markdown: &str) -> Vec<(String, Vec<String>)> {
     for raw in markdown.lines() {
         let trimmed = raw.trim();
         if let Some(open) = &fence {
-            if trimmed.starts_with(open.as_str()) && trimmed.trim_start_matches(open.chars().next().unwrap_or('`')).is_empty() {
+            if trimmed.starts_with(open.as_str())
+                && trimmed
+                    .trim_start_matches(open.chars().next().unwrap_or('`'))
+                    .is_empty()
+            {
                 if inside {
                     break;
                 }
                 fence = None;
             } else if inside {
                 let line = trimmed.split('#').next().unwrap_or("").trim();
-                let Some((tool, rest)) = line.split_once(':') else { continue };
+                let Some((tool, rest)) = line.split_once(':') else {
+                    continue;
+                };
                 if !tool.trim().eq_ignore_ascii_case("probatio") {
                     continue;
                 }
@@ -416,8 +458,15 @@ fn agent_tools_lines(markdown: &str) -> Vec<(String, Vec<String>)> {
             }
             continue;
         }
-        let ticks = trimmed.chars().take_while(|ch| *ch == '`' || *ch == '~').collect::<String>();
-        if ticks.len() >= 3 && ticks.chars().all(|ch| ch == ticks.chars().next().unwrap_or('`')) {
+        let ticks = trimmed
+            .chars()
+            .take_while(|ch| *ch == '`' || *ch == '~')
+            .collect::<String>();
+        if ticks.len() >= 3
+            && ticks
+                .chars()
+                .all(|ch| ch == ticks.chars().next().unwrap_or('`'))
+        {
             inside = trimmed[ticks.len()..].trim() == "agent-tools";
             fence = Some(ticks);
         }
@@ -436,11 +485,25 @@ pub struct Watcher {
 }
 
 impl Watcher {
-    pub fn start(path: std::path::PathBuf, env_tools: Option<String>, env_disable: Option<String>) -> Result<Watcher, String> {
+    pub fn start(
+        path: std::path::PathBuf,
+        env_tools: Option<String>,
+        env_disable: Option<String>,
+    ) -> Result<Watcher, String> {
         let stamp = stamp_of(&path);
         let text = fs::read_to_string(&path).ok();
-        let surface = Surface::resolve(env_tools.as_deref(), env_disable.as_deref(), text.as_deref())?;
-        Ok(Watcher { path, env_tools, env_disable, stamp, surface })
+        let surface = Surface::resolve(
+            env_tools.as_deref(),
+            env_disable.as_deref(),
+            text.as_deref(),
+        )?;
+        Ok(Watcher {
+            path,
+            env_tools,
+            env_disable,
+            stamp,
+            surface,
+        })
     }
 
     pub fn surface(&self) -> &Surface {
@@ -456,7 +519,11 @@ impl Watcher {
         self.stamp = stamp;
         let text = fs::read_to_string(&self.path).ok();
         // The env values were checked at startup, so only the file can change the outcome here.
-        let Ok(surface) = Surface::resolve(self.env_tools.as_deref(), self.env_disable.as_deref(), text.as_deref()) else {
+        let Ok(surface) = Surface::resolve(
+            self.env_tools.as_deref(),
+            self.env_disable.as_deref(),
+            text.as_deref(),
+        ) else {
             return false;
         };
         let changed = surface.enabled != self.surface.enabled;
@@ -475,8 +542,15 @@ fn is_known(name: &str) -> bool {
 }
 
 fn unknown(var: &str, name: &str) -> String {
-    let tools = TOOLS.iter().map(|tool| tool.name).collect::<Vec<_>>().join(", ");
-    format!("{var}: unknown group \"{name}\"; groups: {}; tools: {tools}", GROUPS.join(", "))
+    let tools = TOOLS
+        .iter()
+        .map(|tool| tool.name)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{var}: unknown group \"{name}\"; groups: {}; tools: {tools}",
+        GROUPS.join(", ")
+    )
 }
 
 const LIST_CHANGED: &str = r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#;
@@ -484,7 +558,9 @@ const LIST_CHANGED: &str = r#"{"jsonrpc":"2.0","method":"notifications/tools/lis
 pub fn serve() -> i32 {
     crate::process::contain_descendants();
     let env = |key: &str| std::env::var(key).ok();
-    let path = std::env::current_dir().unwrap_or_default().join("AGENTS.md");
+    let path = std::env::current_dir()
+        .unwrap_or_default()
+        .join("AGENTS.md");
     let mut watcher = match Watcher::start(path, env("PROBATIO_TOOLS"), env("PROBATIO_DISABLE")) {
         Ok(watcher) => watcher,
         Err(message) => {
@@ -503,10 +579,19 @@ pub fn serve() -> i32 {
         if line.trim().is_empty() {
             continue;
         }
-        let Ok(message) = json::parse(&line) else { continue };
-        let method = message.get("method").and_then(Value::as_str).unwrap_or("").to_string();
+        let Ok(message) = json::parse(&line) else {
+            continue;
+        };
+        let method = message
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         if method == "notifications/cancelled" {
-            if let Some(id) = message.get("params").and_then(|params| params.get("requestId")) {
+            if let Some(id) = message
+                .get("params")
+                .and_then(|params| params.get("requestId"))
+            {
                 cancel_waiting(&jobs, &waiting, id);
             }
             continue;
@@ -555,7 +640,10 @@ fn write_line(lock: &Mutex<()>, line: &str) {
 /// `job_id` is stopped with `cancel_job` instead.
 fn cancel_waiting(jobs: &jobs::Table, waiting: &Mutex<HashMap<String, String>>, id: &Value) {
     let Some(key) = id_key(id) else { return };
-    let job = waiting.lock().unwrap_or_else(|poison| poison.into_inner()).remove(&key);
+    let job = waiting
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .remove(&key);
     if let Some(job) = job.and_then(|job| jobs.get(&job)) {
         job.cancel();
     }
@@ -568,7 +656,10 @@ fn tools_call_live(
     waiting: &Mutex<HashMap<String, String>>,
     surface: &Surface,
 ) -> String {
-    let name = params.and_then(|params| params.get("name")).and_then(Value::as_str).unwrap_or("");
+    let name = params
+        .and_then(|params| params.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
     if name == "job_status" || name == "cancel_job" {
         return match job_call(name, params, jobs, surface) {
             Ok(result) => result_line(id, result),
@@ -596,11 +687,19 @@ fn tools_call_live(
     };
     let key = id_key(id);
     if let Some(key) = &key {
-        waiting.lock().unwrap_or_else(|poison| poison.into_inner()).insert(key.clone(), job.id.clone());
+        waiting
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(key.clone(), job.id.clone());
     }
     job.wait(wait);
     if let Some(key) = &key {
-        if waiting.lock().unwrap_or_else(|poison| poison.into_inner()).remove(key).is_none() {
+        if waiting
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(key)
+            .is_none()
+        {
             // The client cancelled this request: it expects no answer.
             return String::new();
         }
@@ -609,7 +708,12 @@ fn tools_call_live(
 }
 
 /// `job_status` and `cancel_job`.
-fn job_call(name: &str, params: Option<&Value>, jobs: &jobs::Table, surface: &Surface) -> Result<Value, String> {
+fn job_call(
+    name: &str,
+    params: Option<&Value>,
+    jobs: &jobs::Table,
+    surface: &Surface,
+) -> Result<Value, String> {
     let tool = spec(name).ok_or_else(|| format!("unknown tool \"{name}\""))?;
     if !surface.is_enabled(name) {
         return Err(surface.disabled_message(tool));
@@ -636,7 +740,11 @@ fn job_call(name: &str, params: Option<&Value>, jobs: &jobs::Table, surface: &Su
             return Ok(result);
         }
         let known = jobs.known();
-        let known = if known.is_empty() { "none".to_string() } else { known.join(", ") };
+        let known = if known.is_empty() {
+            "none".to_string()
+        } else {
+            known.join(", ")
+        };
         return Err(format!("{name}: unknown job_id \"{job_id}\"; jobs this server ran: {known}. A job_id comes from a mutate_diff, mutate_patch, mutate_run, or probatio reply."));
     };
     if name == "cancel_job" {
@@ -649,29 +757,56 @@ fn job_call(name: &str, params: Option<&Value>, jobs: &jobs::Table, surface: &Su
 }
 
 fn wait_of(params: Option<&Value>) -> Option<i64> {
-    params.and_then(|params| params.get("arguments")).and_then(|args| args.get("waitSeconds")).and_then(|value| match value {
-        Value::String(text) => text.trim().parse::<i64>().ok(),
-        other => other.as_int(),
-    })
+    params
+        .and_then(|params| params.get("arguments"))
+        .and_then(|args| args.get("waitSeconds"))
+        .and_then(|value| match value {
+            Value::String(text) => text.trim().parse::<i64>().ok(),
+            other => other.as_int(),
+        })
 }
 
 /// Where a job's progress is read: `--patches` and `--out` of a run, or a diff's out directory.
 fn watch_of(argv: &[String]) -> jobs::Watch {
-    let flag = |name: &str| argv.iter().position(|word| word == name).and_then(|at| argv.get(at + 1)).map(std::path::PathBuf::from);
+    let flag = |name: &str| {
+        argv.iter()
+            .position(|word| word == name)
+            .and_then(|at| argv.get(at + 1))
+            .map(std::path::PathBuf::from)
+    };
     let package = flag("--package");
-    let source = package.as_ref().map(|package| crate::worktree::toplevel(package).unwrap_or_else(|| package.clone()));
-    let diff = argv.first().map(String::as_str) == Some("mutate") && argv.get(1).map(String::as_str) == Some("diff");
-    let run = argv.first().map(String::as_str) == Some("mutate") && matches!(argv.get(1).map(String::as_str), Some("run" | "sealed"));
+    let source = package
+        .as_ref()
+        .map(|package| crate::worktree::toplevel(package).unwrap_or_else(|| package.clone()));
+    let diff = argv.first().map(String::as_str) == Some("mutate")
+        && argv.get(1).map(String::as_str) == Some("diff");
+    let run = argv.first().map(String::as_str) == Some("mutate")
+        && matches!(argv.get(1).map(String::as_str), Some("run" | "sealed"));
     if diff {
         let out = flag("--out");
         // Results of the call before are still there until the command clears them.
         let since = Some(std::time::SystemTime::now());
-        return jobs::Watch { patches: out.as_ref().map(|out| out.join("generate").join("mutants")), out: out.map(|out| out.join("run")), source, since };
+        return jobs::Watch {
+            patches: out.as_ref().map(|out| out.join("generate").join("mutants")),
+            out: out.map(|out| out.join("run")),
+            source,
+            since,
+        };
     }
     if run {
-        return jobs::Watch { patches: flag("--patches"), out: flag("--out"), source, since: None };
+        return jobs::Watch {
+            patches: flag("--patches"),
+            out: flag("--out"),
+            source,
+            since: None,
+        };
     }
-    jobs::Watch { patches: None, out: None, source, since: None }
+    jobs::Watch {
+        patches: None,
+        out: None,
+        source,
+        since: None,
+    }
 }
 
 /// Every method except `tools/call`, which `serve` runs on its own thread.
@@ -685,20 +820,36 @@ pub fn reply_message(message: &Value, surface: &Surface) -> Option<String> {
         "initialize" => initialize(message.get("params"), surface),
         "ping" => Value::object(vec![]),
         "tools/list" => Value::object(vec![("tools", Value::Array(tools(surface)))]),
-        _ => return Some(error_line(Some(id), -32601, &format!("method not found: {method}"))),
+        _ => {
+            return Some(error_line(
+                Some(id),
+                -32601,
+                &format!("method not found: {method}"),
+            ))
+        }
     };
     Some(result_line(&id, result))
 }
 
 fn initialize(params: Option<&Value>, surface: &Surface) -> Value {
-    let requested = params.and_then(|params| params.get("protocolVersion")).and_then(Value::as_str).unwrap_or("");
-    let version = if PROTOCOLS.contains(&requested) { requested } else { PROTOCOLS[0] };
+    let requested = params
+        .and_then(|params| params.get("protocolVersion"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let version = if PROTOCOLS.contains(&requested) {
+        requested
+    } else {
+        PROTOCOLS[0]
+    };
     let instructions = surface.instructions();
     Value::object(vec![
         ("protocolVersion", Value::String(version.to_string())),
         (
             "capabilities",
-            Value::object(vec![("tools", Value::object(vec![("listChanged", Value::Bool(true))]))]),
+            Value::object(vec![(
+                "tools",
+                Value::object(vec![("listChanged", Value::Bool(true))]),
+            )]),
         ),
         (
             "serverInfo",
@@ -712,7 +863,11 @@ fn initialize(params: Option<&Value>, surface: &Surface) -> Value {
 }
 
 pub fn tools(surface: &Surface) -> Vec<Value> {
-    TOOLS.iter().filter(|tool| surface.is_enabled(tool.name)).map(tool_value).collect()
+    TOOLS
+        .iter()
+        .filter(|tool| surface.is_enabled(tool.name))
+        .map(tool_value)
+        .collect()
 }
 
 fn tool_value(tool: &ToolSpec) -> Value {
@@ -722,7 +877,10 @@ fn tool_value(tool: &ToolSpec) -> Value {
             .map(|prop| {
                 let mut fields = vec![("type", Value::String(prop.kind.json_type().into()))];
                 if prop.kind == Kind::StrArray {
-                    fields.push(("items", Value::object(vec![("type", Value::String("string".into()))])));
+                    fields.push((
+                        "items",
+                        Value::object(vec![("type", Value::String("string".into()))]),
+                    ));
                 }
                 fields.push(("description", Value::String(prop.help.into())));
                 (prop.key.to_string(), Value::object(fields))
@@ -737,7 +895,15 @@ fn tool_value(tool: &ToolSpec) -> Value {
             Value::object(vec![
                 ("type", Value::String("object".into())),
                 ("properties", properties),
-                ("required", Value::Array(tool.required.iter().map(|key| Value::String((*key).into())).collect())),
+                (
+                    "required",
+                    Value::Array(
+                        tool.required
+                            .iter()
+                            .map(|key| Value::String((*key).into()))
+                            .collect(),
+                    ),
+                ),
                 ("additionalProperties", Value::Bool(false)),
             ]),
         ),
@@ -745,17 +911,31 @@ fn tool_value(tool: &ToolSpec) -> Value {
 }
 
 fn text_block(text: &str) -> Value {
-    Value::object(vec![("type", Value::String("text".into())), ("text", Value::String(text.into()))])
+    Value::object(vec![
+        ("type", Value::String("text".into())),
+        ("text", Value::String(text.into())),
+    ])
 }
 
 /// The CLI argv for one tool call, after the arguments are checked against the tool's schema.
 /// Each refusal names the tool, the argument, and what is expected.
-pub fn argv_of_call(params: Option<&Value>, surface: &Surface) -> Result<(Vec<String>, Option<String>), String> {
-    argv_of_call_in(params, surface, &std::env::current_dir().unwrap_or_default())
+pub fn argv_of_call(
+    params: Option<&Value>,
+    surface: &Surface,
+) -> Result<(Vec<String>, Option<String>), String> {
+    argv_of_call_in(
+        params,
+        surface,
+        &std::env::current_dir().unwrap_or_default(),
+    )
 }
 
 /// `argv_of_call` with the working directory a missing `package` defaults from.
-fn argv_of_call_in(params: Option<&Value>, surface: &Surface, cwd: &Path) -> Result<(Vec<String>, Option<String>), String> {
+fn argv_of_call_in(
+    params: Option<&Value>,
+    surface: &Surface,
+    cwd: &Path,
+) -> Result<(Vec<String>, Option<String>), String> {
     let Some(params) = params else {
         return Err("tools/call needs params with name and arguments".into());
     };
@@ -763,8 +943,15 @@ fn argv_of_call_in(params: Option<&Value>, surface: &Surface, cwd: &Path) -> Res
         return Err("tools/call needs a tool name".into());
     };
     let Some(tool) = spec(name) else {
-        let names = TOOLS.iter().filter(|tool| surface.is_enabled(tool.name)).map(|tool| tool.name).collect::<Vec<_>>();
-        return Err(format!("unknown tool \"{name}\"; tools: {}", names.join(", ")));
+        let names = TOOLS
+            .iter()
+            .filter(|tool| surface.is_enabled(tool.name))
+            .map(|tool| tool.name)
+            .collect::<Vec<_>>();
+        return Err(format!(
+            "unknown tool \"{name}\"; tools: {}",
+            names.join(", ")
+        ));
     };
     if !surface.is_enabled(tool.name) {
         return Err(surface.disabled_message(tool));
@@ -775,7 +962,9 @@ fn argv_of_call_in(params: Option<&Value>, surface: &Surface, cwd: &Path) -> Res
         Some(_) => return Err(format!("{name}: arguments must be an object")),
     };
     let mut checked = check_args(tool, &args)?;
-    if tool.props.iter().any(|prop| prop.key == "package") && !checked.iter().any(|(key, _)| *key == "package") {
+    if tool.props.iter().any(|prop| prop.key == "package")
+        && !checked.iter().any(|(key, _)| *key == "package")
+    {
         let Some(root) = crate::worktree::default_package(cwd) else {
             return Err(format!(
                 "{}: no \"package\" given, and the working directory {} is not in a git checkout; pass package, the project directory",
@@ -797,12 +986,24 @@ enum Arg {
 }
 
 fn check_args(tool: &ToolSpec, args: &Value) -> Result<Vec<(&'static str, Arg)>, String> {
-    let Value::Object(entries) = args else { return Ok(Vec::new()) };
-    let expected = || tool.props.iter().map(|prop| prop.key).collect::<Vec<_>>().join(", ");
+    let Value::Object(entries) = args else {
+        return Ok(Vec::new());
+    };
+    let expected = || {
+        tool.props
+            .iter()
+            .map(|prop| prop.key)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let mut checked = Vec::new();
     for (key, value) in entries {
         let Some(prop) = tool.props.iter().find(|prop| prop.key == key) else {
-            return Err(format!("{}: unknown argument \"{key}\"; arguments: {}", tool.name, expected()));
+            return Err(format!(
+                "{}: unknown argument \"{key}\"; arguments: {}",
+                tool.name,
+                expected()
+            ));
         };
         if matches!(value, Value::Null) {
             continue;
@@ -813,31 +1014,61 @@ fn check_args(tool: &ToolSpec, args: &Value) -> Result<Vec<(&'static str, Arg)>,
                 return Err(format!("{}: \"{key}\" is empty; {}", tool.name, prop.help));
             }
             (Kind::Int, Value::Int(number)) if *number >= 0 => Arg::Int(*number),
-            (Kind::Int, Value::Float(number)) if number.fract() == 0.0 && *number >= 0.0 => Arg::Int(*number as i64),
-            (Kind::Int, Value::String(text)) if text.trim().parse::<u64>().is_ok() => Arg::Int(text.trim().parse::<i64>().unwrap_or(0)),
+            (Kind::Int, Value::Float(number)) if number.fract() == 0.0 && *number >= 0.0 => {
+                Arg::Int(*number as i64)
+            }
+            (Kind::Int, Value::String(text)) if text.trim().parse::<u64>().is_ok() => {
+                Arg::Int(text.trim().parse::<i64>().unwrap_or(0))
+            }
             (Kind::Bool, Value::Bool(flag)) => Arg::Bool(*flag),
-            (Kind::Bool, Value::String(text)) if text == "true" || text == "false" => Arg::Bool(text == "true"),
-            (Kind::StrArray, Value::Array(items)) if items.iter().all(|item| item.as_str().is_some()) => {
-                Arg::List(items.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            (Kind::Bool, Value::String(text)) if text == "true" || text == "false" => {
+                Arg::Bool(text == "true")
+            }
+            (Kind::StrArray, Value::Array(items))
+                if items.iter().all(|item| item.as_str().is_some()) =>
+            {
+                Arg::List(
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect(),
+                )
             }
             // Some clients send an array as its JSON text: "[\"a\",\"b\"]". That reads one way only.
-            (Kind::StrArray, Value::String(text)) if string_list(text).is_some() => Arg::List(string_list(text).unwrap_or_default()),
+            (Kind::StrArray, Value::String(text)) if string_list(text).is_some() => {
+                Arg::List(string_list(text).unwrap_or_default())
+            }
             (kind, other) => {
                 let (wanted, fix) = match kind {
                     Kind::Int => ("a non-negative integer", "send a number such as 590"),
                     Kind::Bool => ("true or false", "send true or false without quotes"),
-                    Kind::StrArray => ("an array of strings", "send a JSON array such as [\"src\"]"),
+                    Kind::StrArray => {
+                        ("an array of strings", "send a JSON array such as [\"src\"]")
+                    }
                     Kind::Str => ("a string", "send it in quotes"),
                 };
-                return Err(format!("{}: \"{key}\" must be {wanted}, got {}; {fix}", tool.name, short(other)));
+                return Err(format!(
+                    "{}: \"{key}\" must be {wanted}, got {}; {fix}",
+                    tool.name,
+                    short(other)
+                ));
             }
         };
         checked.push((prop.key, arg));
     }
     for key in tool.required {
         if !checked.iter().any(|(have, _)| have == key) {
-            let help = tool.props.iter().find(|prop| prop.key == *key).map(|prop| prop.help).unwrap_or("");
-            return Err(format!("{}: missing required argument \"{key}\" ({help})", tool.name));
+            let help = tool
+                .props
+                .iter()
+                .find(|prop| prop.key == *key)
+                .map(|prop| prop.help)
+                .unwrap_or("");
+            return Err(format!(
+                "{}: missing required argument \"{key}\" ({help})",
+                tool.name
+            ));
         }
     }
     Ok(checked)
@@ -850,7 +1081,10 @@ fn string_list(text: &str) -> Option<Vec<String>> {
         return None;
     }
     match json::parse(trimmed).ok()? {
-        Value::Array(items) => items.iter().map(|item| item.as_str().map(str::to_string)).collect(),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| item.as_str().map(str::to_string))
+            .collect(),
         _ => None,
     }
 }
@@ -864,8 +1098,15 @@ fn short(value: &Value) -> String {
     }
 }
 
-fn build_argv(tool: &ToolSpec, args: &[(&'static str, Arg)]) -> Result<(Vec<String>, Option<String>), String> {
-    let get = |key: &str| args.iter().find(|(have, _)| *have == key).map(|(_, arg)| arg);
+fn build_argv(
+    tool: &ToolSpec,
+    args: &[(&'static str, Arg)],
+) -> Result<(Vec<String>, Option<String>), String> {
+    let get = |key: &str| {
+        args.iter()
+            .find(|(have, _)| *have == key)
+            .map(|(_, arg)| arg)
+    };
     let text = |key: &str| match get(key) {
         Some(Arg::Str(value)) => Some(value.clone()),
         _ => None,
@@ -911,7 +1152,10 @@ fn build_argv(tool: &ToolSpec, args: &[(&'static str, Arg)]) -> Result<(Vec<Stri
                     argv.push("--no-confirm".into());
                 }
             }
-            ("includeTests" | "continue" | "estimate" | "lowPriority" | "reverse", Arg::Bool(flag)) => {
+            (
+                "includeTests" | "continue" | "estimate" | "lowPriority" | "reverse",
+                Arg::Bool(flag),
+            ) => {
                 if *flag {
                     argv.push(format!("--{}", kebab(key)));
                 }
@@ -939,7 +1183,11 @@ fn build_argv(tool: &ToolSpec, args: &[(&'static str, Arg)]) -> Result<(Vec<Stri
         // Named here, not left to the command, so a job's progress can be read from it.
         if let Some(package) = text("package") {
             argv.push("--out".into());
-            argv.push(crate::diffscope::default_diff_out(Path::new(&package)).display().to_string());
+            argv.push(
+                crate::diffscope::default_diff_out(Path::new(&package))
+                    .display()
+                    .to_string(),
+            );
         }
     }
     if tool.name == "mutate_run" {
@@ -968,7 +1216,11 @@ fn kebab(key: &str) -> String {
 }
 
 /// `serial` with no `lineMap` writes `<out>/lines.json`. An explicit path is used as given.
-fn line_map(explicit: Option<String>, serial: bool, out: Option<&str>) -> Result<Option<String>, String> {
+fn line_map(
+    explicit: Option<String>,
+    serial: bool,
+    out: Option<&str>,
+) -> Result<Option<String>, String> {
     if let Some(path) = explicit {
         return Ok(Some(path));
     }
@@ -979,7 +1231,8 @@ fn line_map(explicit: Option<String>, serial: bool, out: Option<&str>) -> Result
         return Err("mutate_run: serial needs out, so the line map has a directory".into());
     };
     let path = Path::new(out).join("lines.json");
-    fs::create_dir_all(out).map_err(|error| format!("mutate_run: out {out} could not be created: {error}"))?;
+    fs::create_dir_all(out)
+        .map_err(|error| format!("mutate_run: out {out} could not be created: {error}"))?;
     let existing = fs::read_to_string(&path).unwrap_or_default();
     if existing.trim().is_empty() {
         fs::write(&path, LINE_MAP_BODY).map_err(|error| error.to_string())?;
@@ -998,7 +1251,10 @@ fn id_key(id: &Value) -> Option<String> {
 fn tool_error(id: &Value, message: &str) -> String {
     result_line(
         id,
-        Value::object(vec![("content", Value::Array(vec![text_block(message)])), ("isError", Value::Bool(true))]),
+        Value::object(vec![
+            ("content", Value::Array(vec![text_block(message)])),
+            ("isError", Value::Bool(true)),
+        ]),
     )
 }
 
@@ -1033,7 +1289,10 @@ mod tests {
     }
 
     fn names(surface: &Surface) -> Vec<String> {
-        tools(surface).iter().filter_map(|tool| tool.get("name").and_then(Value::as_str).map(str::to_string)).collect()
+        tools(surface)
+            .iter()
+            .filter_map(|tool| tool.get("name").and_then(Value::as_str).map(str::to_string))
+            .collect()
     }
 
     #[test]
@@ -1044,11 +1303,30 @@ mod tests {
             assert_eq!(surface, Surface::all());
             assert_eq!(json::stringify_compact(&Value::Array(tools(&surface))), all);
         }
-        assert_eq!(names(&Surface::all()), ["mutate_diff", "mutate_patch", "mutate_generate", "mutate_run", "mutate_tally", "job_status", "cancel_job", "schema", "probatio"]);
+        assert_eq!(
+            names(&Surface::all()),
+            [
+                "mutate_diff",
+                "mutate_patch",
+                "mutate_generate",
+                "mutate_run",
+                "mutate_tally",
+                "job_status",
+                "cancel_job",
+                "schema",
+                "probatio"
+            ]
+        );
         let init = initialize(None, &Surface::all());
         let instructions = init.get("instructions").and_then(Value::as_str).unwrap();
         assert!(instructions.ends_with("\nTool groups on: core, diagnostics, cli. Off: none. Change them with a \"probatio: disable <groups>\" line in an agent-tools block in AGENTS.md."), "{instructions}");
-        assert_eq!(init.get("capabilities").and_then(|caps| caps.get("tools")).and_then(|tools| tools.get("listChanged")).and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            init.get("capabilities")
+                .and_then(|caps| caps.get("tools"))
+                .and_then(|tools| tools.get("listChanged"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
         assert!(init.get("tools").is_none());
     }
 
@@ -1057,25 +1335,78 @@ mod tests {
     #[test]
     fn agents_md_chooses_groups_and_env_wins_per_key() {
         let surface = Surface::resolve(None, None, Some(AGENTS_MD)).unwrap();
-        assert_eq!(names(&surface), ["mutate_diff", "mutate_patch", "mutate_generate", "mutate_run", "mutate_tally", "job_status", "cancel_job", "schema"]);
+        assert_eq!(
+            names(&surface),
+            [
+                "mutate_diff",
+                "mutate_patch",
+                "mutate_generate",
+                "mutate_run",
+                "mutate_tally",
+                "job_status",
+                "cancel_job",
+                "schema"
+            ]
+        );
         assert!(surface.warnings.is_empty(), "{:?}", surface.warnings);
-        let error = argv_of_call(Some(&call("probatio", r#"{"argv":["schema"]}"#)), &surface).unwrap_err();
+        let error =
+            argv_of_call(Some(&call("probatio", r#"{"argv":["schema"]}"#)), &surface).unwrap_err();
         assert_eq!(error, "tool \"probatio\" is disabled (group \"cli\") by the probatio: disable line in AGENTS.md agent-tools; remove \"cli\" from it to enable");
         let env_disable = Surface::resolve(None, Some("diagnostics"), Some(AGENTS_MD)).unwrap();
-        assert_eq!(names(&env_disable), ["mutate_diff", "mutate_patch", "mutate_generate", "mutate_run", "mutate_tally", "job_status", "cancel_job", "probatio"]);
+        assert_eq!(
+            names(&env_disable),
+            [
+                "mutate_diff",
+                "mutate_patch",
+                "mutate_generate",
+                "mutate_run",
+                "mutate_tally",
+                "job_status",
+                "cancel_job",
+                "probatio"
+            ]
+        );
         let env_tools = Surface::resolve(Some("core"), None, Some(AGENTS_MD)).unwrap();
-        assert_eq!(names(&env_tools), ["mutate_diff", "mutate_patch", "mutate_generate", "mutate_run", "mutate_tally", "job_status", "cancel_job"]);
-        assert_eq!(Surface::resolve(None, None, Some("no block here")).unwrap(), Surface::all());
+        assert_eq!(
+            names(&env_tools),
+            [
+                "mutate_diff",
+                "mutate_patch",
+                "mutate_generate",
+                "mutate_run",
+                "mutate_tally",
+                "job_status",
+                "cancel_job"
+            ]
+        );
+        assert_eq!(
+            Surface::resolve(None, None, Some("no block here")).unwrap(),
+            Surface::all()
+        );
     }
 
     /// A docs example of the block, inside another fence, is text and not config.
     #[test]
     fn a_nested_agent_tools_example_switches_nothing() {
         let docs = "Add this:\n\n````markdown\n```agent-tools\nprobatio: disable cli, diagnostics\n```\n````\n\n```text\n```agent-tools\nprobatio: disable cli\n```\n";
-        assert!(agent_tools_lines(docs).is_empty(), "{:?}", agent_tools_lines(docs));
-        assert_eq!(Surface::resolve(None, None, Some(docs)).unwrap(), Surface::all());
-        for (name, text) in [("AGENTS.md", include_str!("../AGENTS.md")), ("README.md", include_str!("../README.md"))] {
-            assert_eq!(Surface::resolve(None, None, Some(text)).unwrap(), Surface::all(), "{name} switches a group");
+        assert!(
+            agent_tools_lines(docs).is_empty(),
+            "{:?}",
+            agent_tools_lines(docs)
+        );
+        assert_eq!(
+            Surface::resolve(None, None, Some(docs)).unwrap(),
+            Surface::all()
+        );
+        for (name, text) in [
+            ("AGENTS.md", include_str!("../AGENTS.md")),
+            ("README.md", include_str!("../README.md")),
+        ] {
+            assert_eq!(
+                Surface::resolve(None, None, Some(text)).unwrap(),
+                Surface::all(),
+                "{name} switches a group"
+            );
         }
     }
 
@@ -1083,13 +1414,33 @@ mod tests {
     fn a_bad_agents_md_line_is_a_warning_not_a_stop() {
         let text = "```agent-tools\nprobatio: disable lokcs\nprobatio: tools diagnostics\n```\n";
         let surface = Surface::resolve(None, None, Some(text)).unwrap();
-        assert_eq!(names(&surface), ["mutate_diff", "mutate_patch", "mutate_generate", "mutate_run", "mutate_tally", "job_status", "cancel_job", "schema"]);
+        assert_eq!(
+            names(&surface),
+            [
+                "mutate_diff",
+                "mutate_patch",
+                "mutate_generate",
+                "mutate_run",
+                "mutate_tally",
+                "job_status",
+                "cancel_job",
+                "schema"
+            ]
+        );
         assert_eq!(surface.warnings, ["AGENTS.md agent-tools: unknown group \"lokcs\" for probatio; groups: core, diagnostics, cli"]);
-        let core = Surface::resolve(None, None, Some("```agent-tools\nprobatio: disable core\n```\n")).unwrap();
+        let core = Surface::resolve(
+            None,
+            None,
+            Some("```agent-tools\nprobatio: disable core\n```\n"),
+        )
+        .unwrap();
         assert_eq!(names(&core), names(&Surface::all()));
         assert_eq!(core.warnings, ["AGENTS.md agent-tools: group \"core\" is always on for probatio; groups you can disable: diagnostics, cli"]);
         let instructions = core.instructions();
-        assert!(instructions.contains("\nAGENTS.md agent-tools: group \"core\" is always on"), "{instructions}");
+        assert!(
+            instructions.contains("\nAGENTS.md agent-tools: group \"core\" is always on"),
+            "{instructions}"
+        );
     }
 
     #[test]
@@ -1104,32 +1455,105 @@ mod tests {
         assert!(watcher.refresh());
         assert!(!watcher.surface().is_enabled("probatio"));
         assert!(!watcher.refresh());
-        fs::write(&path, "```agent-tools\nprobatio: disable cli # same set\n```\n").unwrap();
-        assert!(!watcher.refresh(), "a changed file with the same tool set sends no notice");
+        fs::write(
+            &path,
+            "```agent-tools\nprobatio: disable cli # same set\n```\n",
+        )
+        .unwrap();
+        assert!(
+            !watcher.refresh(),
+            "a changed file with the same tool set sends no notice"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn tools_and_disable_filter_by_group_and_by_tool() {
         let only_core = Surface::from_values(Some("core"), None).unwrap();
-        assert_eq!(names(&only_core), ["mutate_diff", "mutate_patch", "mutate_generate", "mutate_run", "mutate_tally", "job_status", "cancel_job"]);
+        assert_eq!(
+            names(&only_core),
+            [
+                "mutate_diff",
+                "mutate_patch",
+                "mutate_generate",
+                "mutate_run",
+                "mutate_tally",
+                "job_status",
+                "cancel_job"
+            ]
+        );
         let with_cli = Surface::from_values(Some(" CLI "), None).unwrap();
-        assert_eq!(names(&with_cli), ["mutate_diff", "mutate_patch", "mutate_generate", "mutate_run", "mutate_tally", "job_status", "cancel_job", "probatio"]);
+        assert_eq!(
+            names(&with_cli),
+            [
+                "mutate_diff",
+                "mutate_patch",
+                "mutate_generate",
+                "mutate_run",
+                "mutate_tally",
+                "job_status",
+                "cancel_job",
+                "probatio"
+            ]
+        );
         let by_tool = Surface::from_values(Some("schema"), None).unwrap();
-        assert_eq!(names(&by_tool), ["mutate_diff", "mutate_patch", "mutate_generate", "mutate_run", "mutate_tally", "job_status", "cancel_job", "schema"]);
+        assert_eq!(
+            names(&by_tool),
+            [
+                "mutate_diff",
+                "mutate_patch",
+                "mutate_generate",
+                "mutate_run",
+                "mutate_tally",
+                "job_status",
+                "cancel_job",
+                "schema"
+            ]
+        );
         let everything = Surface::from_values(Some("all"), Some("diagnostics")).unwrap();
-        assert_eq!(names(&everything), ["mutate_diff", "mutate_patch", "mutate_generate", "mutate_run", "mutate_tally", "job_status", "cancel_job", "probatio"]);
+        assert_eq!(
+            names(&everything),
+            [
+                "mutate_diff",
+                "mutate_patch",
+                "mutate_generate",
+                "mutate_run",
+                "mutate_tally",
+                "job_status",
+                "cancel_job",
+                "probatio"
+            ]
+        );
         let no_cli = Surface::from_values(None, Some("probatio")).unwrap();
-        assert_eq!(names(&no_cli), ["mutate_diff", "mutate_patch", "mutate_generate", "mutate_run", "mutate_tally", "job_status", "cancel_job", "schema"]);
-        assert!(no_cli.groups_line().starts_with("Tool groups on: core, diagnostics. Off: cli."));
+        assert_eq!(
+            names(&no_cli),
+            [
+                "mutate_diff",
+                "mutate_patch",
+                "mutate_generate",
+                "mutate_run",
+                "mutate_tally",
+                "job_status",
+                "cancel_job",
+                "schema"
+            ]
+        );
+        assert!(no_cli
+            .groups_line()
+            .starts_with("Tool groups on: core, diagnostics. Off: cli."));
         let init = initialize(None, &no_cli);
-        assert!(init.get("instructions").and_then(Value::as_str).unwrap().contains("\nTool groups on: core, diagnostics. Off: cli."));
+        assert!(init
+            .get("instructions")
+            .and_then(Value::as_str)
+            .unwrap()
+            .contains("\nTool groups on: core, diagnostics. Off: cli."));
     }
 
     #[test]
     fn a_disabled_tool_names_the_switch_that_hid_it() {
         let disabled = Surface::from_values(None, Some("cli")).unwrap();
-        let error = argv_of_call(Some(&call("probatio", r#"{"argv":["schema"]}"#)), &disabled).unwrap_err();
+        let error =
+            argv_of_call(Some(&call("probatio", r#"{"argv":["schema"]}"#)), &disabled).unwrap_err();
         assert_eq!(error, "tool \"probatio\" is disabled (group \"cli\") by PROBATIO_DISABLE; remove \"cli\" from it to enable");
         let allowed = Surface::from_values(Some("core"), None).unwrap();
         let error = argv_of_call(Some(&call("schema", "{}")), &allowed).unwrap_err();
@@ -1140,33 +1564,76 @@ mod tests {
     fn an_unknown_name_or_core_is_refused_in_one_line() {
         let error = Surface::from_values(None, Some("lokcs")).unwrap_err();
         assert!(error.starts_with("PROBATIO_DISABLE: unknown group \"lokcs\"; groups: core, diagnostics, cli; tools: mutate_diff"), "{error}");
-        assert!(Surface::from_values(Some("cor"), None).unwrap_err().starts_with("PROBATIO_TOOLS: unknown group \"cor\""));
+        assert!(Surface::from_values(Some("cor"), None)
+            .unwrap_err()
+            .starts_with("PROBATIO_TOOLS: unknown group \"cor\""));
         let core = Surface::from_values(None, Some("core")).unwrap_err();
         assert_eq!(core, "PROBATIO_DISABLE: group \"core\" is always on and cannot be disabled; groups you can disable: diagnostics, cli");
         let tool = Surface::from_values(None, Some("schema, mutate_run")).unwrap_err();
-        assert!(tool.contains("tool \"mutate_run\" (group \"core\") is always on"), "{tool}");
+        assert!(
+            tool.contains("tool \"mutate_run\" (group \"core\") is always on"),
+            "{tool}"
+        );
         assert!(!error.contains('\n') && !core.contains('\n'));
     }
 
     #[test]
     fn arguments_are_checked_against_the_schema() {
         let all = Surface::all();
-        let typo = argv_of_call(Some(&call("mutate_run", r#"{"package":"p","patches":"g","out":"o","suite_command":"x"}"#)), &all).unwrap_err();
+        let typo = argv_of_call(
+            Some(&call(
+                "mutate_run",
+                r#"{"package":"p","patches":"g","out":"o","suite_command":"x"}"#,
+            )),
+            &all,
+        )
+        .unwrap_err();
         assert!(typo.starts_with("mutate_run: unknown argument \"suite_command\"; arguments: package, patches, out, suiteCommand"), "{typo}");
-        let missing = argv_of_call(Some(&call("mutate_generate", r#"{"package":"p"}"#)), &all).unwrap_err();
+        let missing =
+            argv_of_call(Some(&call("mutate_generate", r#"{"package":"p"}"#)), &all).unwrap_err();
         assert_eq!(missing, "mutate_generate: missing required argument \"out\" (Output directory, usually <project root>/.probatio/generate.)");
-        let wrong = argv_of_call(Some(&call("mutate_run", r#"{"package":"p","patches":"g","out":"o","timeoutMs":"soon"}"#)), &all).unwrap_err();
+        let wrong = argv_of_call(
+            Some(&call(
+                "mutate_run",
+                r#"{"package":"p","patches":"g","out":"o","timeoutMs":"soon"}"#,
+            )),
+            &all,
+        )
+        .unwrap_err();
         assert_eq!(wrong, "mutate_run: \"timeoutMs\" must be a non-negative integer, got \"soon\"; send a number such as 590");
         let (argv, _) = argv_of_call(
             Some(&call("mutate_run", r#"{"package":"p","patches":"g","out":"o","timeoutMs":"60000","workers":2,"confirm":false,"maxSelected":5}"#)),
             &all,
         )
         .unwrap();
-        assert_eq!(argv, ["mutate", "run", "--package", "p", "--patches", "g", "--out", "o", "--timeout-ms", "60000", "--workers", "2", "--no-confirm", "--max-selected", "5"]);
-        let (schema, _) = argv_of_call(Some(&call("schema", r#"{"command":"mutate.run"}"#)), &all).unwrap();
+        assert_eq!(
+            argv,
+            [
+                "mutate",
+                "run",
+                "--package",
+                "p",
+                "--patches",
+                "g",
+                "--out",
+                "o",
+                "--timeout-ms",
+                "60000",
+                "--workers",
+                "2",
+                "--no-confirm",
+                "--max-selected",
+                "5"
+            ]
+        );
+        let (schema, _) =
+            argv_of_call(Some(&call("schema", r#"{"command":"mutate.run"}"#)), &all).unwrap();
         assert_eq!(schema, ["schema", "mutate.run"]);
         let unknown = argv_of_call(Some(&call("mutate", "{}")), &all).unwrap_err();
-        assert!(unknown.starts_with("unknown tool \"mutate\"; tools: mutate_diff"), "{unknown}");
+        assert!(
+            unknown.starts_with("unknown tool \"mutate\"; tools: mutate_diff"),
+            "{unknown}"
+        );
     }
 
     /// The 0.9 switches reach the CLI: continue, estimate, a time budget, low priority, and a
@@ -1179,19 +1646,60 @@ mod tests {
             &all,
         )
         .unwrap();
-        assert_eq!(diff, ["mutate", "diff", "--package", "p", "--out", "o", "--continue", "--max-minutes", "15", "--low-priority", "--workers", "2"]);
+        assert_eq!(
+            diff,
+            [
+                "mutate",
+                "diff",
+                "--package",
+                "p",
+                "--out",
+                "o",
+                "--continue",
+                "--max-minutes",
+                "15",
+                "--low-priority",
+                "--workers",
+                "2"
+            ]
+        );
         let (patch, _) = argv_of_call(
             Some(&call("mutate_patch", r#"{"package":"p","patch":"--- a/x\n+++ b/x\n","tests":["a::b","c"],"reverse":true,"waitSeconds":100}"#)),
             &all,
         )
         .unwrap();
-        assert_eq!(patch, ["mutate", "patch", "--package", "p", "--patch=--- a/x\n+++ b/x\n", "--tests", "a::b", "--tests", "c", "--reverse"]);
+        assert_eq!(
+            patch,
+            [
+                "mutate",
+                "patch",
+                "--package",
+                "p",
+                "--patch=--- a/x\n+++ b/x\n",
+                "--tests",
+                "a::b",
+                "--tests",
+                "c",
+                "--reverse"
+            ]
+        );
         let flags = crate::args::Flags::parse(&patch[2..]);
         assert_eq!(flags.get("patch"), Some("--- a/x\n+++ b/x\n"));
         assert_eq!(flags.texts("tests"), ["a::b", "c"]);
-        let missing = argv_of_call(Some(&call("mutate_patch", r#"{"package":"p"}"#)), &all).unwrap_err();
-        assert!(missing.starts_with("mutate_patch: missing required argument \"patch\""), "{missing}");
-        let (run, _) = argv_of_call(Some(&call("mutate_run", r#"{"package":"p","patches":"g","out":"o","lowPriority":true}"#)), &all).unwrap();
+        let missing =
+            argv_of_call(Some(&call("mutate_patch", r#"{"package":"p"}"#)), &all).unwrap_err();
+        assert!(
+            missing.starts_with("mutate_patch: missing required argument \"patch\""),
+            "{missing}"
+        );
+        let (run, _) = argv_of_call(
+            Some(&call(
+                "mutate_run",
+                r#"{"package":"p","patches":"g","out":"o","lowPriority":true}"#,
+            )),
+            &all,
+        )
+        .unwrap();
         assert!(run.ends_with(&["--low-priority".to_string()]), "{run:?}");
     }
 
@@ -1205,14 +1713,42 @@ mod tests {
             &all,
         )
         .unwrap();
-        assert_eq!(diff, ["mutate", "diff", "--package", "p", "--out", "o", "--serial", "--line-map", "m.json", "--path", "src/storage", "--path", "src/**/*.py"]);
+        assert_eq!(
+            diff,
+            [
+                "mutate",
+                "diff",
+                "--package",
+                "p",
+                "--out",
+                "o",
+                "--serial",
+                "--line-map",
+                "m.json",
+                "--path",
+                "src/storage",
+                "--path",
+                "src/**/*.py"
+            ]
+        );
         assert!(note.is_none());
         let flags = crate::args::Flags::parse(&diff[2..]);
         assert!(flags.bool("serial", false));
         assert_eq!(flags.texts("path"), ["src/storage", "src/**/*.py"]);
-        let (off, _) = argv_of_call(Some(&call("mutate_diff", r#"{"package":"p","out":"o","serial":false}"#)), &all).unwrap();
+        let (off, _) = argv_of_call(
+            Some(&call(
+                "mutate_diff",
+                r#"{"package":"p","out":"o","serial":false}"#,
+            )),
+            &all,
+        )
+        .unwrap();
         assert_eq!(off, ["mutate", "diff", "--package", "p", "--out", "o"]);
-        let wrong = argv_of_call(Some(&call("mutate_diff", r#"{"package":"p","paths":"src"}"#)), &all).unwrap_err();
+        let wrong = argv_of_call(
+            Some(&call("mutate_diff", r#"{"package":"p","paths":"src"}"#)),
+            &all,
+        )
+        .unwrap_err();
         assert_eq!(wrong, "mutate_diff: \"paths\" must be an array of strings, got \"src\"; send a JSON array such as [\"src\"]");
     }
 
@@ -1222,26 +1758,89 @@ mod tests {
     fn a_missing_package_is_the_git_root_of_the_working_directory() {
         let all = Surface::all();
         let cwd = std::env::current_dir().unwrap();
-        let root = crate::worktree::toplevel(&cwd).expect("the crate is tested inside its checkout").display().to_string();
+        let root = crate::worktree::toplevel(&cwd)
+            .expect("the crate is tested inside its checkout")
+            .display()
+            .to_string();
         let (diff, _) = argv_of_call_in(Some(&call("mutate_diff", "{}")), &all, &cwd).unwrap();
-        let out = crate::diffscope::default_diff_out(Path::new(&root)).display().to_string();
+        let out = crate::diffscope::default_diff_out(Path::new(&root))
+            .display()
+            .to_string();
         assert_eq!(diff, ["mutate", "diff", "--package", &root, "--out", &out]);
-        let (estimate, _) = argv_of_call_in(Some(&call("mutate_diff", r#"{"estimate":true}"#)), &all, &cwd.join("src")).unwrap();
+        let (estimate, _) = argv_of_call_in(
+            Some(&call("mutate_diff", r#"{"estimate":true}"#)),
+            &all,
+            &cwd.join("src"),
+        )
+        .unwrap();
         assert_eq!(&estimate[..4], ["mutate", "diff", "--package", &root]);
-        let (patch, _) = argv_of_call_in(Some(&call("mutate_patch", r#"{"patch":"fix.diff"}"#)), &all, &cwd).unwrap();
-        assert_eq!(patch, ["mutate", "patch", "--package", &root, "--patch=fix.diff"]);
-        let (generate, _) = argv_of_call_in(Some(&call("mutate_generate", r#"{"out":"g"}"#)), &all, &cwd).unwrap();
-        assert_eq!(generate, ["mutate", "generate", "--package", &root, "--out", "g"]);
-        let (run, _) = argv_of_call_in(Some(&call("mutate_run", r#"{"patches":"g","out":"o"}"#)), &all, &cwd).unwrap();
-        assert_eq!(run, ["mutate", "run", "--package", &root, "--patches", "g", "--out", "o"]);
-        let (given, _) = argv_of_call_in(Some(&call("mutate_generate", r#"{"package":"p","out":"g"}"#)), &all, &cwd).unwrap();
-        assert_eq!(given, ["mutate", "generate", "--package", "p", "--out", "g"]);
-        for name in ["mutate_diff", "mutate_patch", "mutate_generate", "mutate_run"] {
+        let (patch, _) = argv_of_call_in(
+            Some(&call("mutate_patch", r#"{"patch":"fix.diff"}"#)),
+            &all,
+            &cwd,
+        )
+        .unwrap();
+        assert_eq!(
+            patch,
+            ["mutate", "patch", "--package", &root, "--patch=fix.diff"]
+        );
+        let (generate, _) =
+            argv_of_call_in(Some(&call("mutate_generate", r#"{"out":"g"}"#)), &all, &cwd).unwrap();
+        assert_eq!(
+            generate,
+            ["mutate", "generate", "--package", &root, "--out", "g"]
+        );
+        let (run, _) = argv_of_call_in(
+            Some(&call("mutate_run", r#"{"patches":"g","out":"o"}"#)),
+            &all,
+            &cwd,
+        )
+        .unwrap();
+        assert_eq!(
+            run,
+            [
+                "mutate",
+                "run",
+                "--package",
+                &root,
+                "--patches",
+                "g",
+                "--out",
+                "o"
+            ]
+        );
+        let (given, _) = argv_of_call_in(
+            Some(&call("mutate_generate", r#"{"package":"p","out":"g"}"#)),
+            &all,
+            &cwd,
+        )
+        .unwrap();
+        assert_eq!(
+            given,
+            ["mutate", "generate", "--package", "p", "--out", "g"]
+        );
+        for name in [
+            "mutate_diff",
+            "mutate_patch",
+            "mutate_generate",
+            "mutate_run",
+        ] {
             let tool = tool_value(spec(name).unwrap());
             let schema = tool.get("inputSchema").unwrap();
-            assert!(!json::stringify_compact(schema.get("required").unwrap()).contains("package"), "{name}");
-            let help = schema.get("properties").and_then(|props| props.get("package")).and_then(|prop| prop.get("description")).and_then(Value::as_str).unwrap();
-            assert!(help.contains("Default: the git root of the working directory."), "{name}: {help}");
+            assert!(
+                !json::stringify_compact(schema.get("required").unwrap()).contains("package"),
+                "{name}"
+            );
+            let help = schema
+                .get("properties")
+                .and_then(|props| props.get("package"))
+                .and_then(|prop| prop.get("description"))
+                .and_then(Value::as_str)
+                .unwrap();
+            assert!(
+                help.contains("Default: the git root of the working directory."),
+                "{name}: {help}"
+            );
         }
         assert!(INSTRUCTIONS.contains("default: the git root of the working directory"));
     }
@@ -1253,7 +1852,8 @@ mod tests {
         if crate::worktree::toplevel(&dir).is_some() {
             return; // the temp folder is inside a checkout on this machine
         }
-        let error = argv_of_call_in(Some(&call("mutate_diff", "{}")), &Surface::all(), &dir).unwrap_err();
+        let error =
+            argv_of_call_in(Some(&call("mutate_diff", "{}")), &Surface::all(), &dir).unwrap_err();
         assert_eq!(error, format!("mutate_diff: no \"package\" given, and the working directory {} is not in a git checkout; pass package, the project directory", dir.display()));
         assert!(!error.contains('\n'));
         let _ = fs::remove_dir_all(&dir);
@@ -1268,10 +1868,47 @@ mod tests {
             &all,
         )
         .unwrap();
-        assert_eq!(diff, ["mutate", "diff", "--package", "p", "--out", "o", "--path", "src/a", "--path", "src/b", "--max-mutants", "590", "--timeout-ms", "590"]);
-        let (patch, _) = argv_of_call(Some(&call("mutate_patch", r#"{"package":"p","patch":"f","tests":" [\"a::b\"] "}"#)), &all).unwrap();
-        assert_eq!(patch, ["mutate", "patch", "--package", "p", "--patch=f", "--tests", "a::b"]);
-        let (argv, _) = argv_of_call(Some(&call("probatio", r#"{"argv":"[\"schema\"]"}"#)), &all).unwrap();
+        assert_eq!(
+            diff,
+            [
+                "mutate",
+                "diff",
+                "--package",
+                "p",
+                "--out",
+                "o",
+                "--path",
+                "src/a",
+                "--path",
+                "src/b",
+                "--max-mutants",
+                "590",
+                "--timeout-ms",
+                "590"
+            ]
+        );
+        let (patch, _) = argv_of_call(
+            Some(&call(
+                "mutate_patch",
+                r#"{"package":"p","patch":"f","tests":" [\"a::b\"] "}"#,
+            )),
+            &all,
+        )
+        .unwrap();
+        assert_eq!(
+            patch,
+            [
+                "mutate",
+                "patch",
+                "--package",
+                "p",
+                "--patch=f",
+                "--tests",
+                "a::b"
+            ]
+        );
+        let (argv, _) =
+            argv_of_call(Some(&call("probatio", r#"{"argv":"[\"schema\"]"}"#)), &all).unwrap();
         assert_eq!(argv, ["schema"]);
         for (arguments, expected) in [
             (r#"{"package":"p","paths":"[1,2]"}"#, "mutate_diff: \"paths\" must be an array of strings, got \"[1,2]\"; send a JSON array such as [\"src\"]"),
@@ -1291,16 +1928,28 @@ mod tests {
     fn the_wait_advice_fits_a_client_that_cuts_long_calls() {
         let init = initialize(None, &Surface::all());
         let instructions = init.get("instructions").and_then(Value::as_str).unwrap();
-        assert!(instructions.contains("waitSeconds about 100") && instructions.contains("may cut a longer call off"), "{instructions}");
+        assert!(
+            instructions.contains("waitSeconds about 100")
+                && instructions.contains("may cut a longer call off"),
+            "{instructions}"
+        );
         assert!(WAIT_HELP.contains("about 100"));
-        assert!(spec("job_status").unwrap().props.iter().any(|prop| prop.key == "waitSeconds" && prop.help.contains("About 100")));
+        assert!(spec("job_status")
+            .unwrap()
+            .props
+            .iter()
+            .any(|prop| prop.key == "waitSeconds" && prop.help.contains("About 100")));
     }
 
     #[test]
     fn each_argument_has_a_flag_the_cli_accepts() {
         for tool in TOOLS.iter().filter(|tool| tool.name.starts_with("mutate_")) {
             let command = tool.name.replace('_', ".");
-            let flags: Vec<&str> = crate::args::command_flags(&command).unwrap().iter().map(|(name, _)| *name).collect();
+            let flags: Vec<&str> = crate::args::command_flags(&command)
+                .unwrap()
+                .iter()
+                .map(|(name, _)| *name)
+                .collect();
             for prop in tool.props {
                 let flag = match prop.key {
                     "waitSeconds" => continue,
@@ -1309,7 +1958,12 @@ mod tests {
                     "paths" => "path".to_string(),
                     other => kebab(other),
                 };
-                assert!(flags.contains(&flag.as_str()), "{} {} -> --{flag}", tool.name, prop.key);
+                assert!(
+                    flags.contains(&flag.as_str()),
+                    "{} {} -> --{flag}",
+                    tool.name,
+                    prop.key
+                );
             }
         }
     }

@@ -49,7 +49,10 @@ impl RunOptions {
             test_timeout_ms: flags.int("test-timeout-ms", 60_000)?,
             concurrency,
             unset: flags.texts("unset"),
-            build: flags.get("build").filter(|text| !text.is_empty() && *text != "true").map(str::to_string),
+            build: flags
+                .get("build")
+                .filter(|text| !text.is_empty() && *text != "true")
+                .map(str::to_string),
             agent: flags.get("agent").map(str::to_string),
             history: flags.get("history").map(PathBuf::from),
             affected: flags.bool("affected", false),
@@ -62,7 +65,12 @@ impl RunOptions {
 
 /// Mutant clock. The suite timeout is the ceiling. A known baseline scales by `--timeout-multiple`
 /// and never sits under `--timeout-floor-ms`.
-pub fn mutant_timeout_ms(suite_ms: u64, baseline_ms: Option<u64>, multiple: u64, floor_ms: u64) -> u64 {
+pub fn mutant_timeout_ms(
+    suite_ms: u64,
+    baseline_ms: Option<u64>,
+    multiple: u64,
+    floor_ms: u64,
+) -> u64 {
     let Some(baseline) = baseline_ms else {
         return suite_ms.max(1);
     };
@@ -74,12 +82,20 @@ pub fn mutant_timeout_ms(suite_ms: u64, baseline_ms: Option<u64>, multiple: u64,
 /// Apply a mutant at its byte span. Offsets read from `git show` count `\n` line ends. A checkout
 /// with `core.autocrlf` (the Git for Windows default) writes `\r\n`. When the span does not match
 /// and the file has `\r\n`, the same offsets are read again with each `\r\n` counted as one byte.
-pub fn apply_span(text: &str, start: usize, end: usize, original: &str, replacement: &str, direction: Direction) -> Result<(String, &'static str), String> {
+pub fn apply_span(
+    text: &str,
+    start: usize,
+    end: usize,
+    original: &str,
+    replacement: &str,
+    direction: Direction,
+) -> Result<(String, &'static str), String> {
     let applied = apply_exact(text, start, end, original, replacement, direction);
     if applied.is_ok() || !text.contains("\r\n") {
         return applied;
     }
-    let (Some(crlf_start), Some(crlf_end)) = (crlf_offset(text, start), crlf_offset(text, end)) else {
+    let (Some(crlf_start), Some(crlf_end)) = (crlf_offset(text, start), crlf_offset(text, end))
+    else {
         return applied;
     };
     apply_exact(text, crlf_start, crlf_end, original, replacement, direction).or(applied)
@@ -103,8 +119,19 @@ fn crlf_offset(text: &str, offset: usize) -> Option<usize> {
     None
 }
 
-fn apply_exact(text: &str, start: usize, end: usize, original: &str, replacement: &str, direction: Direction) -> Result<(String, &'static str), String> {
-    if start > end || end > text.len() || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+fn apply_exact(
+    text: &str,
+    start: usize,
+    end: usize,
+    original: &str,
+    replacement: &str,
+    direction: Direction,
+) -> Result<(String, &'static str), String> {
+    if start > end
+        || end > text.len()
+        || !text.is_char_boundary(start)
+        || !text.is_char_boundary(end)
+    {
         return Err("mutant range does not fit the file".into());
     }
     let span = &text[start..end];
@@ -122,7 +149,10 @@ fn apply_exact(text: &str, start: usize, end: usize, original: &str, replacement
         }
     };
     if use_forward && forward {
-        return Ok((crate::operators::apply(text, start, end, replacement), chosen));
+        return Ok((
+            crate::operators::apply(text, start, end, replacement),
+            chosen,
+        ));
     }
     if !use_forward && reverse {
         return Ok((crate::operators::apply(text, start, end, original), chosen));
@@ -137,12 +167,17 @@ pub fn affected_tests(package: &Path, tests_dir: &str, source_file: &str) -> Vec
         return Vec::new();
     }
     let module = python_module(source_file);
-    let base = Path::new(source_file).file_name().and_then(|name| name.to_str()).unwrap_or(source_file);
+    let base = Path::new(source_file)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(source_file);
     let stem = base.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(base);
     let mut found = Vec::new();
     let mut stack = vec![root];
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
@@ -159,12 +194,20 @@ pub fn affected_tests(package: &Path, tests_dir: &str, source_file: &str) -> Vec
             if !looks {
                 continue;
             }
-            let Ok(text) = fs::read_to_string(&path) else { continue };
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
             let hit = text.contains(base)
                 || text.contains(&format!("./{stem}"))
-                || module.as_ref().is_some_and(|module| contains_module(&text, module));
+                || module
+                    .as_ref()
+                    .is_some_and(|module| contains_module(&text, module));
             if hit {
-                let rel = path.strip_prefix(package).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+                let rel = path
+                    .strip_prefix(package)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
                 found.push(rel);
             }
         }
@@ -186,7 +229,8 @@ fn python_module(file: &str) -> Option<String> {
 }
 
 fn contains_module(text: &str, module: &str) -> bool {
-    text.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '.').any(|word| word == module)
+    text.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '.')
+        .any(|word| word == module)
 }
 
 #[derive(Clone, Debug)]
@@ -210,36 +254,84 @@ pub fn history_file(path: &Path) -> PathBuf {
 
 pub fn load_history(path: &Path) -> Vec<HistoryEntry> {
     let file = history_file(path);
-    let Ok(text) = fs::read_to_string(file) else { return Vec::new() };
-    let Ok(value) = crate::json::parse(&text) else { return Vec::new() };
-    let Some(crate::json::Value::Array(items)) = value.get("entries") else { return Vec::new() };
+    let Ok(text) = fs::read_to_string(file) else {
+        return Vec::new();
+    };
+    let Ok(value) = crate::json::parse(&text) else {
+        return Vec::new();
+    };
+    let Some(crate::json::Value::Array(items)) = value.get("entries") else {
+        return Vec::new();
+    };
     items
         .iter()
         .filter_map(|item| {
-            let id = item.get("id").and_then(crate::json::Value::as_str)?.to_string();
-            let outcome = item.get("outcome").and_then(crate::json::Value::as_str).unwrap_or("error").to_string();
-            let mutant_hash = item.get("mutantHash").and_then(crate::json::Value::as_str).unwrap_or("").to_string();
-            let direction = item.get("direction").and_then(crate::json::Value::as_str).map(str::to_string);
-            let agent = item.get("agent").and_then(crate::json::Value::as_str).map(str::to_string);
+            let id = item
+                .get("id")
+                .and_then(crate::json::Value::as_str)?
+                .to_string();
+            let outcome = item
+                .get("outcome")
+                .and_then(crate::json::Value::as_str)
+                .unwrap_or("error")
+                .to_string();
+            let mutant_hash = item
+                .get("mutantHash")
+                .and_then(crate::json::Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let direction = item
+                .get("direction")
+                .and_then(crate::json::Value::as_str)
+                .map(str::to_string);
+            let agent = item
+                .get("agent")
+                .and_then(crate::json::Value::as_str)
+                .map(str::to_string);
             let killed_by = match item.get("killedBy") {
-                Some(crate::json::Value::Array(names)) => names.iter().filter_map(crate::json::Value::as_str).map(str::to_string).collect(),
+                Some(crate::json::Value::Array(names)) => names
+                    .iter()
+                    .filter_map(crate::json::Value::as_str)
+                    .map(str::to_string)
+                    .collect(),
                 _ => Vec::new(),
             };
             let test_hashes = match item.get("testHashes") {
                 Some(crate::json::Value::Object(entries)) => entries
                     .iter()
-                    .filter_map(|(file, hash)| hash.as_str().map(|hash| (file.clone(), hash.to_string())))
+                    .filter_map(|(file, hash)| {
+                        hash.as_str().map(|hash| (file.clone(), hash.to_string()))
+                    })
                     .collect(),
                 _ => Vec::new(),
             };
-            Some(HistoryEntry { id, outcome, direction, mutant_hash, killed_by, test_hashes, agent })
+            Some(HistoryEntry {
+                id,
+                outcome,
+                direction,
+                mutant_hash,
+                killed_by,
+                test_hashes,
+                agent,
+            })
         })
         .collect()
 }
 
 /// Identity of a mutant. A patch file on disk wins, so a history row written from that patch still matches.
-pub fn patch_hash(patches: &Path, id: &str, file: &str, start: usize, end: usize, original: &str, replacement: &str) -> String {
-    for candidate in [patches.join("mutants").join(format!("{id}.patch")), patches.join(format!("{id}.patch"))] {
+pub fn patch_hash(
+    patches: &Path,
+    id: &str,
+    file: &str,
+    start: usize,
+    end: usize,
+    original: &str,
+    replacement: &str,
+) -> String {
+    for candidate in [
+        patches.join("mutants").join(format!("{id}.patch")),
+        patches.join(format!("{id}.patch")),
+    ] {
         if let Ok(bytes) = fs::read(&candidate) {
             return hash::sha256_hex(&bytes);
         }
@@ -247,7 +339,13 @@ pub fn patch_hash(patches: &Path, id: &str, file: &str, start: usize, end: usize
     mutant_hash(file, start, end, original, replacement)
 }
 
-pub fn mutant_hash(file: &str, start: usize, end: usize, original: &str, replacement: &str) -> String {
+pub fn mutant_hash(
+    file: &str,
+    start: usize,
+    end: usize,
+    original: &str,
+    replacement: &str,
+) -> String {
     hash::sha256_hex(format!("{file}\0{start}\0{end}\0{original}\0{replacement}").as_bytes())
 }
 
@@ -259,7 +357,9 @@ pub fn reusable(entry: &HistoryEntry, hash_value: &str, package: &Path) -> bool 
         return false;
     }
     for (file, expected) in &entry.test_hashes {
-        let Some(actual) = file_hash(package, file) else { return false };
+        let Some(actual) = file_hash(package, file) else {
+            return false;
+        };
         if actual != *expected {
             return false;
         }
@@ -288,14 +388,29 @@ pub fn copy_history_map(history: &Path, out: &Path) {
 }
 
 /// Node's per-test clock. A longer `timeout:` in a test file raises it, and the suite clock caps it.
-pub fn node_test_timeout_ms(package: &Path, files: &[String], test_timeout_ms: u64, suite_timeout_ms: u64) -> u64 {
+pub fn node_test_timeout_ms(
+    package: &Path,
+    files: &[String],
+    test_timeout_ms: u64,
+    suite_timeout_ms: u64,
+) -> u64 {
     let mut declared = 0u64;
     for rel in files {
-        let Ok(text) = fs::read_to_string(package.join(rel)) else { continue };
+        let Ok(text) = fs::read_to_string(package.join(rel)) else {
+            continue;
+        };
         for line in text.lines() {
-            let Some(rest) = line.split("timeout").nth(1) else { continue };
-            let Some(rest) = rest.trim_start().strip_prefix(':') else { continue };
-            let digits: String = rest.trim_start().chars().take_while(|ch| ch.is_ascii_digit() || *ch == '_').collect();
+            let Some(rest) = line.split("timeout").nth(1) else {
+                continue;
+            };
+            let Some(rest) = rest.trim_start().strip_prefix(':') else {
+                continue;
+            };
+            let digits: String = rest
+                .trim_start()
+                .chars()
+                .take_while(|ch| ch.is_ascii_digit() || *ch == '_')
+                .collect();
             if let Ok(value) = digits.replace('_', "").parse::<u64>() {
                 declared = declared.max(value);
             }
@@ -305,7 +420,11 @@ pub fn node_test_timeout_ms(package: &Path, files: &[String], test_timeout_ms: u
     if suite_timeout_ms > 0 && chosen > suite_timeout_ms {
         chosen = suite_timeout_ms;
     }
-    if chosen == 0 { test_timeout_ms } else { chosen }
+    if chosen == 0 {
+        test_timeout_ms
+    } else {
+        chosen
+    }
 }
 
 pub fn split_argv(command: &str) -> Vec<String> {
@@ -316,15 +435,23 @@ pub fn split_argv(command: &str) -> Vec<String> {
 pub fn git_relative(root: &Path, file: &Path) -> String {
     let root = plain(root);
     let file = plain(file);
-    let root_text = root.to_string_lossy().trim_end_matches(['/', '\\']).to_string();
+    let root_text = root
+        .to_string_lossy()
+        .trim_end_matches(['/', '\\'])
+        .to_string();
     let file_text = file.to_string_lossy().to_string();
     let root_key = root_text.to_ascii_lowercase();
     let file_key = file_text.to_ascii_lowercase();
     if let Some(rest) = file_key.strip_prefix(&root_key) {
         let start = file_text.len() - rest.len();
-        return file_text[start..].trim_start_matches(['/', '\\']).replace('\\', "/");
+        return file_text[start..]
+            .trim_start_matches(['/', '\\'])
+            .replace('\\', "/");
     }
-    file.file_name().and_then(|name| name.to_str()).unwrap_or("").to_string()
+    file.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("")
+        .to_string()
 }
 
 fn plain(path: &Path) -> PathBuf {
@@ -347,7 +474,8 @@ mod tests {
         assert_eq!(chosen, "forward");
         assert!(forward.contains("||"));
         let reversed_source = "return a || b;";
-        let (back, chosen) = apply_span(reversed_source, start, end, "&&", "||", Direction::Reverse).unwrap();
+        let (back, chosen) =
+            apply_span(reversed_source, start, end, "&&", "||", Direction::Reverse).unwrap();
         assert_eq!(chosen, "reverse");
         assert!(back.contains("&&"), "{back}");
         assert!(apply_span(text, start, end, "&&", "||", Direction::Reverse).is_err());
@@ -358,7 +486,8 @@ mod tests {
         let committed = "fn a() {\n    let x = 1;\n    x > 0 && x < 9\n}\n";
         let start = committed.find("&&").unwrap();
         let checkout = committed.replace('\n', "\r\n");
-        let (updated, chosen) = apply_span(&checkout, start, start + 2, "&&", "||", Direction::Auto).unwrap();
+        let (updated, chosen) =
+            apply_span(&checkout, start, start + 2, "&&", "||", Direction::Auto).unwrap();
         assert_eq!(chosen, "forward");
         assert_eq!(updated, checkout.replace("&&", "||"));
         assert!(apply_span(&checkout, start, start + 2, "<", ">", Direction::Forward).is_err());

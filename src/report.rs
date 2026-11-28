@@ -39,13 +39,35 @@ fn parse_line(line: &str) -> Option<Report> {
     let mut failures = Vec::new();
     for item in failed {
         let Value::Object(_) = item else { continue };
-        let name = item.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-        let file = item.get("file").and_then(Value::as_str).unwrap_or("").to_string();
-        let static_load = item.get("staticLoad").and_then(Value::as_bool).unwrap_or(false);
-        failures.push(Failure { name, file, static_load });
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let file = item
+            .get("file")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let static_load = item
+            .get("staticLoad")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        failures.push(Failure {
+            name,
+            file,
+            static_load,
+        });
     }
-    let fail = value.get("fail").and_then(Value::as_int).unwrap_or(failures.len() as i64);
-    Some(Report { tests, fail, failures })
+    let fail = value
+        .get("fail")
+        .and_then(Value::as_int)
+        .unwrap_or(failures.len() as i64);
+    Some(Report {
+        tests,
+        fail,
+        failures,
+    })
 }
 
 pub fn judge_baseline(report: &Report) -> Baseline {
@@ -61,19 +83,34 @@ pub fn judge_baseline(report: &Report) -> Baseline {
 /// Timeout is applied by the caller before this. `tests == 0` is an error.
 pub fn judge_mutant(report: &Report) -> Judgement {
     if report.tests <= 0 {
-        return Judgement { verdict: Verdict::Error, killed_by: Vec::new() };
+        return Judgement {
+            verdict: Verdict::Error,
+            killed_by: Vec::new(),
+        };
     }
     if !failing(report) {
-        return Judgement { verdict: Verdict::Survived, killed_by: Vec::new() };
+        return Judgement {
+            verdict: Verdict::Survived,
+            killed_by: Vec::new(),
+        };
     }
     let killed_by = killed_names(report);
     if !killed_by.is_empty() {
-        return Judgement { verdict: Verdict::Killed, killed_by };
+        return Judgement {
+            verdict: Verdict::Killed,
+            killed_by,
+        };
     }
     if !report.failures.is_empty() && report.failures.iter().all(|item| item.static_load) {
-        return Judgement { verdict: Verdict::Unviable, killed_by: Vec::new() };
+        return Judgement {
+            verdict: Verdict::Unviable,
+            killed_by: Vec::new(),
+        };
     }
-    Judgement { verdict: Verdict::Error, killed_by: Vec::new() }
+    Judgement {
+        verdict: Verdict::Error,
+        killed_by: Vec::new(),
+    }
 }
 
 fn failing(report: &Report) -> bool {
@@ -87,11 +124,12 @@ fn killed_names(report: &Report) -> Vec<String> {
             continue;
         }
         let file = failure.file.replace('\\', "/");
-        let shown = if file.is_empty() || failure.name.contains("::") || failure.name.contains(&file) {
-            failure.name.clone()
-        } else {
-            format!("{file}::{}", failure.name)
-        };
+        let shown =
+            if file.is_empty() || failure.name.contains("::") || failure.name.contains(&file) {
+                failure.name.clone()
+            } else {
+                format!("{file}::{}", failure.name)
+            };
         if !names.iter().any(|have| have == &shown) {
             names.push(shown);
         }
@@ -119,7 +157,10 @@ mod tests {
         );
         let judged = judge_mutant(&parse(&assertion).unwrap());
         assert_eq!(judged.verdict, Verdict::Killed);
-        assert_eq!(judged.killed_by, vec!["tests/test_a.py::test_one".to_string()]);
+        assert_eq!(
+            judged.killed_by,
+            vec!["tests/test_a.py::test_one".to_string()]
+        );
 
         let value = line(
             r#"[{"name":"tests/test_a.py::test_one","file":"tests/test_a.py","line":4,"staticLoad":false}]"#,
@@ -128,7 +169,10 @@ mod tests {
         );
         let judged = judge_mutant(&parse(&value).unwrap());
         assert_eq!(judged.verdict, Verdict::Killed);
-        assert_eq!(judged.killed_by, vec!["tests/test_a.py::test_one".to_string()]);
+        assert_eq!(
+            judged.killed_by,
+            vec!["tests/test_a.py::test_one".to_string()]
+        );
     }
 
     #[test]
@@ -138,13 +182,19 @@ mod tests {
             1,
             1,
         );
-        assert_eq!(judge_mutant(&parse(&syntax).unwrap()).verdict, Verdict::Unviable);
+        assert_eq!(
+            judge_mutant(&parse(&syntax).unwrap()).verdict,
+            Verdict::Unviable
+        );
         let import = line(
             r#"[{"name":"tests/test_a.py::test_one","file":"src/a.py","line":1,"staticLoad":true}]"#,
             1,
             1,
         );
-        assert_eq!(judge_mutant(&parse(&import).unwrap()).verdict, Verdict::Unviable);
+        assert_eq!(
+            judge_mutant(&parse(&import).unwrap()).verdict,
+            Verdict::Unviable
+        );
         let empty = line("[]", 0, 0);
         let judged = judge_mutant(&parse(&empty).unwrap());
         assert_eq!(judged.verdict, Verdict::Error);
@@ -158,7 +208,10 @@ mod tests {
         assert_eq!(judge_mutant(&report).verdict, Verdict::Survived);
         assert_eq!(judge_baseline(&report), Baseline::Green);
         let mixed = format!(".F\n{green}");
-        assert_eq!(judge_mutant(&parse(&mixed).unwrap()).verdict, Verdict::Survived);
+        assert_eq!(
+            judge_mutant(&parse(&mixed).unwrap()).verdict,
+            Verdict::Survived
+        );
         let red = parse(&line(
             r#"[{"name":"tests/test_a.py::test_one","staticLoad":false}]"#,
             1,
@@ -166,6 +219,9 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(judge_baseline(&red), Baseline::Red);
-        assert_eq!(judge_baseline(&parse(&line("[]", 0, 0)).unwrap()), Baseline::NoReport);
+        assert_eq!(
+            judge_baseline(&parse(&line("[]", 0, 0)).unwrap()),
+            Baseline::NoReport
+        );
     }
 }
