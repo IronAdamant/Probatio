@@ -26,6 +26,9 @@ jobs:
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org
+      # Node 22 ships npm 10.x. Trusted publishing needs npm >= 11.5.1.
+      - name: Upgrade npm for trusted publishing
+        run: npm install -g npm@^11.5.1 && npm --version
       - name: Download GitHub release assets
         env:
           GH_TOKEN: ${{ github.token }}
@@ -41,13 +44,14 @@ jobs:
           ls -l assets
       - name: Publish npm packages
         env:
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           PROBATIO_TAG: ${{ inputs.tag }}
           PROBATIO_ASSETS: assets
         run: |
-          if [ -z "${NPM_TOKEN:-}" ]; then
-            echo "NPM_TOKEN is not set. Skipping npm publish."
-            exit 0
+          set -euo pipefail
+          # setup-node writes an _authToken npmrc entry. A missing or stale
+          # token overrides OIDC and npm then returns E404 on publish.
+          unset NODE_AUTH_TOKEN NPM_TOKEN || true
+          if [ -n "${NPM_CONFIG_USERCONFIG:-}" ] && [ -f "${NPM_CONFIG_USERCONFIG}" ]; then
+            sed -i '/_authToken/d' "${NPM_CONFIG_USERCONFIG}" || true
           fi
           bash scripts/npm-publish.sh
