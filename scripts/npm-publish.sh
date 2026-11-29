@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Publish the platform packages, then the main probatio package.
-# A missing NPM_TOKEN skips. Release assets are copied in first.
+# In GitHub Actions this uses npm trusted publishing (OIDC). Do not set
+# NPM_TOKEN or NODE_AUTH_TOKEN; a token overrides OIDC and can fail with E404.
+# Release assets are copied in first.
 # PROBATIO_ASSETS defaults to ./assets, where the release workflow downloads them.
 # PROBATIO_TAG is the tag to check (v0.5.0). A tag push falls back to GITHUB_REF_NAME.
 # NPM_PUBLISH_DRY_RUN=1 packs and prints the publish plan without uploading.
@@ -14,12 +16,10 @@ if [ "${NPM_PUBLISH_DRY_RUN:-}" = "1" ]; then
   dry=1
 fi
 
-if [ "$dry" -eq 0 ] && [ -z "${NPM_TOKEN:-}" ]; then
-  echo "NPM_TOKEN is not set. Skipping npm publish."
-  exit 0
-fi
-if [ -n "${NPM_TOKEN:-}" ]; then
-  export NODE_AUTH_TOKEN="${NODE_AUTH_TOKEN:-$NPM_TOKEN}"
+# A stale token in the environment wins over OIDC.
+unset NODE_AUTH_TOKEN NPM_TOKEN || true
+if [ -n "${NPM_CONFIG_USERCONFIG:-}" ] && [ -f "${NPM_CONFIG_USERCONFIG}" ]; then
+  sed -i '/_authToken/d' "${NPM_CONFIG_USERCONFIG}" || true
 fi
 
 version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
