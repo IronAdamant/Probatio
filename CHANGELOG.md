@@ -6,6 +6,14 @@ Versions on npm, newest first. `0.4.0` was the crate version in git and was not 
 
 The version in git moved `0.1.0` at `922a301`, back to `0.0.5` at `c786540`, then `0.1.0` again at `4e0bd47`. npm never published the in-between `0.1.0` at `922a301`.
 
+## Unreleased
+
+Documents, workflow text and tests only. The binary and the MCP tool text are unchanged, so there is no version bump.
+
+- The TypeScript comparison is gone. `scripts/benchmark.rs` (the `benchmark` example, which started the old program under Node) and `docs/builders.md` (how to build the TypeScript program) are deleted. The README Benchmarks table and `scripts/benchmark_results.md` show the recorded Rust numbers only.
+- `MIGRATION.md` and the README no longer name the `typescript-legacy` branch; the TypeScript releases on npm are described as frozen and unsupported. The 0.5.0 entry below keeps its recorded TypeScript timings as history.
+- `tests/no_legacy.rs` fails if a workflow, script, example or test names the old tag or branch or starts the old program, and holds a fixed startup speed floor that starts only the Rust binary.
+
 ## 0.10.0 (2026-11-29)
 
 From a field report by the lead of a two-day session with up to sixty agents on a large Rust workspace. A failed run sat finished for half an hour because nothing reached the agent; the owner's requirement was "Probatio must automatically tell you." `schemaVersion` stays 2: fields were added; `job_status` statuses changed (below). The earlier unreleased entries (A/B runs on Python projects) follow and are part of this version.

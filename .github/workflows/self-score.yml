@@ -1,7 +1,6 @@
 name: self-score
 
-# The TypeScript self-score campaign is not this binary. This workflow runs the Rust suite.
-# A later ledger rescore is a separate decision.
+# The Rust suite. Older TypeScript releases are not scored or run here.
 
 on:
   push:

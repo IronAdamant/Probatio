@@ -4,7 +4,7 @@ This list is the difference between the last TypeScript program and the Rust bin
 
 | | |
 | --- | --- |
-| TypeScript | Commit `c5cd175` (full hash `c5cd1755146082282332a2f6098981917c5bc03a`). npm package `probatio` 0.3.0. Branch `typescript-legacy` points at that commit. |
+| TypeScript | Commit `c5cd175` (full hash `c5cd1755146082282332a2f6098981917c5bc03a`). npm package `probatio` 0.3.0. That release is frozen: the TypeScript program is not part of this repository and is not supported. |
 | Rust | Crate 0.10.0 on `main`. The MCP server reports that version. |
 
 Evidence used: `src/` and `schemas/` at `c5cd175`, the same paths in this tree, pull requests 2, 3, and 5, `CHANGELOG.md`, and the benchmark notes in `README.md`. Pull request 2 is the parity pass. A row there marked fixed is listed here only when this tree still differs from `c5cd175`. Pull request 1 fixed a Rust baseline check for dash (`: not found`). The TypeScript runner already treated that phrase as a missing tool, so it is not a difference.
@@ -173,7 +173,7 @@ Core operators stay the default, so earlier ids do not move for a core run. Wide
 
 ## Benchmarks
 
-Five runs of each command on one machine are in the `README.md` benchmark table and in `CHANGELOG.md` under 0.5.0. TypeScript was `c5cd175` under Node 22.23.4. Rust was `target/release/probatio` from this checkout. Linux 6.12, x86_64, 4 cores, Intel Xeon, 16 GB. Kill counts matched on every scored run. `--no-confirm` was on for the run rows. Peak RSS and the raw envelopes are in `scripts/benchmark_results.md`. That table is a measurement of those commands on that machine. It is not a claim about any other suite.
+The TypeScript timings were measured once, on one machine, and are recorded in `CHANGELOG.md` under 0.5.0 (five runs per command, TypeScript `c5cd175` under Node 22.23.4, Linux 6.12, x86_64, 4 cores, Intel Xeon, 16 GB). Kill counts matched on every scored run. Nothing in this repository runs the TypeScript program, so those figures are not repeated. Current Rust figures are in the `README.md` benchmark table. That table is a measurement of those commands on that machine. It is not a claim about any other suite.
 
 ## Schema text that was not updated
 
