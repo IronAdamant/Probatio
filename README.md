@@ -141,26 +141,26 @@ probatio: disable cli, diagnostics
 
 ## Benchmarks
 
-Five runs of each command on one machine, median milliseconds with the min and max in parentheses. TypeScript is commit `c5cd175` (`node /tmp/probatio-ts/dist/cli.js`, Node 22.23.4). Rust is `target/release/probatio` from this checkout. The machine was Linux 6.12, x86_64, 4 cores, Intel Xeon, 16 GB. Peak RSS and the raw envelopes are in [scripts/benchmark_results.md](scripts/benchmark_results.md). Re-run with `cargo run --release --example benchmark`.
+Five runs of each command on one machine, median milliseconds with the min and max in parentheses. Rust is `target/release/probatio`. The machine was Linux 6.12, x86_64, 4 cores, Intel Xeon, 16 GB. Peak RSS is in [scripts/benchmark_results.md](scripts/benchmark_results.md). `cargo test` holds a fixed speed floor (`tests/no_legacy.rs`) far above these medians, so only a large slowdown fails it.
 
-Kill counts matched on every scored run. `--no-confirm` is on for the run rows so the clock is the suite, not the confirmation rerun. The JS run was measured again after that command gained `--test-concurrency` and `--test-timeout`; the count stayed 2 killed and 4 survived. itsdangerous is Pallets itsdangerous at the depth-1 checkout used here: 10 mutants in 8 files, so `--max-mutants 20` did not drop any.
+`--no-confirm` is on for the run rows so the clock is the suite, not the confirmation rerun. Every scored run killed the same mutants each time: JS and Python samples 2 killed and 4 survived, itsdangerous 7 killed and 3 survived. itsdangerous is Pallets itsdangerous at the depth-1 checkout used here: 10 mutants in 8 files, so `--max-mutants 20` did not drop any.
 
-| Command | TypeScript | Rust |
-| --- | --- | --- |
-| startup, `schema` | 287 (287–297) | 11 (11–11) |
-| generate, JS sample, 6 mutants | 307 (307–308) | 11 (11–11) |
-| generate, Python sample, 6 mutants | 307 (297–308) | 11 (11–11) |
-| run, JS sample, 2 killed / 4 survived | 832 (823–853) | 743 (722–762) |
-| run, Python sample, 2 killed / 4 survived | 1429 (1418–1450) | 1130 (1090–1171) |
-| run, Python sample, `--workers 4`, same 2 killed | 805 (796–851) | 491 (471–495) |
-| generate, itsdangerous `src`, 10 mutants | 369 (360–371) | 21 (21–21) |
-| run, itsdangerous, 7 killed / 3 survived | 7568 (7528–7625) | 7003 (6995–7049) |
+| Command | Rust |
+| --- | --- |
+| startup, `schema` | 11 (11–11) |
+| generate, JS sample, 6 mutants | 11 (11–11) |
+| generate, Python sample, 6 mutants | 11 (11–11) |
+| run, JS sample, 2 killed / 4 survived | 743 (722–762) |
+| run, Python sample, 2 killed / 4 survived | 1130 (1090–1171) |
+| run, Python sample, `--workers 4`, same 2 killed | 491 (471–495) |
+| generate, itsdangerous `src`, 10 mutants | 21 (21–21) |
+| run, itsdangerous, 7 killed / 3 survived | 7003 (6995–7049) |
 
 ## More
 
 - [AGENTS.md](AGENTS.md): the agent contract, including suite discovery, line maps, and every CLI command.
 - [docs/reference.md](docs/reference.md): what each command prints, discovery, results, stops, and line maps.
-- [MIGRATION.md](MIGRATION.md): differences from the TypeScript program (npm 0.3.0, branch `typescript-legacy`).
+- [MIGRATION.md](MIGRATION.md): differences from the TypeScript program (npm 0.3.0, frozen and unsupported).
 - [CHANGELOG.md](CHANGELOG.md) and [docs/releasing.md](docs/releasing.md).
 
 MIT licensed.
