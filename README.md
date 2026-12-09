@@ -60,6 +60,19 @@ mutate_patch {"package": "/work/game/crates/engine", "patch": "<git diff HEAD~1 
   -> "Killed: library::lock_is_released failed with the diff applied and passed without it."
 ```
 
+Seeded faults written by hand go in one call: give `faults`, a list of faults, each `{file, line, replacement}` (`line` is 1-based, as the file stands now, uncommitted edits included; `replacement` is that line's new text), and optionally `tests` for that fault and `expect`, text the line must hold now, so a stale line number is refused instead of seeding the wrong line. The named tests run once with no fault (they must pass), then each fault alone in the mutant tree. Survivors come first, each with the sentence a reviewer pastes; a fault that cannot be seeded (file missing, line out of range, `expect` not there) is refused on its own and the rest still run:
+
+```text
+mutate_patch {"package": "/work/game/crates/engine", "tests": ["fuel::burn"], "faults": [
+  {"file": "src/fuel.rs", "line": 25, "replacement": "    if level <= limit {", "expect": "level < limit"},
+  {"file": "src/fuel.rs", "line": 40, "replacement": "    Ok(0)", "tests": ["fuel::refill"]}]}
+  -> "1 of 2 seeded faults survived: src/fuel.rs:25. 1 killed."
+     faults: [{"id": "fault-1", "file": "src/fuel.rs", "line": 25, "outcome": "survived", "says": "`if level < limit {` became `if level <= limit {` at src/fuel.rs:25 and no test noticed: fuel::burn passes with it."},
+              {"id": "fault-2", "outcome": "killed", "killedBy": ["fuel::refill"], ...}], "resultFile": "...", "evidence": "probatio:.probatio/faults/crates/engine/run#survivors"
+```
+
+The CLI form is `probatio mutate patch --faults=<JSON array>` (or `--faults <file>` holding one), with `--tests` as for a diff.
+
 A call that runs tests answers once, when the run ends (up to six hours). Claude Code moves a long call to the background and tells the agent when it returns, so the result, or the failure, arrives without being asked for. Every answer has `status` (`completed`, `failed`, `running`, `cancelled`, or `not_found`) and a one-line `summary`; a failed run's summary starts `Failed:` and ends with `Next:` and the step to take. `waitSeconds` gives an early answer with a `job_id`; `job_status` with that id then waits for the end (start it once; do not poll), and `waitSeconds: 0` reads progress:
 
 ```text
@@ -117,7 +130,7 @@ More than 30 mutants with no line map stop before the first mutant: pass `serial
 | `diagnostics` | `schema` | none |
 | `cli` | `probatio` (any CLI command by argv: ledger, golden, matrix, queue, check-kill, verify-change, ...) | none |
 
-No group overlaps another tool in the suite, so the shared names (`locks`, `notes`, `tasks`, `messages`, `history`) are not used. `tools/list` is 9592 bytes with every group on, 8918 with `cli` off, 9299 with `diagnostics` off, and 8625 with only `core` (0.8.1: 6538 with every group on; `mutate_patch` and the new `mutate_diff` arguments are the difference).
+No group overlaps another tool in the suite, so the shared names (`locks`, `notes`, `tasks`, `messages`, `history`) are not used. `tools/list` is 11398 bytes with every group on, 10705 with `cli` off, 11069 with `diagnostics` off, and 10376 with only `core` (0.10.0: 10787 with every group on; `mutate_patch`'s `faults` is the difference).
 
 An operator sets `PROBATIO_TOOLS` (an allowlist; `core` is always added) or `PROBATIO_DISABLE` in the client's `env` block. Names are groups or tool names, commas or spaces, any case. An unknown name, or `core`, stops the server with one line on stderr and exit code 2.
 

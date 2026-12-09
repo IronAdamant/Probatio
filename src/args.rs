@@ -185,7 +185,9 @@ pub fn command_flags(command: &str) -> Option<&'static [(&'static str, bool)]> {
         ]),
         "mutate.patch" => Some(&[
             ("package", false),
-            ("patch", true),
+            ("patch", false),
+            ("faults", false),
+            ("out", false),
             ("tests", false),
             ("suite-command", false),
             ("timeout-ms", false),
