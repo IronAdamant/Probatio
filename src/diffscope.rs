@@ -34,7 +34,16 @@ pub fn probatio_dir(package: &Path) -> PathBuf {
 /// `mutate diff`'s default out: `<probatio dir>/diff`, then the package's path from the root, so
 /// two packages of one checkout do not share a directory.
 pub fn default_diff_out(package: &Path) -> PathBuf {
-    let base = probatio_dir(package).join("diff");
+    default_out(package, "diff")
+}
+
+/// `mutate patch --faults`'s default out: `<probatio dir>/faults`, then the package's path.
+pub fn default_faults_out(package: &Path) -> PathBuf {
+    default_out(package, "faults")
+}
+
+fn default_out(package: &Path, kind: &str) -> PathBuf {
+    let base = probatio_dir(package).join(kind);
     let Some(root) = crate::worktree::toplevel(package) else {
         return base;
     };
@@ -1622,7 +1631,7 @@ fn survivors(
 }
 
 /// `probatio:<run out, from the project root>#survivors`, the pointer Adsertio reads.
-fn evidence_pointer(package: &Path, run_out: &Path) -> String {
+pub(crate) fn evidence_pointer(package: &Path, run_out: &Path) -> String {
     let root = crate::worktree::toplevel(package).unwrap_or_else(|| package.to_path_buf());
     let root = root.canonicalize().unwrap_or(root);
     let out = run_out

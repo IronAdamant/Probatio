@@ -2258,6 +2258,138 @@ pub(crate) fn score_patch(call: &PatchCall) -> Result<PatchScore, String> {
     })
 }
 
+/// One seeded fault of `mutate patch --faults`, already checked against your tree: `file` from
+/// the package, the byte span of the line (its line end left out), and the suite with the
+/// fault's test names in it.
+pub(crate) struct FaultSpec {
+    /// `fault-<n>`, n its place in the caller's list.
+    pub id: String,
+    pub file: String,
+    pub start: usize,
+    pub end: usize,
+    pub original: String,
+    pub replacement: String,
+    pub suite: String,
+}
+
+/// A list of seeded faults: one baseline, then each fault alone in the same tree.
+pub(crate) struct FaultCall<'a> {
+    pub package: &'a Path,
+    /// The suite with every fault's test names in it: the baseline, which must pass.
+    pub baseline: String,
+    pub timeout: Duration,
+    pub confirm: bool,
+    pub faults: &'a [FaultSpec],
+}
+
+#[derive(Clone)]
+pub(crate) struct FaultScore {
+    pub verdict: Verdict,
+    pub killed_by: Vec<String>,
+    pub duration_ms: u64,
+    pub output: String,
+}
+
+/// Make a tree, run the baseline suite there with no fault (it must pass), then each fault
+/// alone, restoring the tree after each. `scored` is told each result as it lands. Your tree is
+/// never written. Returns the tree and the baseline's time.
+pub(crate) fn score_faults(
+    call: &FaultCall,
+    baseline_done: &mut dyn FnMut(u64),
+    scored: &mut dyn FnMut(usize, &FaultScore),
+) -> Result<(TreeInfo, u64), String> {
+    let Some(first) = call.faults.first() else {
+        return Err("No fault to seed.".into());
+    };
+    let (repo, git) = tree_source(call.package);
+    let place = Place {
+        git,
+        repo: &repo,
+        package: call.package,
+        timeout: call.timeout,
+        deadline: None,
+    };
+    let mut snapshot: HashMap<String, Vec<u8>> = HashMap::new();
+    for fault in call.faults {
+        if let Ok(bytes) = fs::read(call.package.join(&fault.file)) {
+            snapshot.insert(tree_rel(&fault.file, &place), bytes);
+        }
+    }
+    let mut slots = ready_slot(&place, snapshot)?;
+    let slot = &mut slots[0];
+    let tree = TreeInfo::of(slot);
+    let job = plain_job(call.package, &call.baseline, &first.file)?;
+    let clock = place
+        .timeout
+        .saturating_mul(10)
+        .max(Duration::from_secs(1800));
+    let check = Place {
+        timeout: clock,
+        ..place
+    };
+    let started = Instant::now();
+    let base = score_in_slot(
+        &ScoreJob {
+            confirm: false,
+            ..job
+        },
+        slot,
+        &check,
+    )?;
+    let baseline_ms = duration_ms(started.elapsed());
+    match base.kind {
+        Verdict::Survived => {}
+        Verdict::Killed => {
+            return Err(format!(
+                "The tests fail with no fault seeded, so no fault can be scored.{} Fix them or name tests that pass, then make the same call.",
+                if base.killed_by.is_empty() { String::new() } else { format!(" Failing: {}.", base.killed_by.join(", ")) }
+            ))
+        }
+        Verdict::Timeout => {
+            return Err(format!(
+                "The tests did not finish within {} s with no fault seeded. Nothing was scored. Raise timeoutMs, or name fewer tests.",
+                clock.as_secs()
+            ))
+        }
+        other => {
+            return Err(format!(
+                "The tests did not run cleanly with no fault seeded ({}). Nothing was scored. Last output: {}",
+                other.as_str(),
+                base.output
+            ))
+        }
+    }
+    baseline_done(baseline_ms);
+    for (index, fault) in call.faults.iter().enumerate() {
+        let mut job = plain_job(call.package, &fault.suite, &fault.file)?;
+        job.confirm = call.confirm;
+        job.mutant.id = fault.id.clone();
+        job.mutant.start = fault.start;
+        job.mutant.end = fault.end;
+        job.mutant.original = fault.original.clone();
+        job.mutant.replacement = fault.replacement.clone();
+        let result = score_in_slot(&job, slot, &place)?;
+        let mut verdict = result.kind;
+        if verdict == Verdict::Error
+            && result.cause == "build"
+            && names_the_file_text(&result.output, &fault.file)
+        {
+            verdict = Verdict::Unviable;
+        }
+        scored(
+            index,
+            &FaultScore {
+                verdict,
+                killed_by: result.killed_by,
+                duration_ms: result.duration_ms,
+                output: result.output,
+            },
+        );
+    }
+    drop(slots);
+    Ok((tree, baseline_ms))
+}
+
 fn patch_options(reverse: bool, prefix: &str, loose: bool) -> Vec<String> {
     let mut options = Vec::new();
     if reverse {

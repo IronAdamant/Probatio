@@ -17,7 +17,7 @@ use crate::json::{self, Value};
 const PROTOCOLS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
 const LINE_MAP_BODY: &str = "{\"lines\":[1]}\n";
 
-const INSTRUCTIONS: &str = "Probatio answers \"would a test fail if this line were wrong?\": it seeds faults (one small code change at a time, in a separate tree), runs the project's own tests, and names the changed lines no test holds, which grep and coverage cannot. The package (default: the git root of the working directory) is never edited. After editing code, call mutate_diff (estimate: true first gives the count, the time, and the number of builds). It tries whole-function defaults first, which finds tests that cannot fail. To check that a test holds a fix, mutate_patch with the fix undone. For a whole package: mutate_generate, then mutate_run, then mutate_tally. Calls that run tests answer when the run ends (the host backgrounds a long call and tells you when it returns); waitSeconds gives an early answer with job_id, and job_status with that job_id waits for the end. Do not poll. Read status and summary in each reply; status failed means stop and show them.";
+const INSTRUCTIONS: &str = "Probatio answers \"would a test fail if this line were wrong?\": it seeds faults (one small code change at a time, in a separate tree), runs the project's own tests, and names the changed lines no test holds, which grep and coverage cannot. The package (default: the git root of the working directory) is never edited. After editing code, call mutate_diff (estimate: true first gives the count, the time, and the number of builds). It tries whole-function defaults first, which finds tests that cannot fail. To check that a test holds a fix, mutate_patch with the fix undone. For seeded faults written by hand (a list of faults: file, line, replacement), mutate_patch with faults seeds each alone and says which test fails and which survived. For a whole package: mutate_generate, then mutate_run, then mutate_tally. Calls that run tests answer when the run ends (the host backgrounds a long call and tells you when it returns); waitSeconds gives an early answer with job_id, and job_status with that job_id waits for the end. Do not poll. Read status and summary in each reply; status failed means stop and show them.";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
@@ -25,6 +25,8 @@ enum Kind {
     Int,
     Bool,
     StrArray,
+    /// `faults`: an array of `{file, line, replacement, tests?, expect?}` objects.
+    Faults,
 }
 
 impl Kind {
@@ -33,7 +35,7 @@ impl Kind {
             Kind::Str => "string",
             Kind::Int => "integer",
             Kind::Bool => "boolean",
-            Kind::StrArray => "array",
+            Kind::StrArray | Kind::Faults => "array",
         }
     }
 }
@@ -94,10 +96,11 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "mutate_patch",
         group: CORE,
-        description: "Does a test hold this fix? Applies a unified diff (the fix undone, or a seeded fault) in a separate tree and runs the named tests (or the suite) without it, where they must pass, and with it. outcome killed: a test failed with the diff; survived: none noticed. Package not edited. Answers when the run ends.",
+        description: "Does a test hold this fix? Give a unified diff (patch: the fix undone) or a list of faults (faults: file, line, replacement) to seed these faults and say which test fails, each alone in a separate tree. The named tests (or the suite) run without it, where they must pass, and with it. killed: a test failed, and which; survived: none noticed (survivors first); did not build. Package not edited. Answers when the run ends.",
         props: &[
             Prop { key: "package", kind: Kind::Str, help: "Project whose tests should notice the diff. Default: the git root of the working directory." },
-            Prop { key: "patch", kind: Kind::Str, help: "A unified diff (git diff output), or the path of a file that holds one. Paths from the checkout top or the package." },
+            Prop { key: "patch", kind: Kind::Str, help: "A unified diff (git diff output), or the path of a file that holds one. Paths from the checkout top or the package. Pass patch or faults." },
+            Prop { key: "faults", kind: Kind::Faults, help: "Seeded faults, each scored alone: file (from the checkout top or the package), line (1-based, as the file stands now), replacement (the line's new text), tests (overrides tests), expect (text the line holds now, else that fault is refused)." },
             Prop { key: "tests", kind: Kind::StrArray, help: "Test names to run. They go at {tests} in suiteCommand, after -- for cargo test, or at the end for pytest. Default: the whole suite." },
             Prop { key: "reverse", kind: Kind::Bool, help: "Apply the diff in reverse: pass a fix's own diff to undo the fix. Default false." },
             Prop { key: "suiteCommand", kind: Kind::Str, help: "Test command. Default: .probatio.json suiteCommand, else found from the package root." },
@@ -106,7 +109,7 @@ const TOOLS: &[ToolSpec] = &[
             Prop { key: "lowPriority", kind: Kind::Bool, help: LOW_PRIORITY_HELP },
             Prop { key: "waitSeconds", kind: Kind::Int, help: WAIT_HELP },
         ],
-        required: &["patch"],
+        required: &[],
     },
     ToolSpec {
         name: "mutate_generate",
@@ -780,6 +783,19 @@ fn watch_of(argv: &[String]) -> jobs::Watch {
         && argv.get(1).map(String::as_str) == Some("diff");
     let run = argv.first().map(String::as_str) == Some("mutate")
         && matches!(argv.get(1).map(String::as_str), Some("run" | "sealed"));
+    let faults = argv.first().map(String::as_str) == Some("mutate")
+        && argv.get(1).map(String::as_str) == Some("patch")
+        && argv.iter().any(|word| word.starts_with("--faults"));
+    if faults {
+        // `<out>/mutants.json` lists the faults; results land in `<out>/run/results`.
+        let out = flag("--out");
+        return jobs::Watch {
+            patches: out.clone(),
+            out: out.map(|out| out.join("run")),
+            source,
+            since: Some(std::time::SystemTime::now()),
+        };
+    }
     if diff {
         let out = flag("--out");
         // Results of the call before are still there until the command clears them.
@@ -880,6 +896,9 @@ fn tool_value(tool: &ToolSpec) -> Value {
                         Value::object(vec![("type", Value::String("string".into()))]),
                     ));
                 }
+                if prop.kind == Kind::Faults {
+                    fields.push(("items", fault_item()));
+                }
                 fields.push(("description", Value::String(prop.help.into())));
                 (prop.key.to_string(), Value::object(fields))
             })
@@ -913,6 +932,59 @@ fn tool_value(tool: &ToolSpec) -> Value {
         ));
     }
     Value::object(fields)
+}
+
+/// The schema of one `faults` item.
+fn fault_item() -> Value {
+    let typed = |kind: &str| Value::object(vec![("type", Value::String(kind.into()))]);
+    Value::object(vec![
+        ("type", Value::String("object".into())),
+        (
+            "properties",
+            Value::object(vec![
+                ("file", typed("string")),
+                ("line", typed("integer")),
+                ("replacement", typed("string")),
+                (
+                    "tests",
+                    Value::object(vec![
+                        ("type", Value::String("array".into())),
+                        ("items", typed("string")),
+                    ]),
+                ),
+                ("expect", typed("string")),
+            ]),
+        ),
+        (
+            "required",
+            Value::Array(
+                ["file", "line", "replacement"]
+                    .iter()
+                    .map(|key| Value::String((*key).into()))
+                    .collect(),
+            ),
+        ),
+    ])
+}
+
+/// `faults` as the array it is, or as its JSON text: either way an array of objects.
+fn fault_list(value: &Value) -> Option<String> {
+    let parsed;
+    let list = match value {
+        Value::String(text) if text.trim_start().starts_with('[') => {
+            parsed = json::parse(text.trim()).ok()?;
+            &parsed
+        }
+        other => other,
+    };
+    match list {
+        Value::Array(items)
+            if !items.is_empty() && items.iter().all(|item| matches!(item, Value::Object(_))) =>
+        {
+            Some(json::stringify_compact(list))
+        }
+        _ => None,
+    }
 }
 
 fn text_block(text: &str) -> Value {
@@ -1040,6 +1112,9 @@ fn check_args(tool: &ToolSpec, args: &Value) -> Result<Vec<(&'static str, Arg)>,
                         .collect(),
                 )
             }
+            (Kind::Faults, value) if fault_list(value).is_some() => {
+                Arg::Str(fault_list(value).unwrap_or_default())
+            }
             // Some clients send an array as its JSON text: "[\"a\",\"b\"]". That reads one way only.
             (Kind::StrArray, Value::String(text)) if string_list(text).is_some() => {
                 Arg::List(string_list(text).unwrap_or_default())
@@ -1051,6 +1126,10 @@ fn check_args(tool: &ToolSpec, args: &Value) -> Result<Vec<(&'static str, Arg)>,
                     Kind::StrArray => {
                         ("an array of strings", "send a JSON array such as [\"src\"]")
                     }
+                    Kind::Faults => (
+                        "a non-empty array of fault objects",
+                        "send [{\"file\":\"src/a.rs\",\"line\":25,\"replacement\":\"new text\"}]",
+                    ),
                     Kind::Str => ("a string", "send it in quotes"),
                 };
                 return Err(format!(
@@ -1133,6 +1212,16 @@ fn build_argv(
         "mutate_tally" => vec!["mutate".into(), "tally".into()],
         other => return Err(format!("unknown tool \"{other}\"")),
     };
+    if tool.name == "mutate_patch" && get("patch").is_some() == get("faults").is_some() {
+        let got = if get("patch").is_some() {
+            "both"
+        } else {
+            "neither"
+        };
+        return Err(format!(
+            "mutate_patch: pass exactly one of \"patch\" (a unified diff) or \"faults\" (a list of faults: file, line, replacement); got {got}"
+        ));
+    }
     let mut note = None;
     for (key, arg) in args {
         match (*key, arg) {
@@ -1173,6 +1262,7 @@ fn build_argv(
             }
             // A diff starts with `---` or `diff --git`, which would read as a flag of its own.
             ("patch", Arg::Str(value)) => argv.push(format!("--patch={value}")),
+            ("faults", Arg::Str(value)) => argv.push(format!("--faults={value}")),
             ("tests", Arg::List(names)) => {
                 for name in names {
                     argv.push("--tests".into());
@@ -1196,6 +1286,17 @@ fn build_argv(
             argv.push("--out".into());
             argv.push(
                 crate::diffscope::default_diff_out(Path::new(&package))
+                    .display()
+                    .to_string(),
+            );
+        }
+    }
+    if tool.name == "mutate_patch" && get("faults").is_some() {
+        // Named here, so a job's progress can be read from it.
+        if let Some(package) = text("package") {
+            argv.push("--out".into());
+            argv.push(
+                crate::diffscope::default_faults_out(Path::new(&package))
                     .display()
                     .to_string(),
             );
@@ -1697,12 +1798,23 @@ mod tests {
         let flags = crate::args::Flags::parse(&patch[2..]);
         assert_eq!(flags.get("patch"), Some("--- a/x\n+++ b/x\n"));
         assert_eq!(flags.texts("tests"), ["a::b", "c"]);
+        // patch or faults, exactly one (the field report of 2026-12-09 added faults).
         let missing =
             argv_of_call(Some(&call("mutate_patch", r#"{"package":"p"}"#)), &all).unwrap_err();
         assert!(
-            missing.starts_with("mutate_patch: missing required argument \"patch\""),
+            missing.starts_with("mutate_patch: pass exactly one of \"patch\"")
+                && missing.ends_with("got neither"),
             "{missing}"
         );
+        let both = argv_of_call(
+            Some(&call(
+                "mutate_patch",
+                r#"{"package":"p","patch":"x.diff","faults":[{"file":"a","line":1,"replacement":""}]}"#,
+            )),
+            &all,
+        )
+        .unwrap_err();
+        assert!(both.ends_with("got both"), "{both}");
         let (run, _) = argv_of_call(
             Some(&call(
                 "mutate_run",
@@ -1960,6 +2072,85 @@ mod tests {
             .any(|prop| prop.key == "waitSeconds" && prop.help.contains("6 hours")));
     }
 
+    /// Field report 2026-12-09: reviewers seeded faults by hand (sed a line, run one test, check
+    /// the file out). `faults` takes the list in one call: as an array or its JSON text, passed
+    /// on as `--faults=<JSON>`, with `--out` named so the job's progress can be read.
+    #[test]
+    fn a_list_of_faults_reaches_the_cli_as_one_flag() {
+        let all = Surface::all();
+        let faults = r#"[{"file":"src/a.rs","line":25,"replacement":"x <= y","tests":["t::a"]},{"file":"src/b.rs","line":9,"replacement":"","expect":"y"}]"#;
+        for sent in [
+            faults.to_string(),
+            json::stringify_compact(&Value::String(faults.into())),
+        ] {
+            let (argv, _) = argv_of_call(
+                Some(&call(
+                    "mutate_patch",
+                    &format!(
+                        r#"{{"package":"p","faults":{sent},"tests":["t::b"],"waitSeconds":5}}"#
+                    ),
+                )),
+                &all,
+            )
+            .unwrap();
+            let out = crate::diffscope::default_faults_out(Path::new("p"))
+                .display()
+                .to_string();
+            assert_eq!(
+                argv,
+                [
+                    "mutate",
+                    "patch",
+                    "--package",
+                    "p",
+                    &format!("--faults={faults}"),
+                    "--tests",
+                    "t::b",
+                    "--out",
+                    &out
+                ]
+            );
+            let watch = watch_of(&argv);
+            assert_eq!(watch.patches.as_deref(), Some(Path::new(&out)));
+            assert_eq!(watch.out, Some(Path::new(&out).join("run")));
+        }
+        for bad in [r#""src/a.rs:25""#, "[]", r#"["src/a.rs"]"#, "7"] {
+            let error = argv_of_call(
+                Some(&call(
+                    "mutate_patch",
+                    &format!(r#"{{"package":"p","faults":{bad}}}"#),
+                )),
+                &all,
+            )
+            .unwrap_err();
+            assert!(
+                error.starts_with(
+                    "mutate_patch: \"faults\" must be a non-empty array of fault objects"
+                ) && error.contains(r#"send [{"file":"src/a.rs","line":25"#),
+                "{error}"
+            );
+        }
+        let listed = tools(&all);
+        let patch = listed
+            .iter()
+            .find(|tool| tool.get("name").and_then(Value::as_str) == Some("mutate_patch"))
+            .unwrap();
+        let schema = patch.get("inputSchema").unwrap();
+        assert_eq!(
+            json::stringify_compact(schema.get("required").unwrap()),
+            "[]"
+        );
+        let item = schema
+            .get("properties")
+            .and_then(|props| props.get("faults"))
+            .and_then(|faults| faults.get("items"))
+            .unwrap();
+        assert_eq!(
+            json::stringify_compact(item.get("required").unwrap()),
+            r#"["file","line","replacement"]"#
+        );
+    }
+
     /// The words agents write (report P3) are in the descriptions, read-only tools are marked
     /// (C4), and the list stays small.
     #[test]
@@ -1971,6 +2162,8 @@ mod tests {
             "seeded faults",
             "tests that cannot fail",
             "Does a test hold this fix",
+            "a list of faults",
+            "seed these faults and say which test fails",
         ] {
             assert!(
                 text.contains(phrase) || INSTRUCTIONS.contains(phrase),
@@ -1978,6 +2171,9 @@ mod tests {
             );
         }
         assert!(INSTRUCTIONS.contains("seeds faults"));
+        for phrase in ["seeded faults", "a list of faults"] {
+            assert!(INSTRUCTIONS.contains(phrase), "{phrase}");
+        }
         for tool in &list {
             let name = tool.get("name").and_then(Value::as_str).unwrap();
             let marked = tool

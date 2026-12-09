@@ -8,6 +8,7 @@ pub mod decide;
 pub mod diffscope;
 pub mod envelope;
 pub mod equivalent;
+pub mod faults;
 pub mod generate;
 pub mod golden;
 pub mod hash;

@@ -40,15 +40,19 @@ impl Envelope {
     }
 
     pub fn to_value(&self, home: &str) -> Value {
+        let shown = shown_paths(&self.extra, home, cfg!(windows));
         let mut entries = vec![
             ("schemaVersion".to_string(), Value::Int(SCHEMA_VERSION)),
             ("ok".to_string(), Value::Bool(self.ok)),
             ("command".to_string(), Value::String(self.command.clone())),
             (
                 "summary".to_string(),
-                Value::String(scrub(&self.summary, home)),
+                Value::String(scrub_prose(&self.summary, home, &shown)),
             ),
-            ("next".to_string(), Value::String(scrub(&self.next, home))),
+            (
+                "next".to_string(),
+                Value::String(scrub_prose(&self.next, home, &shown)),
+            ),
             (
                 "nextCall".to_string(),
                 match &self.next_call {
@@ -66,14 +70,11 @@ impl Envelope {
             ),
         ];
         for (key, value) in &self.extra {
-            let value = match value {
-                // Paths to the files a command wrote, written with `/` on Windows like `nextCall`.
-                Value::String(path) if key == "full" || key == "results" => {
-                    Value::String(slash_paths(std::slice::from_ref(path), cfg!(windows)).remove(0))
-                }
-                other => other.clone(),
+            let value = match path_field(key, value, home, cfg!(windows)) {
+                Some(path) => path,
+                None => scrub_value(value, home, kept_verbatim(key)),
             };
-            entries.push((key.clone(), scrub_value(&value, home, kept_verbatim(key))));
+            entries.push((key.clone(), value));
         }
         Value::Object(entries)
     }
@@ -112,6 +113,57 @@ fn looks_like_windows_path(text: &str) -> bool {
         && bytes[1] == b':'
         && (bytes[2] == b'\\' || bytes[2] == b'/');
     drive || text.starts_with(".\\") || text.starts_with("..\\")
+}
+
+/// Fields that hold the path of a file or folder a command wrote, for a tool to open as given.
+const PATH_FIELDS: &[&str] = &["full", "results", "resultFile", "fullList"];
+
+/// A path field as printed. On Windows it keeps the real home folder (no Windows tool opens
+/// `~\...`) and uses `/` throughout, which Windows accepts: Rust joins with `\`, so a package
+/// passed as `C:/work` came back as `C:/work\.probatio\diff`. Elsewhere the home is `~`, as in
+/// the rest of the envelope. None: not a path field.
+fn path_field(key: &str, value: &Value, home: &str, windows: bool) -> Option<Value> {
+    let Value::String(path) = value else {
+        return None;
+    };
+    if !PATH_FIELDS.contains(&key) {
+        return None;
+    }
+    if windows {
+        let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+        return Some(Value::String(path.replace('\\', "/")));
+    }
+    Some(Value::String(scrub(path, home)))
+}
+
+/// Windows: each path field's value as written by the command, and as printed. The same path in
+/// `summary` or `next` is printed the same way, so it opens as given there too.
+fn shown_paths(extra: &[(String, Value)], home: &str, windows: bool) -> Vec<(String, String)> {
+    if !windows {
+        return Vec::new();
+    }
+    let mut shown: Vec<(String, String)> = extra
+        .iter()
+        .filter_map(|(key, value)| {
+            let raw = value.as_str().filter(|raw| !raw.is_empty())?;
+            let printed = path_field(key, value, home, windows)?;
+            Some((raw.to_string(), printed.as_str()?.to_string()))
+        })
+        .collect();
+    // A longer path first, so one that starts with another is kept whole.
+    shown.sort_by_key(|(raw, _)| std::cmp::Reverse(raw.len()));
+    shown
+}
+
+/// `scrub`, except that the paths in `shown` are printed as their fields print them.
+fn scrub_prose(text: &str, home: &str, shown: &[(String, String)]) -> String {
+    let Some(((raw, printed), rest)) = shown.split_first() else {
+        return scrub(text, home);
+    };
+    text.split(raw.as_str())
+        .map(|piece| scrub_prose(piece, home, rest))
+        .collect::<Vec<_>>()
+        .join(printed)
 }
 
 /// The home folder to scrub. Windows sets `USERPROFILE`, and `HOME` only under Git Bash or MSYS.
@@ -311,6 +363,59 @@ mod tests {
         assert_eq!(slashed[7], argv[7]);
         assert_eq!(slashed[9], "./names.txt");
         assert_eq!(slash_paths(&argv, false), argv);
+    }
+
+    /// The result file a reply names opens as given on Windows: no `~`, no mixed slashes.
+    #[test]
+    fn a_windows_result_path_keeps_its_home_and_uses_one_slash() {
+        let home = r"C:\Users\ada";
+        let given = r"C:/Users/ada/proj\.probatio\diff\survivors.json";
+        let windows = path_field("resultFile", &Value::String(given.into()), home, true).unwrap();
+        assert_eq!(
+            windows.as_str(),
+            Some("C:/Users/ada/proj/.probatio/diff/survivors.json")
+        );
+        let verbatim = path_field(
+            "fullList",
+            &Value::String(r"\\?\C:\Users\ada\p\survivors.json".into()),
+            home,
+            true,
+        )
+        .unwrap();
+        assert_eq!(verbatim.as_str(), Some("C:/Users/ada/p/survivors.json"));
+        let elsewhere = path_field(
+            "resultFile",
+            &Value::String("/Users/ada/proj/.probatio/diff/survivors.json".into()),
+            "/Users/ada",
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            elsewhere.as_str(),
+            Some("~/proj/.probatio/diff/survivors.json")
+        );
+        assert!(path_field("summary", &Value::String(given.into()), home, true).is_none());
+        // The same path in `next` is printed as the field prints it; another home path is `~`.
+        let extra = vec![("resultFile".to_string(), Value::String(given.into()))];
+        let shown = shown_paths(&extra, home, true);
+        assert_eq!(
+            scrub_prose(
+                &format!("Rows are in {given}; see C:\\Users\\ada\\x."),
+                home,
+                &shown
+            ),
+            "Rows are in C:/Users/ada/proj/.probatio/diff/survivors.json; see ~\\x."
+        );
+        assert!(shown_paths(&extra, home, false).is_empty());
+        if cfg!(windows) {
+            let rendered = Envelope::new(true, "mutate.diff", "s", "n")
+                .with_extra("resultFile", Value::String(given.into()))
+                .render(home);
+            assert!(
+                rendered.contains("\"C:/Users/ada/proj/.probatio/diff/survivors.json\""),
+                "{rendered}"
+            );
+        }
     }
 
     #[test]

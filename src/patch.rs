@@ -35,8 +35,12 @@ pub fn patch(flags: &Flags) -> Envelope {
             "Pass the project directory.",
         );
     }
-    let Some(given) = flags.get("patch").filter(|text| !text.trim().is_empty()) else {
-        return Envelope::new(false, COMMAND, "missing --patch", "Pass --patch: a unified diff (the text, as --patch=<text>), or the path of a file that holds one.");
+    let given = flags.get("patch").filter(|text| !text.trim().is_empty());
+    let faults = flags.get("faults").filter(|text| !text.trim().is_empty());
+    let given = match (given, faults) {
+        (Some(_), Some(_)) => return Envelope::new(false, COMMAND, "both --patch and --faults given", "Pass one: --patch for a unified diff, or --faults for a list of seeded faults."),
+        (None, None) => return Envelope::new(false, COMMAND, "missing --patch or --faults", "Pass --patch (a unified diff, as --patch=<text>, or a file that holds one) or --faults (a list of faults, as --faults=<JSON array>, or a file that holds one)."),
+        (given, _) => given,
     };
     let explicit_ms = match flags.parse_int("timeout-ms") {
         Ok(value) => value,
@@ -79,6 +83,10 @@ pub fn patch(flags: &Flags) -> Envelope {
         .map(|name| name.trim().to_string())
         .filter(|name| !name.is_empty())
         .collect();
+    let Some(given) = given else {
+        let faults = faults.unwrap_or_default();
+        return crate::faults::run(flags, &package, faults, &template, &names, clock);
+    };
     let suite = match suite_with_names(&template, &names) {
         Ok(suite) => suite,
         Err((summary, next)) => {
@@ -187,7 +195,10 @@ pub fn patch(flags: &Flags) -> Envelope {
 
 /// The suite command with the test names in it: at `{tests}` or `{tests,}`, after `--` for
 /// `cargo test`, or at the end for pytest. No names: the command as written.
-fn suite_with_names(template: &str, names: &[String]) -> Result<String, (String, String)> {
+pub(crate) fn suite_with_names(
+    template: &str,
+    names: &[String],
+) -> Result<String, (String, String)> {
     let render = |command: &str| {
         crate::decide::render_suite(command, names)
             .map(|(rendered, _)| rendered)
@@ -360,7 +371,7 @@ mod tests {
 
     fn call(package: &Path, patch: &str, extra: &[&str]) -> Envelope {
         // `name` stands for the test: it fails when the fix is gone, and records that it ran.
-        let suite = "echo ran {tests} >> ../ran.txt; grep -q 'n > 0' src/A.java && echo ok || { echo 'test name FAILED'; exit 1; }";
+        let suite = "echo ran {tests} >> ../ran.txt; grep -q 'n > 0' src/A.java && echo 'test name ok' || { echo 'test name FAILED'; exit 1; }";
         let mut argv: Vec<String> = vec![
             "--package".into(),
             package.display().to_string(),
@@ -421,6 +432,192 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// `RAN` in the suite is the checkout's `ran.txt`, outside the mutant tree.
+    fn faults_call(package: &Path, faults: &str, suite: &str) -> Envelope {
+        let ran = package.parent().unwrap().join("ran.txt");
+        let suite = suite.replace("RAN", &ran.display().to_string().replace('\\', "/"));
+        let argv: Vec<String> = vec![
+            "--package".into(),
+            package.display().to_string(),
+            format!("--faults={faults}"),
+            "--suite-command".into(),
+            suite,
+            "--tests".into(),
+            "name".into(),
+            "--no-confirm".into(),
+        ];
+        super::patch(&Flags::parse(&argv))
+    }
+
+    const FAULT_SUITE: &str = "echo ran {tests} >> 'RAN'; grep -q 'n > 0' src/A.java && echo 'test name ok' || { echo 'test name FAILED'; exit 1; }";
+
+    /// Field report 2026-12-09: reviewers seeded faults by hand (sed a wrong line in, run one
+    /// narrow test, check the file out, repeat). One call takes the list: one baseline, then each
+    /// fault alone in the mutant tree; survivors first with a reviewer's sentence; a bad fault is
+    /// refused on its own and the rest still run; your tree is untouched.
+    #[test]
+    fn a_list_of_seeded_faults_says_which_survived_and_which_test_failed() {
+        let (dir, _) = fixed_repo("patch-faults");
+        let member = dir.join("member");
+        // Uncommitted: the line numbers are the working tree's, so line 4 is the note now.
+        fs::write(
+            member.join("src/A.java"),
+            FIXED.replace("class A {\n", "class A {\n  // added\n"),
+        )
+        .unwrap();
+        // The suite's failure line names the test that caught a fault.
+        fs::write(
+            member.join(".probatio.json"),
+            r#"{"testLine":"^test (name|other) "}"#,
+        )
+        .unwrap();
+        let faults = r#"[
+            {"file":"src/A.java","line":3,"replacement":"  boolean ok(int n) { return n >= 0; }","expect":"n > 0"},
+            {"file":"src/A.java","line":4,"replacement":"  // changed note"},
+            {"file":"src/A.java","line":99,"replacement":"x"},
+            {"file":"src/A.java","line":3,"replacement":"x","expect":"n < 0"},
+            {"file":"member/src/A.java","line":4,"replacement":"","tests":["other"]},
+            {"file":"src/Gone.java","line":1,"replacement":"x"},
+            {"file":"src/A.java","line":4,"replacement":"  // note"}
+        ]"#;
+        let envelope = faults_call(&member, faults, FAULT_SUITE);
+        assert!(envelope.ok, "{} {}", envelope.summary, envelope.next);
+        assert_eq!(
+            envelope.summary,
+            "2 of 7 seeded faults survived: src/A.java:4, src/A.java:4. 1 killed, 4 refused.",
+            "{}",
+            envelope.next
+        );
+        let value = envelope.to_value("");
+        let Some(Value::Array(rows)) = value.get("faults") else {
+            panic!("no faults rows");
+        };
+        let field = |row: &Value, key: &str| {
+            row.get(key)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
+        let outcomes: Vec<String> = rows.iter().map(|row| field(row, "outcome")).collect();
+        assert_eq!(
+            outcomes,
+            ["survived", "survived", "refused", "refused", "refused", "refused", "killed"]
+        );
+        assert_eq!(
+            field(&rows[0], "says"),
+            "`// note` became `// changed note` at src/A.java:4 and no test noticed: name passes with it."
+        );
+        assert_eq!(field(&rows[1], "id"), "fault-5");
+        assert!(field(&rows[1], "says").ends_with("other passes with it."));
+        let reasons: Vec<String> = rows[2..6].iter().map(|row| field(row, "reason")).collect();
+        assert!(
+            reasons[0].starts_with("line 99 is past the end of src/A.java (5 lines)"),
+            "{reasons:?}"
+        );
+        assert!(
+            reasons[1].starts_with("src/A.java:3 does not hold expect `n < 0`"),
+            "{reasons:?}"
+        );
+        assert!(
+            reasons[2].starts_with("src/Gone.java is not a file"),
+            "{reasons:?}"
+        );
+        assert!(
+            reasons[3].starts_with("replacement is src/A.java:4 as it stands"),
+            "{reasons:?}"
+        );
+        assert_eq!(
+            json::stringify_compact(rows[6].get("killedBy").unwrap()),
+            r#"["name"]"#
+        );
+        // One baseline with every fault's names, then each fault with its own.
+        let ran = fs::read_to_string(dir.join("ran.txt")).unwrap();
+        assert_eq!(
+            ran.lines().collect::<Vec<_>>(),
+            ["ran name other", "ran name", "ran name", "ran other"]
+        );
+        let result_file = value.get("resultFile").and_then(Value::as_str).unwrap();
+        let written = json::parse(&fs::read_to_string(result_file).unwrap()).unwrap();
+        let Some(Value::Array(survivors)) = written.get("survivors") else {
+            panic!("no survivors in {result_file}");
+        };
+        assert_eq!(survivors.len(), 2);
+        let evidence = value.get("evidence").and_then(Value::as_str).unwrap();
+        assert_eq!(evidence, "probatio:.probatio/faults/member/run#survivors");
+        assert!(dir
+            .join(".probatio/faults/member/run/results/fault-1.json")
+            .is_file());
+        assert!(!dir
+            .join(".probatio/faults/member/run/results/fault-3.json")
+            .exists());
+        assert!(envelope.next.contains("adsertio_claim takes evidence"));
+        assert_eq!(
+            fs::read_to_string(member.join("src/A.java")).unwrap(),
+            FIXED.replace("class A {\n", "class A {\n  // added\n"),
+            "your tree was edited"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The named tests must pass with no fault; a list with no fault that can be seeded runs nothing.
+    #[test]
+    fn faults_need_a_green_baseline_and_one_fault_that_can_be_seeded() {
+        let (dir, _) = fixed_repo("patch-faults-red");
+        let member = dir.join("member");
+        let red = faults_call(
+            &member,
+            r#"[{"file":"src/A.java","line":3,"replacement":"// x"}]"#,
+            "echo {tests}; echo 'test name FAILED'; exit 1",
+        );
+        assert!(!red.ok);
+        assert!(
+            red.summary
+                .starts_with("The tests fail with no fault seeded, so no fault can be scored."),
+            "{}",
+            red.summary
+        );
+        let none = faults_call(
+            &member,
+            r#"[{"file":"src/A.java","line":0,"replacement":"x"},{"file":"src/A.java","line":2,"replacement":"x","colour":"red"}]"#,
+            FAULT_SUITE,
+        );
+        assert!(!none.ok);
+        assert!(
+            none.summary.starts_with(
+                "None of the 2 seeded faults could be seeded. First: \"line\" must be a whole number from 1"
+            ),
+            "{}",
+            none.summary
+        );
+        assert!(!dir.join("ran.txt").exists(), "a suite ran");
+        let bad = faults_call(&member, "src/A.java:3", FAULT_SUITE);
+        assert!(!bad.ok);
+        assert_eq!(
+            bad.summary,
+            "--faults src/A.java:3 is neither a JSON array nor a file"
+        );
+        assert!(bad.next.starts_with("Pass --faults as a JSON array"));
+        let both = super::patch(&Flags::parse(&[
+            "--package".to_string(),
+            member.display().to_string(),
+            "--patch=x.diff".to_string(),
+            "--faults=[]".to_string(),
+        ]));
+        assert_eq!(both.summary, "both --patch and --faults given");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_fault_line_is_the_line_as_the_file_stands_without_its_line_end() {
+        let text = "a\r\nbb\nccc";
+        assert_eq!(crate::faults::line_span(text, 1), Ok((0, 1)));
+        assert_eq!(crate::faults::line_span(text, 2), Ok((3, 5)));
+        assert_eq!(crate::faults::line_span(text, 3), Ok((6, 9)));
+        assert_eq!(crate::faults::line_span(text, 4), Err(3));
+        assert_eq!(crate::faults::line_span("a\n", 2), Err(1));
+        assert_eq!(crate::faults::line_span("", 1), Err(0));
+    }
+
     #[test]
     fn a_patch_no_test_notices_survives_and_one_that_does_not_apply_is_refused() {
         let (dir, _) = fixed_repo("patch-survive");
@@ -454,7 +651,7 @@ mod tests {
             member.display().to_string(),
         ]));
         assert!(
-            !missing.ok && missing.summary == "missing --patch",
+            !missing.ok && missing.summary == "missing --patch or --faults",
             "{}",
             missing.summary
         );

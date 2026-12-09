@@ -8,7 +8,15 @@
     },
     {
       "name": "patch",
-      "required": true
+      "required": false
+    },
+    {
+      "name": "faults",
+      "required": false
+    },
+    {
+      "name": "out",
+      "required": false
     },
     {
       "name": "tests",
@@ -36,7 +44,7 @@
     }
   ],
   "title": "probatio mutate.patch",
-  "description": "Scores one change given as a unified diff, the way a mutant is scored: the usual use is to undo a fix and check that a named test fails. --package defaults to the git root of the working directory; outside a git checkout it must be passed. --patch is the diff text (pass it as --patch=<text>) or the path of a file that holds it; paths in it are from the top of the checkout or from the package. --reverse applies it in reverse (pass the fix's own diff to undo the fix). --tests names a test to run (repeat it); the names go at {tests} or {tests,} in the suite command, after -- for cargo test, or at the end for pytest; with no names the whole suite runs. The diff is applied with git apply in a mutant tree, never in your tree. The suite runs there once without it (it must pass) and once with it. outcome killed means a test failed with the diff applied; survived means nothing noticed it. unviable, timeout, and error are not scores (ok false). A kill is rerun twice unless --no-confirm. Every command prints one JSON object. schemaVersion changes when a field is renamed, removed, or changes meaning. A new field does not change it.",
+  "description": "Scores one change given as a unified diff, the way a mutant is scored (the usual use is to undo a fix and check that a named test fails), or a list of seeded faults, each alone. Exactly one of --patch or --faults is required. --package defaults to the git root of the working directory; outside a git checkout it must be passed. --patch is the diff text (pass it as --patch=<text>) or the path of a file that holds it; paths in it are from the top of the checkout or from the package. --reverse applies it in reverse (pass the fix's own diff to undo the fix). --tests names a test to run (repeat it); the names go at {tests} or {tests,} in the suite command, after -- for cargo test, or at the end for pytest; with no names the whole suite runs. The diff is applied with git apply in a mutant tree, never in your tree. The suite runs there once without it (it must pass) and once with it. outcome killed means a test failed with the diff applied; survived means nothing noticed it. unviable, timeout, and error are not scores (ok false). A kill is rerun twice unless --no-confirm. --faults is a JSON array of {file, line, replacement, tests?, expect?} (pass it as --faults=<JSON>, or the path of a file that holds it): file from the top of the checkout or from the package; line 1-based as the file stands now; replacement the line's new text; tests replaces --tests for that fault; expect is text the line must hold, else that fault is refused. The named tests (every fault's) run once with no fault and must pass; then each fault alone. faults has one row per fault, survivors first; a fault that cannot be seeded is refused on its own. --out (default <project root>/.probatio/faults/<package path>) holds survivors.json (resultFile) and run/results/<id>.json. ok is false only when no fault was scored. Every command prints one JSON object. schemaVersion changes when a field is renamed, removed, or changes meaning. A new field does not change it.",
   "type": "object",
   "required": [
     "schemaVersion",
@@ -91,7 +99,8 @@
         "unviable",
         "timeout",
         "error"
-      ]
+      ],
+      "description": "With --patch."
     },
     "killedBy": {
       "type": "array",
@@ -124,6 +133,97 @@
     "longestTreePathLength": {
       "type": "integer",
       "minimum": 0
+    },
+    "faults": {
+      "type": "array",
+      "description": "With --faults: one row per fault, survivors first.",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "file",
+          "line",
+          "outcome"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "fault-<n>, n its place in the list given."
+          },
+          "file": {
+            "type": "string",
+            "description": "From the package."
+          },
+          "line": {
+            "type": "integer"
+          },
+          "outcome": {
+            "enum": [
+              "survived",
+              "killed",
+              "flaky",
+              "unviable",
+              "timeout",
+              "error",
+              "refused"
+            ]
+          },
+          "killedBy": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "says": {
+            "type": "string",
+            "description": "A survivor in a reviewer's words."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why the fault is not a score, or why it was refused."
+          }
+        }
+      }
+    },
+    "survived": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "killed": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "notScored": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "resultFile": {
+      "type": "string",
+      "description": "<out>/survivors.json: survivors and every row. On Windows the real path with /."
+    },
+    "evidence": {
+      "type": "string",
+      "description": "probatio:<out>/run#survivors, the pointer adsertio_claim takes."
+    },
+    "results": {
+      "type": "string",
+      "description": "<out>/run/results: one <id>.json per scored fault."
+    },
+    "baselineMs": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "clock": {
+      "type": "object",
+      "properties": {
+        "timeoutMs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "basis": {
+          "type": "string"
+        }
+      }
     }
   }
 }
