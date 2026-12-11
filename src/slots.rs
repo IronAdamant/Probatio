@@ -303,7 +303,7 @@ impl Slot {
         let profiles = profile_dirs(from);
         if profiles.is_empty() {
             return Err(format!(
-                "targetDir {} holds no cargo build (no debug/.fingerprint or other profile folder); pass the cargo target folder the checkout builds into (its CARGO_TARGET_DIR, or <worktree>/target)",
+                "targetDir {} holds no cargo build (no profile folder such as debug/ with cargo's fingerprints); pass the cargo target folder the checkout builds into (its CARGO_TARGET_DIR, or <worktree>/target)",
                 from.display()
             ));
         }
@@ -898,8 +898,8 @@ fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// The profile folders of a cargo target folder (`debug`, `release`, `<triple>/debug`, ...): each
-/// holds a `.fingerprint` folder. Relative to `from`.
+/// The profile folders of a cargo target folder (`debug`, `release`, `<triple>/debug`, ...).
+/// Relative to `from`.
 fn profile_dirs(from: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let Ok(entries) = fs::read_dir(from) else {
@@ -911,18 +911,68 @@ fn profile_dirs(from: &Path) -> Vec<PathBuf> {
             continue;
         }
         let name = PathBuf::from(entry.file_name());
-        if path.join(".fingerprint").is_dir() {
+        if is_profile(&path) {
             found.push(name);
             continue;
         }
         if let Ok(inner) = fs::read_dir(&path) {
             for sub in inner.flatten() {
-                if sub.path().join(".fingerprint").is_dir() {
+                if is_profile(&sub.path()) {
                     found.push(name.join(sub.file_name()));
                 }
             }
         }
     }
+    found.sort();
+    found
+}
+
+/// A cargo profile folder: up to cargo 1.99 it holds `.fingerprint/` and `deps/`; from cargo
+/// 1.100 each unit has `build/<package>/<hash>/` with `fingerprint/` and `out/` in it.
+fn is_profile(dir: &Path) -> bool {
+    dir.join(".fingerprint").is_dir() || !unit_dirs(dir).is_empty()
+}
+
+/// Cargo 1.100's unit folders in a profile folder: `build/<package>/<hash>` holding `fingerprint/`.
+fn unit_dirs(profile: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Ok(packages) = fs::read_dir(profile.join("build")) else {
+        return found;
+    };
+    for package in packages.flatten() {
+        let Ok(units) = fs::read_dir(package.path()) else {
+            continue;
+        };
+        for unit in units.flatten() {
+            if unit.path().join("fingerprint").is_dir() {
+                found.push(unit.path());
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// The folders of a profile that hold rustc's dep-info and the artifacts: `deps/` (cargo up to
+/// 1.99) and each unit's `out/` (cargo 1.100).
+fn artifact_dirs(profile: &Path) -> Vec<PathBuf> {
+    let mut found = vec![profile.join("deps")];
+    found.extend(unit_dirs(profile).into_iter().map(|unit| unit.join("out")));
+    found.retain(|dir| dir.is_dir());
+    found
+}
+
+/// The fingerprint folders of a profile: each entry of `.fingerprint/` (up to 1.99), or each
+/// unit's `fingerprint/` (1.100).
+fn fingerprint_dirs(profile: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = fs::read_dir(profile.join(".fingerprint"))
+        .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+        .unwrap_or_default();
+    found.extend(
+        unit_dirs(profile)
+            .into_iter()
+            .map(|unit| unit.join("fingerprint")),
+    );
     found.sort();
     found
 }
@@ -948,15 +998,25 @@ fn git_top_of(dir: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-/// Each rustc dep-info file in a profile folder's `deps/` (`<crate>-<hash>.d`): its stem and the
+/// Each rustc dep-info file in a profile folder's artifact folders (`<crate>-<hash>.d`): its folder,
+/// its stem and the
 /// source files it names. A source line is `<source>:` with nothing after it; a space in a path is
 /// written `\ `. Cargo has rustc write a workspace member's sources relative to the workspace root
 /// (`src\lib.rs`), and other crates' sources absolute (`C:\...\src\lib.rs`, `/home/.../lib.rs`).
-fn dep_infos(profile: &Path) -> Vec<(String, Vec<String>)> {
+fn dep_infos(profile: &Path) -> Vec<(PathBuf, String, Vec<String>)> {
     let mut found = Vec::new();
-    let Ok(entries) = fs::read_dir(profile.join("deps")) else {
-        return found;
-    };
+    for dir in artifact_dirs(profile) {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        found.extend(dep_infos_in(&dir, entries));
+    }
+    found.sort();
+    found
+}
+
+fn dep_infos_in(dir: &Path, entries: fs::ReadDir) -> Vec<(PathBuf, String, Vec<String>)> {
+    let mut found = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().is_none_or(|ext| ext != "d") {
@@ -977,9 +1037,8 @@ fn dep_infos(profile: &Path) -> Vec<(String, Vec<String>)> {
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
             .unwrap_or_default();
-        found.push((stem, sources));
+        found.push((dir.to_path_buf(), stem, sources));
     }
-    found.sort();
     found
 }
 
@@ -1056,8 +1115,7 @@ pub fn target_fits(from: &Path, checkout: &Path) -> Result<bool, String> {
     let mut own = false;
     let mut relative_here = false;
     for profile in profile_dirs(from) {
-        let deps = from.join(&profile).join("deps");
-        for (stem, sources) in dep_infos(&from.join(&profile)) {
+        for (dir, stem, sources) in dep_infos(&from.join(&profile)) {
             let mut member = false;
             for source in &sources {
                 let path = PathBuf::from(source);
@@ -1095,7 +1153,7 @@ pub fn target_fits(from: &Path, checkout: &Path) -> Result<bool, String> {
                 continue;
             }
             // `<crate>-<hash>.d` goes with `lib<crate>-<hash>.rmeta` (a library's metadata).
-            let Ok(bytes) = fs::read(deps.join(format!("lib{stem}.rmeta"))) else {
+            let Ok(bytes) = fs::read(dir.join(format!("lib{stem}.rmeta"))) else {
                 continue;
             };
             for at in checkouts_named(&bytes, &checkouts) {
@@ -1213,35 +1271,27 @@ pub fn target_size(from: &Path) -> (u64, u64) {
     (files, bytes)
 }
 
-/// The state of a target folder a seed copied: each profile's `.fingerprint` entries and their
+/// The state of a target folder a seed copied: each profile's fingerprint folders and their
 /// newest time. The same stamp later means the copy is still current.
 fn target_stamp(from: &Path) -> String {
+    let stamp = |path: &Path| {
+        fs::metadata(path)
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|when| when.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map(|since| since.as_nanos())
+            .unwrap_or(0)
+    };
     let mut parts = Vec::new();
     for profile in profile_dirs(from) {
         let mut count = 0u64;
         let mut newest = 0u128;
-        if let Ok(entries) = fs::read_dir(from.join(&profile).join(".fingerprint")) {
-            for entry in entries.flatten() {
-                count += 1;
-                let when = entry
-                    .metadata()
-                    .and_then(|meta| meta.modified())
-                    .ok()
-                    .and_then(|when| when.duration_since(SystemTime::UNIX_EPOCH).ok())
-                    .map(|since| since.as_nanos())
-                    .unwrap_or(0);
-                newest = newest.max(when);
-                if let Ok(inner) = fs::read_dir(entry.path()) {
-                    for file in inner.flatten() {
-                        let when = file
-                            .metadata()
-                            .and_then(|meta| meta.modified())
-                            .ok()
-                            .and_then(|when| when.duration_since(SystemTime::UNIX_EPOCH).ok())
-                            .map(|since| since.as_nanos())
-                            .unwrap_or(0);
-                        newest = newest.max(when);
-                    }
+        for dir in fingerprint_dirs(&from.join(&profile)) {
+            count += 1;
+            newest = newest.max(stamp(&dir));
+            if let Ok(inner) = fs::read_dir(&dir) {
+                for file in inner.flatten() {
+                    newest = newest.max(stamp(&file.path()));
                 }
             }
         }
@@ -1931,7 +1981,10 @@ mod tests {
             "/w/t/debug/deps/libdep-1.rlib: /home/u/dep/src/lib.rs\n\n/home/u/dep/src/lib.rs:\nC:\\w\\x.rs:\n",
         )
         .unwrap();
-        let infos = dep_infos(&dir.join("debug"));
+        let infos: Vec<(String, Vec<String>)> = dep_infos(&dir.join("debug"))
+            .into_iter()
+            .map(|(_, stem, sources)| (stem, sources))
+            .collect();
         assert_eq!(
             infos,
             vec![
@@ -1974,5 +2027,84 @@ mod tests {
             Vec::<usize>::new()
         );
         assert_eq!(named("c:/w/lane/src/lib.rs"), vec![2]);
+    }
+
+    /// Cargo 1.100's layout (`build/<package>/<hash>/fingerprint` and `out/`), with a workspace
+    /// member's sources relative in its dep-info, as cargo writes them: which checkout built it is
+    /// read from the `.rmeta`. The lane's own build is copied; one the main checkout built is
+    /// refused, naming the main checkout.
+    #[test]
+    fn a_new_layout_target_with_relative_sources_is_placed_by_its_metadata() {
+        let repo = committed_repo("layout-main");
+        let lane = crate::testdir::TempDir::new("layout-lane");
+        git_ok(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "lane",
+                &lane.display().to_string(),
+            ],
+        );
+        let build = |target: &Path, built_in: &Path| {
+            let unit = target.join("debug/build/one/0a1b");
+            fs::create_dir_all(unit.join("fingerprint")).unwrap();
+            fs::create_dir_all(unit.join("out")).unwrap();
+            fs::write(unit.join("fingerprint/lib-one"), "fp").unwrap();
+            fs::write(
+                unit.join("out/one-0a1b.d"),
+                format!(
+                    "{0}/debug/build/one/0a1b/out/libone-0a1b.rlib: src/lib.rs\n\nsrc/lib.rs:\n",
+                    target.display()
+                ),
+            )
+            .unwrap();
+            let mut rmeta = b"rust\x00\x01".to_vec();
+            rmeta.extend_from_slice(
+                built_in
+                    .join("src")
+                    .join("lib.rs")
+                    .display()
+                    .to_string()
+                    .as_bytes(),
+            );
+            rmeta.push(0xc1);
+            fs::write(unit.join("out/libone-0a1b.rmeta"), rmeta).unwrap();
+            fs::write(unit.join("out/libone-0a1b.rlib"), "rlib").unwrap();
+            fs::write(target.join("debug/.cargo-lock"), "").unwrap();
+        };
+        let own = crate::testdir::TempDir::new("layout-own");
+        build(&own, &lane);
+        let mut slots = acquire(&lane, true, 1).unwrap();
+        let seeded = slots[0].seed(&own, &lane).unwrap();
+        assert_eq!(seeded.skipped, None, "{seeded:?}");
+        // The fingerprint, the dep-info, the metadata, the library; not the lock file.
+        assert_eq!(seeded.files, 4, "{seeded:?}");
+        assert!(slots[0]
+            .target
+            .join("debug/build/one/0a1b/out/libone-0a1b.rlib")
+            .is_file());
+        let foreign = crate::testdir::TempDir::new("layout-foreign");
+        build(&foreign, &repo);
+        let refusal = slots[0].seed(&foreign, &lane).unwrap_err();
+        assert!(
+            refusal.contains("another checkout of this repository"),
+            "{refusal}"
+        );
+        let named = refusal
+            .split("holds builds of ")
+            .nth(1)
+            .and_then(|rest| rest.split(", another").next())
+            .unwrap_or("");
+        assert_eq!(
+            normal(&resolved(Path::new(named))),
+            normal(&resolved(&repo)),
+            "{refusal}"
+        );
+        drop(slots);
+        let _ = fs::remove_dir_all(&lane);
+        let _ = fs::remove_dir_all(&repo);
     }
 }
