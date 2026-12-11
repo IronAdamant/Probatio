@@ -402,3 +402,250 @@ fn a_reviewer_in_the_main_checkout_scores_a_lane_through_mcp_with_worktree_root(
         "the refusal wrote the main checkout"
     );
 }
+
+/// Every file under `dir`, with its size and modified time.
+fn listing(dir: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
+    let mut found = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(at) = stack.pop() {
+        for entry in std::fs::read_dir(&at).unwrap().flatten() {
+            let meta = entry.metadata().unwrap();
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else {
+                found.push((entry.path(), meta.len(), meta.modified().unwrap()));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+fn cargo(dir: &Path, args: &[&str]) {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let output = Command::new(cargo)
+        .args(args)
+        .current_dir(dir)
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "cargo {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn probatio_in(dir: &Path, cache: &Path, args: &[&str]) -> Value {
+    let output = Command::new(env!("CARGO_BIN_EXE_probatio"))
+        .args(args)
+        .current_dir(dir)
+        .env("PROBATIO_CACHE_DIR", cache)
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    json::parse(stdout.trim()).unwrap_or_else(|_| panic!("{stdout}"))
+}
+
+/// Field report 2026-12-11, found by the lead: `targetDir` refused every real cargo target
+/// folder, because cargo has rustc write a workspace member's sources relative to the workspace
+/// (`src\lib.rs`) and the check took the relative path for another checkout with no name. A real
+/// two-crate workspace, a real lane worktree built once with `cargo test --no-run`: the lane's
+/// target is accepted and copied, mutants are scored with the table, the dependency the lane
+/// already built is not compiled again in the mutant tree, and the lane's target is unchanged. A
+/// target built by the main checkout is refused, naming it.
+#[test]
+fn a_real_lane_target_seeds_the_mutant_build_and_a_foreign_one_is_refused() {
+    let root = common::TempDir::new("lane-cargo");
+    let _ = std::fs::remove_dir_all(&root);
+    let main = root.join("main");
+    let lane = root.join("lane");
+    let cache = root.join("cache");
+    std::fs::create_dir_all(main.join("src")).unwrap();
+    std::fs::create_dir_all(main.join("base/src")).unwrap();
+    git(&main, &["init", "-q", "-b", "main"]);
+    git(&main, &["config", "core.autocrlf", "false"]);
+    git(&main, &["config", "user.email", "a@b.c"]);
+    git(&main, &["config", "user.name", "a"]);
+    std::fs::write(main.join(".gitignore"), "target/\n").unwrap();
+    std::fs::write(
+        main.join("Cargo.toml"),
+        "[package]\nname = \"lanep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nbase = { path = \"base\" }\n\n[workspace]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        main.join("base/Cargo.toml"),
+        "[package]\nname = \"base\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        main.join("base/src/lib.rs"),
+        "pub fn limit() -> u32 {\n    10\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        main.join("src/lib.rs"),
+        "pub fn over(n: u32) -> bool {\n    n > base::limit()\n}\n",
+    )
+    .unwrap();
+    git(&main, &["add", "."]);
+    git(&main, &["commit", "-q", "-m", "base"]);
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "lane",
+            lane.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(
+        lane.join("src/lib.rs"),
+        "pub fn over(n: u32) -> bool {\n    n > base::limit()\n}\n\npub fn under(n: u32) -> bool {\n    n < base::limit()\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn under_is_below_the_limit() {\n        assert!(super::under(3));\n        assert!(!super::under(30));\n    }\n}\n",
+    )
+    .unwrap();
+    git(&lane, &["commit", "-q", "-am", "under"]);
+    cargo(&lane, &["test", "--no-run", "--offline"]);
+    let target = lane.join("target");
+    let before = listing(&target);
+    let lane_base: Vec<&(PathBuf, u64, std::time::SystemTime)> = before
+        .iter()
+        .filter(|(path, _, _)| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            name.starts_with("libbase-") && name.ends_with(".rlib")
+        })
+        .collect();
+    assert_eq!(lane_base.len(), 1, "{before:?}");
+
+    let lane_text = lane.display().to_string();
+    let target_text = target.display().to_string();
+    let value = probatio_in(
+        &main,
+        &cache,
+        &[
+            "mutate",
+            "diff",
+            "--worktree-root",
+            &lane_text,
+            "--since",
+            "main...HEAD",
+            "--target-dir",
+            &target_text,
+            "--no-confirm",
+        ],
+    );
+    let shown = json::stringify_compact(&value);
+    assert_eq!(
+        value.get("ok").and_then(Value::as_bool),
+        Some(true),
+        "{shown}"
+    );
+    let seeded = value.get("targetDir").expect("targetDir");
+    assert!(seeded.get("skipped").is_none(), "{shown}");
+    assert!(
+        seeded
+            .get("copiedFiles")
+            .and_then(Value::as_int)
+            .unwrap_or(0)
+            > 0,
+        "{shown}"
+    );
+    assert_eq!(
+        value.get("baselineIn").and_then(Value::as_str),
+        Some("mutant tree")
+    );
+    let table = value.get("table").and_then(Value::as_str).expect("table");
+    assert!(table.contains("| src/lib.rs:"), "{table}");
+    assert!(table.contains("survived"), "{table}");
+    assert!(
+        table.lines().last().unwrap().starts_with("Totals: "),
+        "{table}"
+    );
+    // The dependency the lane built was used as copied: same name, same time, never compiled
+    // again in the mutant tree's build folder (a rebuild writes it anew).
+    let (lane_rlib, _, lane_time) = lane_base[0];
+    let copies: Vec<_> = listing(&cache)
+        .into_iter()
+        .filter(|(path, _, _)| path.file_name() == lane_rlib.file_name())
+        .collect();
+    assert!(!copies.is_empty(), "no copy of {}", lane_rlib.display());
+    for (path, _, time) in &copies {
+        assert_eq!(time, lane_time, "{} was compiled again", path.display());
+    }
+    // The lane's target folder was only read.
+    assert_eq!(
+        listing(&target),
+        before,
+        "the lane's target folder was written"
+    );
+
+    // A target folder the main checkout built is another checkout's: refused, naming it.
+    cargo(&main, &["test", "--no-run", "--offline"]);
+    let main_target = main.join("target").display().to_string();
+    let refused = probatio_in(
+        &main,
+        &cache,
+        &[
+            "mutate",
+            "diff",
+            "--worktree-root",
+            &lane_text,
+            "--since",
+            "main...HEAD",
+            "--target-dir",
+            &main_target,
+            "--estimate",
+        ],
+    );
+    let shown = json::stringify_compact(&refused);
+    assert_eq!(
+        refused.get("ok").and_then(Value::as_bool),
+        Some(false),
+        "{shown}"
+    );
+    let summary = refused.get("summary").and_then(Value::as_str).unwrap();
+    assert!(
+        summary.contains("another checkout of this repository"),
+        "{summary}"
+    );
+    let named = summary
+        .split("holds builds of ")
+        .nth(1)
+        .and_then(|rest| rest.split(", another checkout").next())
+        .unwrap_or("");
+    assert!(
+        named.replace('\\', "/").ends_with("/main"),
+        "the other checkout is named: {summary}"
+    );
+    // The scored call refuses it the same way, before anything runs.
+    let scored = probatio_in(
+        &main,
+        &cache,
+        &[
+            "mutate",
+            "diff",
+            "--worktree-root",
+            &lane_text,
+            "--since",
+            "main...HEAD",
+            "--target-dir",
+            &main_target,
+            "--no-confirm",
+        ],
+    );
+    let shown = json::stringify_compact(&scored);
+    assert_eq!(
+        scored.get("ok").and_then(Value::as_bool),
+        Some(false),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("another checkout of this repository"),
+        "{shown}"
+    );
+}

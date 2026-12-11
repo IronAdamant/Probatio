@@ -1097,6 +1097,7 @@ fn in_worktree(
     } else {
         cwd.join(given)
     };
+    let root = crate::slots::resolved(&root);
     if !root.is_dir() {
         return Err(format!(
             "{}: \"worktree_root\" {} is not a folder; pass the lane's worktree (git worktree list names it)",
@@ -1112,7 +1113,9 @@ fn in_worktree(
         } else if PATH_ARGS.contains(key) || tests_is_path && *key == "tests" {
             let path = Path::new(value.as_str());
             if !path.is_absolute() {
-                *value = root.join(path).display().to_string();
+                *value = crate::slots::resolved(&root.join(path))
+                    .display()
+                    .to_string();
             }
         }
     }
@@ -1959,7 +1962,9 @@ mod tests {
     fn worktree_root_reads_the_package_and_relative_paths_from_the_worktree() {
         let all = Surface::all();
         let cwd = std::env::current_dir().unwrap().join("src");
-        let root = cwd.join("..");
+        // `..` is resolved: the argv names the folder itself.
+        let root = crate::slots::resolved(&cwd.join(".."));
+        assert!(!root.display().to_string().contains(".."));
         let top = crate::worktree::default_package(&root)
             .expect("the crate is tested inside its checkout")
             .display()
@@ -1973,7 +1978,11 @@ mod tests {
             &cwd,
         )
         .unwrap();
-        let at = |path: &str| root.join(path).display().to_string();
+        let at = |path: &str| {
+            crate::slots::resolved(&root.join(path))
+                .display()
+                .to_string()
+        };
         let root_text = root.display().to_string();
         assert_eq!(
             run,

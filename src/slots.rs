@@ -746,16 +746,26 @@ fn forget_admin(admin: &Path, tree: &Path) {
     }
 }
 
+/// A canonical Windows path without its `\\?\` prefix (kept for a UNC path), so it prints as
+/// people and git write it.
+fn plain_path(path: PathBuf) -> PathBuf {
+    let text = path.display().to_string();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with("UNC") => PathBuf::from(rest),
+        _ => path,
+    }
+}
+
 /// `path` with its nearest existing ancestor resolved, so two spellings of one folder compare
 /// equal even after the folder itself is gone: git writes the real path, which can differ from
 /// the one a caller holds (macOS `/var` is `/private/var`; Windows `C:\Users\RUNNER~1` is the
 /// long name).
-fn resolved(path: &Path) -> PathBuf {
+pub fn resolved(path: &Path) -> PathBuf {
     let mut rest = Vec::new();
     let mut at = path;
     loop {
         if let Ok(real) = at.canonicalize() {
-            let mut full = real;
+            let mut full = plain_path(real);
             for part in rest.iter().rev() {
                 full.push(part);
             }
@@ -938,9 +948,11 @@ fn git_top_of(dir: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-/// The source files a profile folder's `deps/*.d` files (rustc's dep-info) name. Paths there are
-/// absolute; a space is written `\ `.
-fn dep_sources(profile: &Path) -> Vec<String> {
+/// Each rustc dep-info file in a profile folder's `deps/` (`<crate>-<hash>.d`): its stem and the
+/// source files it names. A source line is `<source>:` with nothing after it; a space in a path is
+/// written `\ `. Cargo has rustc write a workspace member's sources relative to the workspace root
+/// (`src\lib.rs`), and other crates' sources absolute (`C:\...\src\lib.rs`, `/home/.../lib.rs`).
+fn dep_infos(profile: &Path) -> Vec<(String, Vec<String>)> {
     let mut found = Vec::new();
     let Ok(entries) = fs::read_dir(profile.join("deps")) else {
         return found;
@@ -953,66 +965,152 @@ fn dep_sources(profile: &Path) -> Vec<String> {
         let Ok(text) = fs::read_to_string(&path) else {
             continue;
         };
+        let mut sources: Vec<String> = text
+            .lines()
+            .filter_map(|line| line.strip_suffix(':'))
+            .filter(|source| !source.is_empty() && !source.ends_with(' '))
+            .map(|source| source.replace("\\ ", " "))
+            .collect();
+        sources.sort();
+        sources.dedup();
+        let stem = path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        found.push((stem, sources));
+    }
+    found.sort();
+    found
+}
+
+/// Every checkout of the repository `checkout` belongs to (`git worktree list`), itself included,
+/// resolved and written as `normal` writes paths.
+fn checkouts_of(checkout: &Path) -> Vec<(String, PathBuf)> {
+    let mut found = Vec::new();
+    if let Ok(text) = git(checkout, &["worktree", "list", "--porcelain"]) {
         for line in text.lines() {
-            // `<source>:` with nothing after it: one line per source file.
-            if let Some(source) = line.strip_suffix(':') {
-                if !source.is_empty() && !source.ends_with(' ') {
-                    found.push(source.replace("\\ ", " "));
-                }
+            if let Some(path) = line.strip_prefix("worktree ") {
+                let path = resolved(Path::new(path.trim()));
+                found.push((normal(&path), path));
             }
         }
     }
-    found.sort();
-    found.dedup();
+    let own = resolved(checkout);
+    let own_text = normal(&own);
+    if !found.iter().any(|(text, _)| *text == own_text) {
+        found.push((own_text, own));
+    }
     found
+}
+
+/// The checkouts whose folder a crate's metadata names. rustc records the absolute path of each
+/// source file and the folder it ran in, so the `.rmeta` of a workspace member names the checkout
+/// it was built from even when its dep-info names its sources relative to it. A path inside a
+/// checkout nested in another counts for the inner one only.
+fn checkouts_named(bytes: &[u8], checkouts: &[(String, PathBuf)]) -> Vec<usize> {
+    let text = String::from_utf8_lossy(bytes).replace('\\', "/");
+    let text = if cfg!(windows) {
+        text.to_ascii_lowercase()
+    } else {
+        text
+    };
+    let mut named = Vec::new();
+    for (at, (path, _)) in checkouts.iter().enumerate() {
+        let needle = format!("{path}/");
+        let found = text.match_indices(&needle).any(|(start, _)| {
+            // Not the start of a longer checkout's path (a worktree inside this one).
+            !checkouts.iter().any(|(other, _)| {
+                other.len() > path.len()
+                    && other.starts_with(&needle)
+                    && text[start..].starts_with(&format!("{other}/"))
+            })
+        });
+        if found {
+            named.push(at);
+        }
+    }
+    named
 }
 
 /// Whether a cargo target folder may seed a tree of `checkout`. Cargo decides what is fresh from
 /// file times, and names a workspace member's artifacts from its path inside the workspace, so a
 /// build of another checkout of the same repository has the same names and could be taken as
 /// fresh for this one. `Err` names that checkout. `Ok(false)`: no build of this checkout in it.
+///
+/// A workspace member's dep-info names its sources relative to the workspace, so which checkout
+/// built it is read from its `.rmeta`, which holds the absolute paths. Other crates' absolute
+/// sources (a path dependency outside the workspace) are placed by the checkout that holds them.
 pub fn target_fits(from: &Path, checkout: &Path) -> Result<bool, String> {
-    let own_top = normal(
-        &checkout
-            .canonicalize()
-            .unwrap_or_else(|_| checkout.to_path_buf()),
-    );
+    let own_path = resolved(checkout);
+    let own_top = normal(&own_path);
     let own_common = common_git_dir(checkout);
+    let checkouts = checkouts_of(checkout);
+    let foreign = |other: &Path| {
+        format!(
+            "it holds builds of {}, another checkout of this repository; cargo judges freshness by file times, so those could be taken for this checkout's. Pass the target folder only {} builds into, or leave targetDir out",
+            other.display(),
+            own_path.display()
+        )
+    };
     let mut tops: HashMap<String, Option<PathBuf>> = HashMap::new();
     let mut own = false;
+    let mut relative_here = false;
     for profile in profile_dirs(from) {
-        for source in dep_sources(&from.join(&profile)) {
-            let path = PathBuf::from(&source);
-            let text = normal(&path);
-            if text.contains("/.cargo/registry/")
-                || text.contains("/.cargo/git/")
-                || text.contains("/.rustup/")
-            {
+        let deps = from.join(&profile).join("deps");
+        for (stem, sources) in dep_infos(&from.join(&profile)) {
+            let mut member = false;
+            for source in &sources {
+                let path = PathBuf::from(source);
+                if !path.is_absolute() {
+                    member = true;
+                    relative_here |= own_path.join(&path).is_file();
+                    continue;
+                }
+                let text = normal(&path);
+                if text.contains("/.cargo/registry/")
+                    || text.contains("/.cargo/git/")
+                    || text.contains("/.rustup/")
+                {
+                    continue;
+                }
+                if text.starts_with(&format!("{own_top}/")) {
+                    own = true;
+                    continue;
+                }
+                let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+                let top = tops
+                    .entry(normal(&dir))
+                    .or_insert_with(|| git_top_of(&dir).map(|top| resolved(&top)))
+                    .clone();
+                let Some(top) = top.filter(|top| top.is_absolute()) else {
+                    continue;
+                };
+                if normal(&top) == own_top {
+                    own = true;
+                } else if own_common.is_some() && common_git_dir(&top) == own_common {
+                    return Err(foreign(&top));
+                }
+            }
+            if !member {
                 continue;
             }
-            if text.starts_with(&format!("{own_top}/")) {
-                own = true;
+            // `<crate>-<hash>.d` goes with `lib<crate>-<hash>.rmeta` (a library's metadata).
+            let Ok(bytes) = fs::read(deps.join(format!("lib{stem}.rmeta"))) else {
                 continue;
-            }
-            let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
-            let key = normal(&dir);
-            let top = tops.entry(key).or_insert_with(|| git_top_of(&dir)).clone();
-            let Some(top) = top else { continue };
-            let top_text = normal(&top.canonicalize().unwrap_or_else(|_| top.clone()));
-            if top_text == own_top {
-                own = true;
-                continue;
-            }
-            if own_common.is_some() && common_git_dir(&top) == own_common {
-                return Err(format!(
-                    "it holds builds of {}, another checkout of this repository; cargo judges freshness by file times, so those could be taken for this checkout's. Pass the target folder only {} builds into, or leave targetDir out",
-                    top.display(),
-                    checkout.display()
-                ));
+            };
+            for at in checkouts_named(&bytes, &checkouts) {
+                let (text, path) = &checkouts[at];
+                if *text == own_top {
+                    own = true;
+                } else {
+                    return Err(foreign(path));
+                }
             }
         }
     }
-    Ok(own)
+    // Only binaries and tests (no library metadata to read): their relative sources are this
+    // checkout's files, and nothing names another checkout.
+    Ok(own || relative_here)
 }
 
 /// A shared lock on each cargo lock file of a profile folder, waiting while a cargo holds one to
@@ -1814,5 +1912,67 @@ mod tests {
             "the other worktree's entry was dropped: {gitdir}"
         );
         let _ = fs::remove_dir_all(&repo);
+    }
+
+    /// Real dep-info, as cargo 1.99 has rustc write it: the outputs absolute (a drive letter's
+    /// colon included), a workspace member's sources relative with backslashes on Windows, other
+    /// sources absolute, a space written `\ `. Only `<source>:` lines are sources.
+    #[test]
+    fn dep_info_sources_are_read_in_every_form() {
+        let dir = crate::testdir::TempDir::new("dep-info");
+        fs::create_dir_all(dir.join("debug/deps")).unwrap();
+        fs::write(
+            dir.join("debug/deps/lanep-07.d"),
+            "C:\\w\\lane\\target\\debug\\deps\\lanep-07.d: src\\lib.rs src\\a\\ b.rs\n\nC:\\w\\lane\\target\\debug\\deps\\liblanep-07.rlib: src\\lib.rs\n\nsrc\\lib.rs:\nsrc\\a\\ b.rs:\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("debug/deps/dep-1.d"),
+            "/w/t/debug/deps/libdep-1.rlib: /home/u/dep/src/lib.rs\n\n/home/u/dep/src/lib.rs:\nC:\\w\\x.rs:\n",
+        )
+        .unwrap();
+        let infos = dep_infos(&dir.join("debug"));
+        assert_eq!(
+            infos,
+            vec![
+                (
+                    "dep-1".to_string(),
+                    vec![
+                        "/home/u/dep/src/lib.rs".to_string(),
+                        "C:\\w\\x.rs".to_string()
+                    ]
+                ),
+                (
+                    "lanep-07".to_string(),
+                    vec!["src\\a b.rs".to_string(), "src\\lib.rs".to_string()]
+                ),
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A crate's metadata names the checkout it was built in; a path inside a worktree nested in
+    /// another checkout counts for the inner one only, and a longer sibling name is not a match.
+    #[test]
+    fn metadata_names_the_checkout_it_was_built_in() {
+        let checkouts = vec![
+            ("c:/w/main".to_string(), PathBuf::from("c:/w/main")),
+            (
+                "c:/w/main/.lanes/a".to_string(),
+                PathBuf::from("c:/w/main/.lanes/a"),
+            ),
+            ("c:/w/lane".to_string(), PathBuf::from("c:/w/lane")),
+        ];
+        let named = |bytes: &str| checkouts_named(bytes.as_bytes(), &checkouts);
+        assert_eq!(
+            named("\u{1}c:\\w\\main\\.lanes\\a\\src\\lib.rs\u{c1}"),
+            vec![1]
+        );
+        assert_eq!(named("\u{1}c:/w/main/src/lib.rs\u{0}"), vec![0]);
+        assert_eq!(
+            named("c:/w/lane2/src/lib.rs c:/w/lanes/x.rs"),
+            Vec::<usize>::new()
+        );
+        assert_eq!(named("c:/w/lane/src/lib.rs"), vec![2]);
     }
 }

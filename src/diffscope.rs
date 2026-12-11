@@ -1313,6 +1313,18 @@ fn estimate(
             )
         }
     };
+    // A target folder the call would refuse is refused here too, before its cost is stated.
+    if let Some(from) = flags.get("target-dir") {
+        let checkout = crate::worktree::toplevel(package).unwrap_or_else(|| package.to_path_buf());
+        if let Err(why) = crate::slots::target_fits(Path::new(from), &checkout) {
+            return Envelope::new(
+                false,
+                COMMAND,
+                format!("targetDir {from} was not used: {why}."),
+                "Nothing ran. Pass the lane's own cargo target folder as targetDir, or leave it out.",
+            );
+        }
+    }
     let workers = flags.int("workers", 1).unwrap_or(1).max(1) as usize;
     let timeout = std::time::Duration::from_millis(
         flags.int("timeout-ms", 120_000).unwrap_or(120_000).max(1),

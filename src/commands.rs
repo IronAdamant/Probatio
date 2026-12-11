@@ -199,6 +199,8 @@ fn in_worktree(
     } else {
         cwd.join(given)
     };
+    // Resolved, so `../lane` and the paths read from it print as the folder they are.
+    let root = crate::slots::resolved(&root);
     if !root.is_dir() {
         return Err(Box::new(Envelope::new(
             false,
@@ -241,7 +243,9 @@ fn in_worktree(
             if path.is_absolute() {
                 value.to_string()
             } else {
-                root.join(path).display().to_string()
+                crate::slots::resolved(&root.join(path))
+                    .display()
+                    .to_string()
             }
         };
         if let Some((flag, value)) = word.split_once('=') {
