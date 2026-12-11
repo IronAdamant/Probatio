@@ -253,6 +253,13 @@ pub fn run_argv_prepared(
     env: &[(&str, &str)],
     unset: &[&str],
 ) -> TimedRun {
+    #[cfg(windows)]
+    let resolved = (program == "sh" || program.eq_ignore_ascii_case("sh.exe"))
+        .then(windows_sh)
+        .flatten()
+        .map(|p| p.to_string_lossy().into_owned());
+    #[cfg(windows)]
+    let program = resolved.as_deref().unwrap_or(program);
     let path = suite_path(bin_root, dir);
     run_group_with_path(program, args, dir, timeout, path, env, unset)
 }
