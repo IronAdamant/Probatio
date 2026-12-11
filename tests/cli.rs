@@ -1712,8 +1712,13 @@ fn tool_envelope(
     let text = response
         .get("result")
         .and_then(|value| value.get("content"))
+        // A scored answer gives its table first and the envelope JSON after it.
         .and_then(|value| match value {
-            json::Value::Array(items) => items.first(),
+            json::Value::Array(items) => items.iter().find(|item| {
+                item.get("text")
+                    .and_then(json::Value::as_str)
+                    .is_some_and(|text| text.starts_with('{'))
+            }),
             _ => None,
         })
         .and_then(|item| item.get("text"))

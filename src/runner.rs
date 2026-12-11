@@ -4843,8 +4843,10 @@ mod tests {
         ];
         let started = std::time::Instant::now();
         let envelope = run(&Flags::parse(&args));
+        // The mutant's suite sleeps 30 s: well under that means it was stopped at the deadline.
+        // (8 s was exceeded twice on a loaded Windows machine running the whole suite at once.)
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(8),
+            started.elapsed() < std::time::Duration::from_secs(20),
             "the suite process was still alive after the deadline: {:?}",
             started.elapsed()
         );

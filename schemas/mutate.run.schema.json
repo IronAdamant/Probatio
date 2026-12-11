@@ -391,6 +391,22 @@
       "type": "integer",
       "minimum": 0,
       "description": "The longest file path in the tree, in characters, tree root included. Windows refuses a run where this would reach 260."
+    },
+    "table": {
+      "type": "string",
+      "description": "The seeds and how each ended, as a markdown table (| file:line | change | outcome |), survivors first, at most 30 rows, then a Totals: line. The MCP reply gives it as the first text block."
+    },
+    "baselineIn": {
+      "type": "string",
+      "enum": [
+        "mutant tree",
+        "package"
+      ],
+      "description": "Where the baseline ran: the mutant tree with --worktree-root or --target-dir, else the package (a cargo suite then writes the package's target/)."
+    },
+    "targetDir": {
+      "type": "object",
+      "description": "With --target-dir: from, copiedFiles, copiedBytes, copyMs, waitedMs (waiting for that folder's cargo build lock), kept (this build was already copied), skipped (why nothing was copied)."
     }
   },
   "if": {
