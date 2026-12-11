@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -65,12 +65,16 @@ const CLOCK_HELP: &str = "Clock per suite run. Default: 3 times the last measure
 const PACKAGE_HELP: &str = "Project directory. Default: the git root of the working directory.";
 const LOW_PRIORITY_HELP: &str =
     "Run the tests and builds below normal priority, beside other work. Default false.";
+const WORKTREE_HELP: &str = "A lane's git worktree, when the server runs elsewhere: the default package, relative paths and the diff are read from it, a package outside it is refused, and the baseline runs in the mutant tree.";
+const WORKTREE_READ_HELP: &str =
+    "A lane's git worktree: the default package and relative paths are read from it.";
+const TARGET_DIR_HELP: &str = "The lane's cargo target folder. Each mutant tree's build starts from a copy of it (a full copy per tree on NTFS), so the first build reuses the lane's; the folder is copied from and never written. Waits while a cargo build holds it. Refused if built from another checkout.";
 
 const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "mutate_diff",
         group: CORE,
-        description: "Would a test fail if a changed line were wrong? Seeds faults only in lines changed since `since` (a lane's diff: since main...HEAD, in its worktree), whole-function defaults first (tests that cannot fail), runs the tests per fault in a separate tree, returns survivors: file:line and what no test noticed. Test code and examples skipped. estimate: true gives count, time and builds first; maxMinutes is a budget, most suspicious first; continue: true goes on. Package not edited. Answers when the run ends.",
+        description: "Would a test fail if a changed line were wrong? Seeds faults only in lines changed since `since` (a lane's diff: since main...HEAD, in its worktree), whole-function defaults first (tests that cannot fail), runs the tests per fault in a separate tree, returns survivors: file:line and what no test noticed. Test code and examples skipped. estimate: true gives count, time and builds first; maxMinutes is a budget, most suspicious first; continue: true goes on. Lane review: worktree_root, targetDir. Package not edited. Answers when the run ends, table first. Writes: out, mutant trees in Probatio's cache; with neither worktree_root nor targetDir the baseline runs in the package, writing its target/ as cargo test would.",
         props: &[
             Prop { key: "package", kind: Kind::Str, help: "Project directory you edited, in a git checkout; a workspace member is fine. Default: the git root of the working directory." },
             Prop { key: "since", kind: Kind::Str, help: "HEAD (default): uncommitted edits. main: this branch's changes, from its merge-base. Or A..HEAD, A...HEAD." },
@@ -89,6 +93,8 @@ const TOOLS: &[ToolSpec] = &[
             Prop { key: "serial", kind: Kind::Bool, help: "Allow more than 30 mutants without a line map; each runs the whole suite. Default false." },
             Prop { key: "lineMap", kind: Kind::Str, help: "Line map file. A files object names the tests for each line. A unittest baseline writes one itself." },
             Prop { key: "out", kind: Kind::Str, help: "Output directory. Default <project root>/.probatio/diff/<package path>." },
+            Prop { key: "worktree_root", kind: Kind::Str, help: WORKTREE_HELP },
+            Prop { key: "targetDir", kind: Kind::Str, help: TARGET_DIR_HELP },
             Prop { key: "waitSeconds", kind: Kind::Int, help: WAIT_HELP },
         ],
         required: &[],
@@ -96,7 +102,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "mutate_patch",
         group: CORE,
-        description: "Does a test hold this fix? Give a unified diff (patch: the fix undone) or a list of faults (faults: file, line, replacement) to seed these faults and say which test fails, each alone in a separate tree. The named tests (or the suite) run without it, where they must pass, and with it. killed: a test failed, and which; survived: none noticed (survivors first); did not build. Package not edited. Answers when the run ends.",
+        description: "Does a test hold this fix? Give a unified diff (patch: the fix undone) or a list of faults (faults: file, line, replacement) to seed these faults and say which test fails, each alone in a separate tree. The named tests (or the suite) run without it, where they must pass, and with it. killed: a test failed, and which; survived: none noticed (survivors first); did not build. Package not edited. Answers when the run ends, table first. Writes: mutant trees in Probatio's cache; faults also <project root>/.probatio/faults/<package path>.",
         props: &[
             Prop { key: "package", kind: Kind::Str, help: "Project whose tests should notice the diff. Default: the git root of the working directory." },
             Prop { key: "patch", kind: Kind::Str, help: "A unified diff (git diff output), or the path of a file that holds one. Paths from the checkout top or the package. Pass patch or faults." },
@@ -107,6 +113,8 @@ const TOOLS: &[ToolSpec] = &[
             Prop { key: "timeoutMs", kind: Kind::Int, help: CLOCK_HELP },
             Prop { key: "confirm", kind: Kind::Bool, help: "Rerun the killing test twice before counting a kill. Default true." },
             Prop { key: "lowPriority", kind: Kind::Bool, help: LOW_PRIORITY_HELP },
+            Prop { key: "worktree_root", kind: Kind::Str, help: WORKTREE_HELP },
+            Prop { key: "targetDir", kind: Kind::Str, help: TARGET_DIR_HELP },
             Prop { key: "waitSeconds", kind: Kind::Int, help: WAIT_HELP },
         ],
         required: &[],
@@ -114,20 +122,21 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "mutate_generate",
         group: CORE,
-        description: "Write mutants (one small code change each) for a whole package to <out>/mutants.json, skipping test code. Runs no tests. Next: mutate_run with patches set to this out.",
+        description: "Write mutants (one small code change each) for a whole package to <out>/mutants.json, skipping test code. Runs no tests. Next: mutate_run with patches set to this out. Writes: only out.",
         props: &[
             Prop { key: "package", kind: Kind::Str, help: PACKAGE_HELP },
             Prop { key: "out", kind: Kind::Str, help: "Output directory, usually <project root>/.probatio/generate." },
             Prop { key: "src", kind: Kind::Str, help: "Subdirectory of package to mutate. Default src." },
             Prop { key: "maxMutants", kind: Kind::Int, help: "Stop after this many mutants." },
             Prop { key: "includeTests", kind: Kind::Bool, help: "Also mutate test code. Default false." },
+            Prop { key: "worktree_root", kind: Kind::Str, help: WORKTREE_READ_HELP },
         ],
         required: &["out"],
     },
     ToolSpec {
         name: "mutate_run",
         group: CORE,
-        description: "Score mutate_generate's seeded faults: a baseline run, then one per mutant in a separate tree; records killed, survived (a gap), did not build, or no coverage. Package not edited. A red baseline, a missing tool, or over 30 mutants with no line map stops with no score; serial=true allows a large batch. Answers when the run ends. The same call resumes.",
+        description: "Score mutate_generate's seeded faults: a baseline run, then one per mutant in a separate tree; records killed, survived (a gap), did not build, or no coverage. Package not edited. A red baseline, a missing tool, or over 30 mutants with no line map stops with no score; serial=true allows a large batch. Answers when the run ends, table first. The same call resumes. Writes: out, mutant trees in Probatio's cache; with neither worktree_root nor targetDir the baseline runs in the package, writing its target/ as cargo test would.",
         props: &[
             Prop { key: "package", kind: Kind::Str, help: PACKAGE_HELP },
             Prop { key: "patches", kind: Kind::Str, help: "The mutate_generate out directory." },
@@ -142,6 +151,8 @@ const TOOLS: &[ToolSpec] = &[
             Prop { key: "maxSelected", kind: Kind::Int, help: "Most test names recorded per mutant. Default 30." },
             Prop { key: "confirmCount", kind: Kind::Int, help: "Run only if this equals the number of mutants still waiting." },
             Prop { key: "lowPriority", kind: Kind::Bool, help: LOW_PRIORITY_HELP },
+            Prop { key: "worktree_root", kind: Kind::Str, help: WORKTREE_HELP },
+            Prop { key: "targetDir", kind: Kind::Str, help: TARGET_DIR_HELP },
             Prop { key: "waitSeconds", kind: Kind::Int, help: WAIT_HELP },
         ],
         required: &["patches", "out"],
@@ -149,8 +160,11 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "mutate_tally",
         group: CORE,
-        description: "Summarize a mutate_run out directory: tests that killed, survivors (gaps) with file:line, no coverage. Safe while a run is still going. Deletes nothing.",
-        props: &[Prop { key: "out", kind: Kind::Str, help: "The mutate_run out directory." }],
+        description: "Summarize a mutate_run out directory: tests that killed, survivors (gaps) with file:line, no coverage, table first. Safe while a run is still going. Deletes nothing. Writes: <out>/tally.json.",
+        props: &[
+            Prop { key: "out", kind: Kind::Str, help: "The mutate_run out directory." },
+            Prop { key: "worktree_root", kind: Kind::Str, help: WORKTREE_READ_HELP },
+        ],
         required: &["out"],
     },
     ToolSpec {
@@ -681,6 +695,9 @@ fn tools_call_live(
     let exe = std::env::current_exe().unwrap_or_else(|_| Path::new("probatio").to_path_buf());
     let mut command = Command::new(exe);
     command.args(&argv);
+    if let Some(dir) = child_dir(&argv) {
+        command.current_dir(dir);
+    }
     // The child stops its suites and exits if this server dies (Unix; Windows uses the job object).
     command.env(crate::process::PARENT_ENV, std::process::id().to_string());
     #[cfg(unix)]
@@ -1039,6 +1056,8 @@ fn argv_of_call_in(
         Some(_) => return Err(format!("{name}: arguments must be an object")),
     };
     let mut checked = check_args(tool, &args)?;
+    let root = in_worktree(tool, &mut checked, cwd)?;
+    let cwd = root.as_deref().unwrap_or(cwd);
     if tool.props.iter().any(|prop| prop.key == "package")
         && !checked.iter().any(|(key, _)| *key == "package")
     {
@@ -1053,6 +1072,59 @@ fn argv_of_call_in(
         checked.insert(0, ("package", Arg::Str(root.display().to_string())));
     }
     build_argv(tool, &checked)
+}
+
+/// Arguments that name a path. With `worktree_root` a relative one is read from the worktree.
+const PATH_ARGS: &[&str] = &["package", "out", "patches", "lineMap", "targetDir"];
+
+/// `worktree_root`: the lane's worktree, made absolute from the server's folder. Every relative
+/// path argument is made absolute from it, so the default package, the default out, a job's
+/// progress, and the CLI child (which also moves into it) all read the lane, never the checkout
+/// the server runs in. `None` when the call does not name one.
+fn in_worktree(
+    tool: &ToolSpec,
+    checked: &mut [(&'static str, Arg)],
+    cwd: &Path,
+) -> Result<Option<PathBuf>, String> {
+    let Some(given) = checked.iter().find_map(|(key, arg)| match (key, arg) {
+        (&"worktree_root", Arg::Str(text)) => Some(PathBuf::from(text.trim())),
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
+    let root = if given.is_absolute() {
+        given
+    } else {
+        cwd.join(given)
+    };
+    if !root.is_dir() {
+        return Err(format!(
+            "{}: \"worktree_root\" {} is not a folder; pass the lane's worktree (git worktree list names it)",
+            tool.name,
+            root.display()
+        ));
+    }
+    let tests_is_path = tool.name == "mutate_run";
+    for (key, arg) in checked.iter_mut() {
+        let Arg::Str(value) = arg else { continue };
+        if *key == "worktree_root" {
+            *value = root.display().to_string();
+        } else if PATH_ARGS.contains(key) || tests_is_path && *key == "tests" {
+            let path = Path::new(value.as_str());
+            if !path.is_absolute() {
+                *value = root.join(path).display().to_string();
+            }
+        }
+    }
+    Ok(Some(root))
+}
+
+/// The folder a job's CLI child starts in: the `--worktree-root` it is given, else the server's.
+fn child_dir(argv: &[String]) -> Option<PathBuf> {
+    argv.iter()
+        .position(|word| word == "--worktree-root")
+        .and_then(|at| argv.get(at + 1))
+        .map(PathBuf::from)
 }
 
 enum Arg {
@@ -1263,6 +1335,10 @@ fn build_argv(
             // A diff starts with `---` or `diff --git`, which would read as a flag of its own.
             ("patch", Arg::Str(value)) => argv.push(format!("--patch={value}")),
             ("faults", Arg::Str(value)) => argv.push(format!("--faults={value}")),
+            ("worktree_root", Arg::Str(value)) => {
+                argv.push("--worktree-root".into());
+                argv.push(value.clone());
+            }
             ("tests", Arg::List(names)) => {
                 for name in names {
                     argv.push("--tests".into());
@@ -1875,6 +1951,75 @@ mod tests {
         assert_eq!(wrong, "mutate_diff: \"paths\" must be an array of strings, got \"src\"; send a JSON array such as [\"src\"]");
     }
 
+    /// Field report 2026-12-11: a lane reviewer's server runs in the main checkout. With
+    /// `worktree_root` the default package is the worktree's git root, relative paths are read
+    /// from the worktree (so the job's progress and the line-map slip land there), and the CLI
+    /// child is told the worktree, so it moves into it.
+    #[test]
+    fn worktree_root_reads_the_package_and_relative_paths_from_the_worktree() {
+        let all = Surface::all();
+        let cwd = std::env::current_dir().unwrap().join("src");
+        let root = cwd.join("..");
+        let top = crate::worktree::default_package(&root)
+            .expect("the crate is tested inside its checkout")
+            .display()
+            .to_string();
+        let (run, _) = argv_of_call_in(
+            Some(&call(
+                "mutate_run",
+                r#"{"worktree_root":"..","patches":"g","out":"o","tests":"names.txt","targetDir":"target"}"#,
+            )),
+            &all,
+            &cwd,
+        )
+        .unwrap();
+        let at = |path: &str| root.join(path).display().to_string();
+        let root_text = root.display().to_string();
+        assert_eq!(
+            run,
+            [
+                "mutate",
+                "run",
+                "--package",
+                &top,
+                "--worktree-root",
+                &root_text,
+                "--patches",
+                &at("g"),
+                "--out",
+                &at("o"),
+                "--tests",
+                &at("names.txt"),
+                "--target-dir",
+                &at("target"),
+            ]
+        );
+        assert_eq!(child_dir(&run).as_deref(), Some(root.as_path()));
+        let (diff, _) = argv_of_call_in(
+            Some(&call("mutate_diff", r#"{"worktree_root":".."}"#)),
+            &all,
+            &cwd,
+        )
+        .unwrap();
+        let out = crate::diffscope::default_diff_out(Path::new(&top))
+            .display()
+            .to_string();
+        assert_eq!(diff[2..4], ["--package".to_string(), top.clone()]);
+        assert_eq!(diff[diff.len() - 2..], ["--out".to_string(), out]);
+        let missing = argv_of_call_in(
+            Some(&call("mutate_diff", r#"{"worktree_root":"no-such-lane"}"#)),
+            &all,
+            &cwd,
+        )
+        .unwrap_err();
+        assert!(
+            missing.starts_with("mutate_diff: \"worktree_root\"")
+                && missing.contains("is not a folder"),
+            "{missing}"
+        );
+        assert_eq!(child_dir(&["mutate".into(), "tally".into()]), None);
+    }
+
     /// Agents called mutate_diff with no package and lost two turns to the refusal. A missing
     /// package is the git root of the server's working directory, and the default out follows it.
     #[test]
@@ -2209,6 +2354,7 @@ mod tests {
                     "serial" if tool.name == "mutate_run" => continue,
                     "lineMap" => "line-map".to_string(),
                     "paths" => "path".to_string(),
+                    "worktree_root" => "worktree-root".to_string(),
                     other => kebab(other),
                 };
                 assert!(

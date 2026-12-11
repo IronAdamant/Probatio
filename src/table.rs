@@ -146,9 +146,7 @@ fn clip(text: &str, max: usize) -> String {
 /// and a totals line. `noun` names a seed ("mutant", "seeded fault"); `all_in` is the file with
 /// every row, named when rows were left out.
 pub fn render(mut rows: Vec<Row>, noun: &str, all_in: Option<&Path>) -> String {
-    rows.sort_by(|a, b| {
-        (a.rank, &a.file, a.line).cmp(&(b.rank, &b.file, b.line))
-    });
+    rows.sort_by(|a, b| (a.rank, &a.file, a.line).cmp(&(b.rank, &b.file, b.line)));
     let mut counts: Vec<(u8, String, usize)> = Vec::new();
     for row in &rows {
         match counts.iter_mut().find(|(_, name, _)| *name == row.word) {
@@ -159,7 +157,10 @@ pub fn render(mut rows: Vec<Row>, noun: &str, all_in: Option<&Path>) -> String {
     counts.sort_by_key(|(rank, _, _)| *rank);
     let mut text = String::from("| file:line | change | outcome |\n|---|---|---|\n");
     for row in rows.iter().take(MAX_ROWS) {
-        text.push_str(&format!("| {} | {} | {} |\n", row.place, row.change, row.outcome));
+        text.push_str(&format!(
+            "| {} | {} | {} |\n",
+            row.place, row.change, row.outcome
+        ));
     }
     if rows.len() > MAX_ROWS {
         let rest = rows.len() - MAX_ROWS;
@@ -251,21 +252,72 @@ mod tests {
     #[test]
     fn the_table_lists_survivors_first_and_ends_with_totals() {
         let rows = vec![
-            Row::new("src/a.rs", Some(10), &change("x > 0", "x >= 0", "gt-to-ge"), "killed", &["tests::edge".to_string()], None),
-            Row::new("src/b.rs", Some(3), &change("a || b", "a && b", "or-to-and"), "unviable", &[], None),
-            Row::new("src/fuel.rs", Some(25), &change("<", "<=", "lt-to-le"), "survived", &[], None),
-            Row::new("src/c.rs", Some(7), &change("{\n  work()\n}", "{ Default::default() }", crate::operators::BODY_DEFAULT), "timeout", &[], None),
-            Row::new("src/d.rs", Some(1), &change("x", "y", "x"), "refused", &[], Some("expect \"z\" is not on line 1")),
+            Row::new(
+                "src/a.rs",
+                Some(10),
+                &change("x > 0", "x >= 0", "gt-to-ge"),
+                "killed",
+                &["tests::edge".to_string()],
+                None,
+            ),
+            Row::new(
+                "src/b.rs",
+                Some(3),
+                &change("a || b", "a && b", "or-to-and"),
+                "unviable",
+                &[],
+                None,
+            ),
+            Row::new(
+                "src/fuel.rs",
+                Some(25),
+                &change("<", "<=", "lt-to-le"),
+                "survived",
+                &[],
+                None,
+            ),
+            Row::new(
+                "src/c.rs",
+                Some(7),
+                &change(
+                    "{\n  work()\n}",
+                    "{ Default::default() }",
+                    crate::operators::BODY_DEFAULT,
+                ),
+                "timeout",
+                &[],
+                None,
+            ),
+            Row::new(
+                "src/d.rs",
+                Some(1),
+                &change("x", "y", "x"),
+                "refused",
+                &[],
+                Some("expect \"z\" is not on line 1"),
+            ),
         ];
         let table = render(rows, "seed", None);
         let lines: Vec<&str> = table.lines().collect();
         assert_eq!(lines[0], "| file:line | change | outcome |");
         assert_eq!(lines[1], "|---|---|---|");
         assert_eq!(lines[2], "| src/fuel.rs:25 | `<` -> `<=` | survived |");
-        assert_eq!(lines[3], "| src/c.rs:7 | fn body -> `{ Default::default() }` | timed out |");
-        assert_eq!(lines[4], "| src/d.rs:1 | `x` -> `y` | refused: expect \"z\" is not on line 1 |");
-        assert_eq!(lines[5], "| src/a.rs:10 | `x > 0` -> `x >= 0` | killed by tests::edge |");
-        assert_eq!(lines[6], "| src/b.rs:3 | `a \\|\\| b` -> `a && b` | did not build |");
+        assert_eq!(
+            lines[3],
+            "| src/c.rs:7 | fn body -> `{ Default::default() }` | timed out |"
+        );
+        assert_eq!(
+            lines[4],
+            "| src/d.rs:1 | `x` -> `y` | refused: expect \"z\" is not on line 1 |"
+        );
+        assert_eq!(
+            lines[5],
+            "| src/a.rs:10 | `x > 0` -> `x >= 0` | killed by tests::edge |"
+        );
+        assert_eq!(
+            lines[6],
+            "| src/b.rs:3 | `a \\|\\| b` -> `a && b` | did not build |"
+        );
         assert_eq!(
             lines[7],
             "Totals: 5 seeds: 1 survived, 1 timed out, 1 refused, 1 killed, 1 did not build."
@@ -275,11 +327,23 @@ mod tests {
     #[test]
     fn a_long_table_is_cut_and_names_the_file_with_every_row() {
         let rows: Vec<Row> = (1..=35)
-            .map(|line| Row::new("src/a.rs", Some(line), &change("<", "<=", "lt-to-le"), "killed", &[], None))
+            .map(|line| {
+                Row::new(
+                    "src/a.rs",
+                    Some(line),
+                    &change("<", "<=", "lt-to-le"),
+                    "killed",
+                    &[],
+                    None,
+                )
+            })
             .collect();
         let table = render(rows, "mutant", Some(Path::new("/o/survivors.json")));
         assert_eq!(table.lines().count(), 2 + MAX_ROWS + 2);
-        assert!(table.contains("(5 more rows: /o/survivors.json)"), "{table}");
+        assert!(
+            table.contains("(5 more rows: /o/survivors.json)"),
+            "{table}"
+        );
         assert!(table.ends_with("Totals: 35 mutants: 35 killed."), "{table}");
     }
 }

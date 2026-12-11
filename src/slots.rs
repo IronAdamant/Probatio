@@ -947,7 +947,11 @@ fn dep_sources(profile: &Path) -> Vec<String> {
 /// build of another checkout of the same repository has the same names and could be taken as
 /// fresh for this one. `Err` names that checkout. `Ok(false)`: no build of this checkout in it.
 pub fn target_fits(from: &Path, checkout: &Path) -> Result<bool, String> {
-    let own_top = normal(&checkout.canonicalize().unwrap_or_else(|_| checkout.to_path_buf()));
+    let own_top = normal(
+        &checkout
+            .canonicalize()
+            .unwrap_or_else(|_| checkout.to_path_buf()),
+    );
     let own_common = common_git_dir(checkout);
     let mut tops: HashMap<String, Option<PathBuf>> = HashMap::new();
     let mut own = false;
@@ -967,10 +971,7 @@ pub fn target_fits(from: &Path, checkout: &Path) -> Result<bool, String> {
             }
             let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
             let key = normal(&dir);
-            let top = tops
-                .entry(key)
-                .or_insert_with(|| git_top_of(&dir))
-                .clone();
+            let top = tops.entry(key).or_insert_with(|| git_top_of(&dir)).clone();
             let Some(top) = top else { continue };
             let top_text = normal(&top.canonicalize().unwrap_or_else(|_| top.clone()));
             if top_text == own_top {
@@ -1023,15 +1024,13 @@ fn lock_profile(dir: &Path, deadline: std::time::Instant) -> Result<Vec<fs::File
 /// Copy a folder, keeping each file's modified time, leaving out `incremental/` (rustc's own
 /// cache; a crate without it is compiled whole once) and cargo's lock files.
 fn copy_kept(from: &Path, to: &Path, files: &mut u64, bytes: &mut u64) -> Result<(), String> {
-    fs::create_dir_all(to).map_err(|error| format!("{} could not be created: {error}", to.display()))?;
-    let entries = fs::read_dir(from).map_err(|error| format!("{} could not be read: {error}", from.display()))?;
+    fs::create_dir_all(to)
+        .map_err(|error| format!("{} could not be created: {error}", to.display()))?;
+    let entries = fs::read_dir(from)
+        .map_err(|error| format!("{} could not be read: {error}", from.display()))?;
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let text = name.to_string_lossy();
-        if matches!(
-            text.as_ref(),
-            "incremental" | ".cargo-lock" | ".cargo-build-lock" | ".cargo-artifact-lock"
-        ) {
+        if left_out(&name.to_string_lossy()) {
             continue;
         }
         let Ok(kind) = entry.file_type() else {
@@ -1052,6 +1051,43 @@ fn copy_kept(from: &Path, to: &Path, files: &mut u64, bytes: &mut u64) -> Result
         }
     }
     Ok(())
+}
+
+/// What a seed does not copy: rustc's `incremental/` cache and cargo's lock files.
+fn left_out(name: &str) -> bool {
+    matches!(
+        name,
+        "incremental" | ".cargo-lock" | ".cargo-build-lock" | ".cargo-artifact-lock"
+    )
+}
+
+/// The files and bytes one seed from `from` copies (its profile folders, without what
+/// `left_out` names), counted without copying: the cost an estimate states per tree.
+pub fn target_size(from: &Path) -> (u64, u64) {
+    fn walk(dir: &Path, files: &mut u64, bytes: &mut u64) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if left_out(&entry.file_name().to_string_lossy()) {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                walk(&entry.path(), files, bytes);
+            } else if kind.is_file() {
+                *files += 1;
+                *bytes += entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+            }
+        }
+    }
+    let (mut files, mut bytes) = (0, 0);
+    for profile in profile_dirs(from) {
+        walk(&from.join(profile), &mut files, &mut bytes);
+    }
+    (files, bytes)
 }
 
 /// The state of a target folder a seed copied: each profile's `.fingerprint` entries and their
@@ -1497,6 +1533,252 @@ mod tests {
         );
         assert_eq!(mtime(&tree.join("keep.txt")), old);
         drop(again);
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    /// A git checkout with one committed `src/lib.rs`.
+    fn committed_repo(name: &str) -> crate::testdir::TempDir {
+        let repo = crate::testdir::TempDir::new(name);
+        let _ = fs::remove_dir_all(&repo);
+        fs::create_dir_all(repo.join("src")).unwrap();
+        git_ok(&repo, &["init", "-q"]);
+        git_ok(&repo, &["config", "core.autocrlf", "false"]);
+        fs::write(repo.join("src/lib.rs"), "pub fn one() -> u8 { 1 }\n").unwrap();
+        git_ok(&repo, &["add", "."]);
+        git_ok(
+            &repo,
+            &[
+                "-c",
+                "user.email=a@b.c",
+                "-c",
+                "user.name=a",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ],
+        );
+        repo
+    }
+
+    /// A cargo target folder as cargo leaves it: a `debug` profile whose dep-info names `source`,
+    /// a fingerprint, an artifact, rustc's `incremental/` cache and cargo's lock files, every file
+    /// with an old time.
+    fn fake_target(target: &Path, source: &Path) -> SystemTime {
+        let debug = target.join("debug");
+        fs::create_dir_all(debug.join(".fingerprint/one-1")).unwrap();
+        fs::create_dir_all(debug.join("deps")).unwrap();
+        fs::create_dir_all(debug.join("incremental/one-2")).unwrap();
+        let named = source.display().to_string().replace(' ', "\\ ");
+        fs::write(
+            debug.join("deps/one-1.d"),
+            format!(
+                "{0}/target/debug/deps/libone-1.rlib: {named}\n\n{named}:\n",
+                target.display()
+            ),
+        )
+        .unwrap();
+        fs::write(debug.join("deps/libone-1.rlib"), vec![7u8; 4096]).unwrap();
+        fs::write(debug.join(".fingerprint/one-1/lib-one"), "abc").unwrap();
+        fs::write(debug.join("incremental/one-2/query.bin"), "cache").unwrap();
+        fs::write(debug.join(".cargo-lock"), "").unwrap();
+        fs::write(debug.join(".cargo-build-lock"), "").unwrap();
+        fs::write(target.join(".rustc_info.json"), "{}").unwrap();
+        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        for file in [
+            "debug/deps/one-1.d",
+            "debug/deps/libone-1.rlib",
+            "debug/.fingerprint/one-1/lib-one",
+            "debug/incremental/one-2/query.bin",
+            ".rustc_info.json",
+        ] {
+            set_mtime(&target.join(file), old);
+        }
+        old
+    }
+
+    /// Every file under `dir` with its size and time: what "never written" is checked against.
+    fn listing(dir: &Path) -> Vec<(String, u64, SystemTime)> {
+        let mut found = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(at) = stack.pop() {
+            for entry in fs::read_dir(&at).unwrap().flatten() {
+                let meta = entry.metadata().unwrap();
+                if meta.is_dir() {
+                    stack.push(entry.path());
+                } else {
+                    found.push((
+                        entry.path().display().to_string(),
+                        meta.len(),
+                        meta.modified().unwrap(),
+                    ));
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
+    /// Field report 2026-12-11: a lane reviewer's first mutant build was cold. A slot's build
+    /// folder starts as a copy of the lane's target folder: artifacts with their times kept (so
+    /// cargo finds them fresh), without `incremental/` and the lock files; the lane's folder is
+    /// only read; a second call with the folder unchanged copies nothing.
+    #[test]
+    fn a_seed_copies_the_lanes_build_with_its_times_and_never_writes_it() {
+        let repo = committed_repo("seed-repo");
+        let target = crate::testdir::TempDir::new("seed-target");
+        let old = fake_target(&target, &repo.join("src/lib.rs"));
+        let before = listing(&target);
+        let mut slots = acquire(&repo, true, 1).unwrap();
+        let slot = &mut slots[0];
+        let seeded = slot.seed(&target, &repo).unwrap();
+        assert_eq!(seeded.skipped, None);
+        assert!(!seeded.kept);
+        // deps/one-1.d, deps/libone-1.rlib, the fingerprint; .rustc_info.json is not counted.
+        assert_eq!(seeded.files, 3, "{seeded:?}");
+        assert_eq!(target_size(&target), (seeded.files, seeded.bytes));
+        assert!(seeded.bytes >= 4096, "{seeded:?}");
+        let built = slot.target.join("debug");
+        assert_eq!(mtime(&built.join("deps/libone-1.rlib")), old);
+        assert_eq!(mtime(&built.join(".fingerprint/one-1/lib-one")), old);
+        assert!(slot.target.join(".rustc_info.json").is_file());
+        assert!(
+            !built.join("incremental").exists(),
+            "incremental/ was copied"
+        );
+        assert!(!built.join(".cargo-lock").exists() && !built.join(".cargo-build-lock").exists());
+        assert!(
+            seeded.sentence().contains("only read"),
+            "{}",
+            seeded.sentence()
+        );
+        let again = slot.seed(&target, &repo).unwrap();
+        assert!(again.kept && again.files == 0, "{again:?}");
+        assert_eq!(
+            listing(&target),
+            before,
+            "the lane's target folder was written"
+        );
+        drop(slots);
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    /// Cargo judges freshness by file times and names a member's artifacts by its path inside the
+    /// workspace, so a build of another checkout of the same repository would be taken for this
+    /// one's: refused, naming that checkout, and nothing is copied.
+    #[test]
+    fn a_seed_refuses_a_target_built_from_another_checkout_of_the_repository() {
+        let repo = committed_repo("seed-own");
+        let other = crate::testdir::TempDir::new("seed-other");
+        git_ok(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "other",
+                &other.display().to_string(),
+            ],
+        );
+        let target = crate::testdir::TempDir::new("seed-foreign");
+        fake_target(&target, &other.join("src/lib.rs"));
+        let before = listing(&target);
+        let mut slots = acquire(&repo, true, 1).unwrap();
+        let refusal = slots[0].seed(&target, &repo).unwrap_err();
+        assert!(
+            refusal.contains("another checkout of this repository"),
+            "{refusal}"
+        );
+        assert!(!slots[0].target.join("debug").exists());
+        assert_eq!(listing(&target), before);
+        // A folder with no build of this checkout yet is skipped, not refused.
+        let empty = crate::testdir::TempDir::new("seed-unrelated");
+        fake_target(&empty, Path::new("/elsewhere/not/a/checkout/lib.rs"));
+        let skipped = slots[0].seed(&empty, &repo).unwrap();
+        assert!(
+            skipped.skipped.is_some() && skipped.files == 0,
+            "{skipped:?}"
+        );
+        drop(slots);
+        let _ = fs::remove_dir_all(&other);
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    /// A cargo compiling in the lane's target folder holds its build lock: the copy waits for it
+    /// (so it never takes a half-written build), reports the wait, and keeps it out of the copy's
+    /// own time.
+    #[test]
+    fn a_seed_waits_while_a_cargo_holds_the_build_lock() {
+        let repo = committed_repo("seed-wait");
+        let target = crate::testdir::TempDir::new("seed-locked");
+        fake_target(&target, &repo.join("src/lib.rs"));
+        let lock_path = target.join("debug/.cargo-build-lock");
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        held.lock().unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            drop(held);
+        });
+        let mut slots = acquire(&repo, true, 1).unwrap();
+        let seeded = slots[0].seed(&target, &repo).unwrap();
+        releaser.join().unwrap();
+        assert_eq!(seeded.skipped, None);
+        assert_eq!(seeded.files, 3);
+        assert!(seeded.waited_ms >= 1000, "{seeded:?}");
+        assert!(seeded.copy_ms < seeded.waited_ms, "{seeded:?}");
+        assert!(seeded.sentence().contains("not counted against any clock"));
+        drop(slots);
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    /// `git worktree prune` dropped the entry of every worktree whose folder was missing, such as
+    /// a lane on a drive that is not mounted. Removing a mutant tree forgets its own entry only.
+    #[test]
+    fn forgetting_a_worktree_leaves_the_other_entries() {
+        let repo = committed_repo("forget-repo");
+        let one = crate::testdir::TempDir::new("forget-one");
+        let two = crate::testdir::TempDir::new("forget-two");
+        for (tree, branch) in [(&one, "one"), (&two, "two")] {
+            git_ok(
+                &repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    branch,
+                    &tree.display().to_string(),
+                ],
+            );
+        }
+        // Both folders gone: git would call both entries stale.
+        assert!(remove_dir_robust(&one) && remove_dir_robust(&two));
+        let entries = || -> Vec<String> {
+            let mut names: Vec<String> = fs::read_dir(repo.join(".git/worktrees"))
+                .map(|dir| {
+                    dir.flatten()
+                        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            names.sort();
+            names
+        };
+        assert_eq!(entries().len(), 2);
+        forget_worktree(&repo, &one);
+        let left = entries();
+        assert_eq!(left.len(), 1, "{left:?}");
+        let gitdir =
+            fs::read_to_string(repo.join(".git/worktrees").join(&left[0]).join("gitdir")).unwrap();
+        assert!(
+            normal(Path::new(gitdir.trim())).starts_with(&normal(&two)),
+            "the other worktree's entry was dropped: {gitdir}"
+        );
         let _ = fs::remove_dir_all(&repo);
     }
 }

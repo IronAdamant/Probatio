@@ -211,7 +211,10 @@ fn in_worktree(
         return Err(Box::new(Envelope::new(
             false,
             command,
-            format!("--worktree-root {} could not be entered: {error}", root.display()),
+            format!(
+                "--worktree-root {} could not be entered: {error}",
+                root.display()
+            ),
             "Pass a worktree folder this process can read.",
         )));
     }
@@ -220,9 +223,13 @@ fn in_worktree(
     let mut index = 0;
     while index < args.len() {
         let word = &args[index];
-        let name = word.strip_prefix("--").map(|body| body.split('=').next().unwrap_or(body));
+        let name = word
+            .strip_prefix("--")
+            .map(|body| body.split('=').next().unwrap_or(body));
         let is_path = name.is_some_and(|name| {
-            PATH_FLAGS.contains(&name) || name == "worktree-root" || tests_is_path && name == "tests"
+            PATH_FLAGS.contains(&name)
+                || name == "worktree-root"
+                || tests_is_path && name == "tests"
         });
         if !is_path {
             out.push(word.clone());

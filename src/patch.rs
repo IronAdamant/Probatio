@@ -194,8 +194,8 @@ pub fn patch(flags: &Flags) -> Envelope {
         None,
     );
     let mut next = next;
-    let mut envelope = Envelope::new(ok, COMMAND, summary, "")
-        .with_extra("table", Value::String(table));
+    let mut envelope =
+        Envelope::new(ok, COMMAND, summary, "").with_extra("table", Value::String(table));
     if let Some((value, sentence)) = scored.tree.seed_parts() {
         next.push(' ');
         next.push_str(&sentence);

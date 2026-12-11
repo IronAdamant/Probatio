@@ -1370,7 +1370,11 @@ fn estimate(
     // With worktreeRoot or targetDir the baseline runs in the mutant tree and is its check too.
     let in_tree = flags.get("worktree-root").is_some() || flags.get("target-dir").is_some();
     let (this_call_ms, all_ms) = if in_tree {
-        let first = if baseline_kept { check } else { baseline.max(check) };
+        let first = if baseline_kept {
+            check
+        } else {
+            baseline.max(check)
+        };
         (
             first + rounds(at.this_call) * per,
             calls * first + rounds(at.pending) * per,
@@ -1462,6 +1466,20 @@ fn estimate(
             summary.push_str(" targetDir (the checkout's own cargo target folder) would start the build folder as a copy of it instead: one copy, no cold build.");
         }
     }
+    // The copy is a full copy per tree on NTFS (a block clone on ReFS, a reflink on btrfs, XFS
+    // or APFS): say what it costs before a run pays it once per worker.
+    let copy = flags.get("target-dir").map(|from| {
+        let (files, bytes) = crate::slots::target_size(Path::new(from));
+        summary.push_str(&format!(
+            " targetDir: {files} files, {} MB, copied into each mutant tree ({workers} here) once (a full copy per tree on NTFS), then again only when your build there changes; the folder is only read.",
+            bytes.div_ceil(1_000_000)
+        ));
+        Value::object(vec![
+            ("files", Value::Int(files as i64)),
+            ("bytes", Value::Int(bytes as i64)),
+            ("trees", Value::Int(workers as i64)),
+        ])
+    });
     let mut call = continue_argv(flags, package, out);
     call.retain(|word| word != "--continue" && word != "--estimate");
     if at.continuing {
@@ -1483,6 +1501,9 @@ fn estimate(
         ("calls", Value::Int(calls as i64)),
         ("workers", Value::Int(workers as i64)),
     ];
+    if let Some(copy) = copy {
+        entries.push(("targetDirCopy", copy));
+    }
     if let Some(timing) = &tree {
         entries.push(("setupMs", Value::Int(timing.setup_ms as i64)));
     }

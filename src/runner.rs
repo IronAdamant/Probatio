@@ -1918,7 +1918,11 @@ fn run_jobs(
     let pinned = jobs.iter().any(|job| job.commit.is_some());
     let (mut slots, first_checked, made) = match ready {
         Some(ready) if !pinned => (ready.slots, ready.first_checked, true),
-        _ => (crate::slots::acquire(source, place.git, count)?, false, false),
+        _ => (
+            crate::slots::acquire(source, place.git, count)?,
+            false,
+            false,
+        ),
     };
     let mut tree = None;
     if !pinned {
@@ -6365,7 +6369,7 @@ mod tests {
         .unwrap();
         let out = package.join("out");
         fs::create_dir_all(&out).unwrap();
-        let collected = collect_rust(&package, &out, Duration::from_secs(1));
+        let collected = collect_rust(&package, &out, Duration::from_secs(1), &[]);
         assert!(matches!(collected, Collect::Empty(note) if note.contains("not on PATH")));
         assert!(!out.join("lines.json").exists());
         let _ = fs::remove_dir_all(&package);
