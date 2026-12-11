@@ -579,9 +579,16 @@ const LIST_CHANGED: &str = r#"{"jsonrpc":"2.0","method":"notifications/tools/lis
 pub fn serve() -> i32 {
     crate::process::contain_descendants();
     let env = |key: &str| std::env::var(key).ok();
-    let path = std::env::current_dir()
-        .unwrap_or_default()
-        .join("AGENTS.md");
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let path = {
+        let a = cwd.join("AGENTS.md");
+        if a.is_file() {
+            a
+        } else {
+            let g = cwd.join("GEMINI.md");
+            if g.is_file() { g } else { a }
+        }
+    };
     let mut watcher = match Watcher::start(path, env("PROBATIO_TOOLS"), env("PROBATIO_DISABLE")) {
         Ok(watcher) => watcher,
         Err(message) => {
