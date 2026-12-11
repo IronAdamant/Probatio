@@ -117,6 +117,8 @@ pub struct Slot {
     pub snapshot: HashMap<String, Vec<u8>>,
     /// The longest file path in the tree, from its root, once the tree is made.
     pub longest: String,
+    /// What `seed` did, when this run's build folder was started from a cargo target folder.
+    pub seeded: Option<Seeded>,
     /// Held open for the slot's life: the lock.
     _lock: fs::File,
 }
@@ -148,6 +150,7 @@ pub fn acquire(source: &Path, git: bool, count: usize) -> Result<Vec<Slot>, Stri
             manifest: HashMap::new(),
             snapshot: HashMap::new(),
             longest: String::new(),
+            seeded: None,
             _lock: lock,
         });
     }
@@ -271,6 +274,102 @@ impl Slot {
             }
         }
         Ok(())
+    }
+
+    /// Start this slot's build folder `b/` as a copy of `from`, a cargo target folder that builds
+    /// `checkout` (a lane's own), so the first build here is warm instead of cold. `from` is only
+    /// read: each profile folder is copied under a shared lock on its cargo lock files, so a copy
+    /// never catches a cargo half way through writing there (a cargo that starts compiling there
+    /// meanwhile waits for the copy). The copy keeps each file's time and the tree keeps your
+    /// files' times, so cargo rebuilds here what your own next build there would. The same state
+    /// of `from` is not copied twice. Call it before `prepare`.
+    pub fn seed(&mut self, from: &Path, checkout: &Path) -> Result<Seeded, String> {
+        let mut seeded = Seeded {
+            from: from.to_path_buf(),
+            ..Seeded::default()
+        };
+        if !from.is_dir() {
+            return Err(format!("targetDir {} is not a folder", from.display()));
+        }
+        let from_full = from.canonicalize().unwrap_or_else(|_| from.to_path_buf());
+        let cache = cache_root();
+        let cache = cache.canonicalize().unwrap_or(cache);
+        if normal(&from_full).starts_with(&format!("{}/", normal(&cache))) {
+            return Err(format!(
+                "targetDir {} is inside Probatio's own cache; pass the cargo target folder the checkout builds into",
+                from.display()
+            ));
+        }
+        let profiles = profile_dirs(from);
+        if profiles.is_empty() {
+            return Err(format!(
+                "targetDir {} holds no cargo build (no debug/.fingerprint or other profile folder); pass the cargo target folder the checkout builds into (its CARGO_TARGET_DIR, or <worktree>/target)",
+                from.display()
+            ));
+        }
+        match target_fits(from, checkout) {
+            Err(why) => return Err(format!("targetDir {} was not used: {why}", from.display())),
+            Ok(false) => {
+                seeded.skipped = Some("it holds no build of this checkout yet".into());
+                return Ok(seeded);
+            }
+            Ok(true) => {}
+        }
+        let stamp = format!("{}|{}", normal(&from_full), target_stamp(from));
+        let record = self.dir.join("seed.txt");
+        if self.target.is_dir() && fs::read_to_string(&record).ok().as_deref() == Some(&*stamp) {
+            seeded.kept = true;
+            return Ok(seeded);
+        }
+        let _ = fs::remove_file(&record);
+        if !remove_dir_robust(&self.target) {
+            return Err(format!(
+                "{} could not be cleared for the copy of targetDir",
+                self.target.display()
+            ));
+        }
+        let deadline = std::time::Instant::now() + SEED_LOCK_LIMIT;
+        let started = std::time::Instant::now();
+        for profile in &profiles {
+            let source = from.join(profile);
+            let waiting = std::time::Instant::now();
+            let held = match lock_profile(&source, deadline) {
+                Ok(held) => held,
+                Err(why) => {
+                    let _ = remove_dir_robust(&self.target);
+                    seeded.files = 0;
+                    seeded.bytes = 0;
+                    seeded.waited_ms += millis(waiting.elapsed());
+                    seeded.skipped = Some(why);
+                    return Ok(seeded);
+                }
+            };
+            seeded.waited_ms += millis(waiting.elapsed());
+            let copied = copy_kept(
+                &source,
+                &self.target.join(profile),
+                &mut seeded.files,
+                &mut seeded.bytes,
+            );
+            drop(held);
+            if let Err(error) = copied {
+                let _ = remove_dir_robust(&self.target);
+                return Err(format!("targetDir could not be copied: {error}"));
+            }
+        }
+        for name in [".rustc_info.json", "CACHEDIR.TAG"] {
+            let source = from.join(name);
+            if source.is_file() && fs::copy(&source, self.target.join(name)).is_ok() {
+                if let Ok(when) = fs::metadata(&source).and_then(|meta| meta.modified()) {
+                    set_mtime(&self.target.join(name), when);
+                }
+            }
+        }
+        seeded.copy_ms = millis(started.elapsed()).saturating_sub(seeded.waited_ms);
+        // Every artifact is now the checkout's own clean build: no mutated one is left to avoid.
+        let _ = fs::remove_file(self.dir.join("dirty.txt"));
+        let _ = fs::write(&record, stamp);
+        Ok(seeded)
     }
 
     /// A fresh checkout of `commit`, with nothing copied over it, for a run pinned to a commit.
@@ -584,9 +683,10 @@ fn registered(repo: &Path, tree: &Path) -> bool {
 }
 
 fn normal(path: &Path) -> String {
-    let text = path
-        .display()
-        .to_string()
+    let text = path.display().to_string();
+    let text = text
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&text)
         .replace('\\', "/")
         .trim_end_matches('/')
         .to_string();
@@ -599,9 +699,12 @@ fn normal(path: &Path) -> String {
 
 /// Remove a mutant tree: its links first, then `git worktree remove --force`, then a delete that
 /// clears read-only files and retries (Windows refuses to delete a read-only file, and a process
-/// that just exited can hold a handle for a moment), then `git worktree prune`.
+/// that just exited can hold a handle for a moment), then this tree's own entry in the checkout's
+/// `.git/worktrees`, if git left it. Never `git worktree prune`: that would also drop the entry of
+/// any other worktree whose folder is missing for a moment, such as a lane on an unmounted drive.
 pub fn remove_tree(repo: &Path, tree: &Path, git_tree: bool) -> bool {
     crate::worktree::unlink_links(tree);
+    let admin = if git_tree { admin_dir_of(tree) } else { None };
     if git_tree {
         let _ = git(
             repo,
@@ -609,10 +712,383 @@ pub fn remove_tree(repo: &Path, tree: &Path, git_tree: bool) -> bool {
         );
     }
     let gone = remove_dir_robust(tree);
-    if git_tree {
-        let _ = git(repo, &["worktree", "prune"]);
+    if let Some(admin) = admin {
+        forget_admin(&admin, tree);
     }
     gone
+}
+
+/// The `.git/worktrees/<name>` folder a mutant tree's `.git` file points at.
+fn admin_dir_of(tree: &Path) -> Option<PathBuf> {
+    let text = fs::read_to_string(tree.join(".git")).ok()?;
+    let admin = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
+    admin.is_dir().then_some(admin)
+}
+
+/// Remove a worktree's admin folder, but only when it is under a `worktrees` folder and its
+/// `gitdir` file names `tree`: the entry is this tree's and no one else's.
+fn forget_admin(admin: &Path, tree: &Path) {
+    if !admin.is_dir()
+        || admin
+            .parent()
+            .and_then(Path::file_name)
+            .is_none_or(|name| name != "worktrees")
+    {
+        return;
+    }
+    let Ok(text) = fs::read_to_string(admin.join("gitdir")) else {
+        return;
+    };
+    let named = PathBuf::from(text.trim());
+    let named = named.parent().unwrap_or(&named);
+    if normal(named) == normal(tree) {
+        let _ = remove_dir_robust(admin);
+    }
+}
+
+/// Remove the `.git/worktrees` entry of `tree` (a worktree of `repo` whose folder may be gone),
+/// and no other: the targeted form of `git worktree prune`.
+pub fn forget_worktree(repo: &Path, tree: &Path) {
+    let Ok(text) = git(repo, &["rev-parse", "--git-common-dir"]) else {
+        return;
+    };
+    let common = PathBuf::from(text.trim());
+    let common = if common.is_absolute() {
+        common
+    } else {
+        repo.join(common)
+    };
+    let Ok(entries) = fs::read_dir(common.join("worktrees")) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        forget_admin(&entry.path(), tree);
+    }
+}
+
+/// What seeding a slot's build folder from a cargo target folder did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Seeded {
+    pub from: PathBuf,
+    pub files: u64,
+    pub bytes: u64,
+    pub copy_ms: u64,
+    /// Time spent waiting for that folder's cargo build lock (another cargo was compiling there).
+    pub waited_ms: u64,
+    /// The build folder already held a copy of this state of the target folder: nothing copied.
+    pub kept: bool,
+    /// Why nothing was copied, when the folder holds no build of this checkout.
+    pub skipped: Option<String>,
+}
+
+impl Seeded {
+    /// Several slots' seeds as one: counts and times added.
+    pub fn add(&mut self, other: &Seeded) {
+        if self.from.as_os_str().is_empty() {
+            self.from = other.from.clone();
+        }
+        self.files += other.files;
+        self.bytes += other.bytes;
+        self.copy_ms += other.copy_ms;
+        self.waited_ms += other.waited_ms;
+        self.kept = self.kept && other.kept;
+        if self.skipped.is_none() {
+            self.skipped = other.skipped.clone();
+        }
+    }
+
+    pub fn value(&self) -> crate::json::Value {
+        use crate::json::Value;
+        let mut entries = vec![
+            ("from", Value::String(self.from.display().to_string())),
+            ("copiedFiles", Value::Int(self.files as i64)),
+            ("copiedBytes", Value::Int(self.bytes as i64)),
+            ("copyMs", Value::Int(self.copy_ms as i64)),
+            ("waitedMs", Value::Int(self.waited_ms as i64)),
+            ("kept", Value::Bool(self.kept)),
+        ];
+        if let Some(why) = &self.skipped {
+            entries.push(("skipped", Value::String(why.clone())));
+        }
+        Value::object(entries)
+    }
+
+    /// Read back from `value()`, as a `mutate diff` answer gets it from the run under it.
+    pub fn from_value(value: &crate::json::Value) -> Seeded {
+        use crate::json::Value;
+        let int = |key: &str| value.get(key).and_then(Value::as_int).unwrap_or(0).max(0) as u64;
+        Seeded {
+            from: PathBuf::from(value.get("from").and_then(Value::as_str).unwrap_or("")),
+            files: int("copiedFiles"),
+            bytes: int("copiedBytes"),
+            copy_ms: int("copyMs"),
+            waited_ms: int("waitedMs"),
+            kept: value.get("kept").and_then(Value::as_bool).unwrap_or(false),
+            skipped: value
+                .get("skipped")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        }
+    }
+
+    /// One sentence for `next`.
+    pub fn sentence(&self) -> String {
+        let from = self.from.display();
+        let mut text = if let Some(why) = &self.skipped {
+            format!("targetDir {from} was not copied: {why}; the mutant build folder built what it lacked.")
+        } else if self.kept {
+            format!("The mutant build folder already held this build of targetDir {from}; nothing was copied.")
+        } else {
+            format!(
+                "The mutant build folder started as a copy of targetDir {from} ({} files, {} MB, {} s; incremental/ left out); your folder was only read.",
+                self.files,
+                self.bytes.div_ceil(1_000_000),
+                self.copy_ms.div_ceil(1000)
+            )
+        };
+        if self.waited_ms >= 1000 {
+            text.push_str(&format!(
+                " Waited {} s for its cargo build lock first (another cargo was compiling there; not counted against any clock).",
+                self.waited_ms / 1000
+            ));
+        }
+        text
+    }
+}
+
+/// The longest Probatio waits for a target folder's cargo build lock before it builds cold.
+const SEED_LOCK_LIMIT: Duration = Duration::from_secs(3600);
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The profile folders of a cargo target folder (`debug`, `release`, `<triple>/debug`, ...): each
+/// holds a `.fingerprint` folder. Relative to `from`.
+fn profile_dirs(from: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Ok(entries) = fs::read_dir(from) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = PathBuf::from(entry.file_name());
+        if path.join(".fingerprint").is_dir() {
+            found.push(name);
+            continue;
+        }
+        if let Ok(inner) = fs::read_dir(&path) {
+            for sub in inner.flatten() {
+                if sub.path().join(".fingerprint").is_dir() {
+                    found.push(name.join(sub.file_name()));
+                }
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// The git folder every worktree of a checkout shares: `.git`, or the folder a worktree's `.git`
+/// file leads to through `commondir`.
+fn common_git_dir(top: &Path) -> Option<PathBuf> {
+    let dot = top.join(".git");
+    let common = if dot.is_dir() {
+        dot
+    } else {
+        let admin = admin_dir_of(top)?;
+        let rel = fs::read_to_string(admin.join("commondir")).ok()?;
+        admin.join(rel.trim())
+    };
+    Some(common.canonicalize().unwrap_or(common))
+}
+
+/// The nearest folder at or above `dir` that holds a `.git`.
+fn git_top_of(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors()
+        .find(|ancestor| ancestor.join(".git").exists())
+        .map(Path::to_path_buf)
+}
+
+/// The source files a profile folder's `deps/*.d` files (rustc's dep-info) name. Paths there are
+/// absolute; a space is written `\ `.
+fn dep_sources(profile: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let Ok(entries) = fs::read_dir(profile.join("deps")) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "d") {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in text.lines() {
+            // `<source>:` with nothing after it: one line per source file.
+            if let Some(source) = line.strip_suffix(':') {
+                if !source.is_empty() && !source.ends_with(' ') {
+                    found.push(source.replace("\\ ", " "));
+                }
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// Whether a cargo target folder may seed a tree of `checkout`. Cargo decides what is fresh from
+/// file times, and names a workspace member's artifacts from its path inside the workspace, so a
+/// build of another checkout of the same repository has the same names and could be taken as
+/// fresh for this one. `Err` names that checkout. `Ok(false)`: no build of this checkout in it.
+pub fn target_fits(from: &Path, checkout: &Path) -> Result<bool, String> {
+    let own_top = normal(&checkout.canonicalize().unwrap_or_else(|_| checkout.to_path_buf()));
+    let own_common = common_git_dir(checkout);
+    let mut tops: HashMap<String, Option<PathBuf>> = HashMap::new();
+    let mut own = false;
+    for profile in profile_dirs(from) {
+        for source in dep_sources(&from.join(&profile)) {
+            let path = PathBuf::from(&source);
+            let text = normal(&path);
+            if text.contains("/.cargo/registry/")
+                || text.contains("/.cargo/git/")
+                || text.contains("/.rustup/")
+            {
+                continue;
+            }
+            if text.starts_with(&format!("{own_top}/")) {
+                own = true;
+                continue;
+            }
+            let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+            let key = normal(&dir);
+            let top = tops
+                .entry(key)
+                .or_insert_with(|| git_top_of(&dir))
+                .clone();
+            let Some(top) = top else { continue };
+            let top_text = normal(&top.canonicalize().unwrap_or_else(|_| top.clone()));
+            if top_text == own_top {
+                own = true;
+                continue;
+            }
+            if own_common.is_some() && common_git_dir(&top) == own_common {
+                return Err(format!(
+                    "it holds builds of {}, another checkout of this repository; cargo judges freshness by file times, so those could be taken for this checkout's. Pass the target folder only {} builds into, or leave targetDir out",
+                    top.display(),
+                    checkout.display()
+                ));
+            }
+        }
+    }
+    Ok(own)
+}
+
+/// A shared lock on each cargo lock file of a profile folder, waiting while a cargo holds one to
+/// compile there (cargo 1.9x holds `.cargo-build-lock`; older cargo holds `.cargo-lock`). The
+/// files are opened read-only; the locks go when the returned files are dropped.
+fn lock_profile(dir: &Path, deadline: std::time::Instant) -> Result<Vec<fs::File>, String> {
+    let mut held = Vec::new();
+    for name in [".cargo-build-lock", ".cargo-lock"] {
+        let path = dir.join(name);
+        let Ok(file) = fs::File::open(&path) else {
+            continue;
+        };
+        loop {
+            match file.try_lock_shared() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(format!(
+                            "another cargo held {} for over an hour",
+                            path.display()
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                // A file system without locks: copy without one.
+                Err(fs::TryLockError::Error(_)) => break,
+            }
+        }
+        held.push(file);
+    }
+    Ok(held)
+}
+
+/// Copy a folder, keeping each file's modified time, leaving out `incremental/` (rustc's own
+/// cache; a crate without it is compiled whole once) and cargo's lock files.
+fn copy_kept(from: &Path, to: &Path, files: &mut u64, bytes: &mut u64) -> Result<(), String> {
+    fs::create_dir_all(to).map_err(|error| format!("{} could not be created: {error}", to.display()))?;
+    let entries = fs::read_dir(from).map_err(|error| format!("{} could not be read: {error}", from.display()))?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let text = name.to_string_lossy();
+        if matches!(
+            text.as_ref(),
+            "incremental" | ".cargo-lock" | ".cargo-build-lock" | ".cargo-artifact-lock"
+        ) {
+            continue;
+        }
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let source = entry.path();
+        let dest = to.join(&name);
+        if kind.is_dir() {
+            copy_kept(&source, &dest, files, bytes)?;
+        } else if kind.is_file() {
+            let copied = fs::copy(&source, &dest)
+                .map_err(|error| format!("{} could not be copied: {error}", source.display()))?;
+            if let Ok(when) = fs::metadata(&source).and_then(|meta| meta.modified()) {
+                set_mtime(&dest, when);
+            }
+            *files += 1;
+            *bytes += copied;
+        }
+    }
+    Ok(())
+}
+
+/// The state of a target folder a seed copied: each profile's `.fingerprint` entries and their
+/// newest time. The same stamp later means the copy is still current.
+fn target_stamp(from: &Path) -> String {
+    let mut parts = Vec::new();
+    for profile in profile_dirs(from) {
+        let mut count = 0u64;
+        let mut newest = 0u128;
+        if let Ok(entries) = fs::read_dir(from.join(&profile).join(".fingerprint")) {
+            for entry in entries.flatten() {
+                count += 1;
+                let when = entry
+                    .metadata()
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .and_then(|when| when.duration_since(SystemTime::UNIX_EPOCH).ok())
+                    .map(|since| since.as_nanos())
+                    .unwrap_or(0);
+                newest = newest.max(when);
+                if let Ok(inner) = fs::read_dir(entry.path()) {
+                    for file in inner.flatten() {
+                        let when = file
+                            .metadata()
+                            .and_then(|meta| meta.modified())
+                            .ok()
+                            .and_then(|when| when.duration_since(SystemTime::UNIX_EPOCH).ok())
+                            .map(|since| since.as_nanos())
+                            .unwrap_or(0);
+                        newest = newest.max(when);
+                    }
+                }
+            }
+        }
+        parts.push(format!("{}:{count}:{newest}", normal(&profile)));
+    }
+    parts.join(";")
 }
 
 /// `remove_dir_all`, after clearing read-only bits, up to six times with a growing pause (about
@@ -767,21 +1243,15 @@ fn sweep_legacy(temp: &Path) -> Vec<String> {
         if age.is_none_or(|age| age < STALE_LEGACY) {
             continue;
         }
-        let common = if kind == Legacy::Worktree {
-            common_dir_of(&path)
+        let admin = if kind == Legacy::Worktree {
+            admin_dir_of(&path)
         } else {
             None
         };
         if remove_dir_robust(&path) {
-            if let Some(common) = common {
-                let _ = Command::new("git")
-                    .arg("--git-dir")
-                    .arg(&common)
-                    .args(["worktree", "prune"])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+            // Only this leftover's own entry: never `git worktree prune`, which drops others too.
+            if let Some(admin) = admin {
+                forget_admin(&admin, &path);
             }
             removed.push(path.display().to_string());
         }
@@ -813,14 +1283,6 @@ fn legacy_kind(name: &str) -> Option<Legacy> {
     }
     let (id, slot) = rest.rsplit_once('-')?;
     (hex(id, 16) && digits(slot)).then_some(Legacy::Worktree)
-}
-
-/// A worktree's `.git` file says `gitdir: <common>/worktrees/<name>`.
-fn common_dir_of(tree: &Path) -> Option<PathBuf> {
-    let text = fs::read_to_string(tree.join(".git")).ok()?;
-    let gitdir = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
-    let common = gitdir.parent()?.parent()?.to_path_buf();
-    common.is_dir().then_some(common)
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {

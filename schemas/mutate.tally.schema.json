@@ -13,6 +13,10 @@
     {
       "name": "root",
       "required": false
+    },
+    {
+      "name": "worktree-root",
+      "required": false
     }
   ],
   "title": "probatio mutate.tally",

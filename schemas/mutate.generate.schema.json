@@ -57,6 +57,10 @@
     {
       "name": "include-tests",
       "required": false
+    },
+    {
+      "name": "worktree-root",
+      "required": false
     }
   ],
   "title": "probatio mutate.generate",

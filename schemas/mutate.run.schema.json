@@ -125,6 +125,14 @@
     {
       "name": "low-priority",
       "required": false
+    },
+    {
+      "name": "worktree-root",
+      "required": false
+    },
+    {
+      "name": "target-dir",
+      "required": false
     }
   ],
   "title": "probatio mutate.run",

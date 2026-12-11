@@ -231,6 +231,9 @@ pub fn tally(out: &Path) -> Envelope {
         .with_extra("deletedTests", Value::Int(0))
         .with_extra("pruning", pruning())
         .with_extra("full", Value::String(full.display().to_string()));
+    if let Some(table) = crate::table::from_results(out, Some(&results_dir)) {
+        envelope = envelope.with_extra("table", Value::String(table));
+    }
     envelope.next_call = next_call;
     let _ = fs::create_dir_all(out);
     let _ = fs::write(&full, envelope.render(""));
