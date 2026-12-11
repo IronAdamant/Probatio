@@ -30,9 +30,8 @@ pub fn remove_leftovers(repo: &Path, run_id: &str) -> Result<Vec<String>, String
         if remove.is_err() {
             let _ = git(repo, &["worktree", "remove", "--force", path]);
         }
-    }
-    if !paths.is_empty() {
-        let _ = git(repo, &["worktree", "prune"]);
+        // This leftover's own entry only: `git worktree prune` would drop other worktrees' too.
+        crate::slots::forget_worktree(repo, Path::new(path));
     }
     Ok(paths)
 }
@@ -172,7 +171,7 @@ pub fn remove_worktree(repo: &Path, dest: &Path) {
         repo,
         &["worktree", "remove", "--force", &dest.display().to_string()],
     );
-    let _ = git(repo, &["worktree", "prune"]);
+    crate::slots::forget_worktree(repo, dest);
 }
 
 /// The top of the git checkout that holds `path`. A package can be a folder inside it, such as a

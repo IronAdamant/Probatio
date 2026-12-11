@@ -61,6 +61,8 @@ struct LoadedMutant {
     tests: Vec<String>,
     /// From `mutants.json`. A hand-made mutant may leave it out.
     line: Option<i64>,
+    /// The operator (`op` in `mutants.json`); empty for a hand-made mutant.
+    op: String,
 }
 
 #[derive(Clone, Debug)]
@@ -349,20 +351,124 @@ pub fn run(flags: &Flags) -> Envelope {
         }
     };
 
+    let repo = if let Some(path) = options.repo.clone() {
+        if !path.is_dir() || !worktree::is_git_repo(&path) {
+            return attach_suite(
+                Envelope::new(
+                    false,
+                    command,
+                    "repo is not a git repository",
+                    "Pass --repo as the git root.",
+                ),
+                &suite,
+            );
+        }
+        path
+    } else {
+        // The checkout's top, not the package: a package that is a workspace member or a module
+        // needs the rest of the checkout (the workspace root manifest, sibling crates) to build.
+        // The suite still runs in the package's own folder inside the worktree.
+        worktree::toplevel(&package).unwrap_or_else(|| package.clone())
+    };
+    let git = worktree::is_git_repo(&repo);
+    let pinned = if let Some(name) = options.commit.clone() {
+        if !git {
+            return attach_suite(
+                Envelope::new(
+                    false,
+                    command,
+                    "that commit does not resolve",
+                    "Pass --commit that exists in the repository.",
+                ),
+                &suite,
+            );
+        }
+        match worktree::resolve_commit(&repo, &name) {
+            Ok(sha) => Some(sha),
+            Err(message) => {
+                return attach_suite(
+                    Envelope::new(
+                        false,
+                        command,
+                        message,
+                        "Pass --commit that exists in the repository.",
+                    ),
+                    &suite,
+                )
+            }
+        }
+    } else {
+        None
+    };
+    let seed = flags.get("target-dir").map(PathBuf::from);
+    // `--worktree-root` (a lane's worktree, someone else's) or `--target-dir`: nothing runs in the
+    // package. The baseline runs in the first mutant tree, with its own build folder, and is that
+    // tree's unmutated check too.
+    let in_tree = (flags.get("worktree-root").is_some() || seed.is_some()) && pinned.is_none();
+    let workers_n = flags.int("workers", 1).unwrap_or(1).max(1) as usize;
+    let place = Place {
+        git,
+        repo: &repo,
+        package: &package,
+        timeout,
+        deadline: None,
+        seed: seed.as_deref(),
+    };
+    let pinned_files: HashMap<String, Vec<u8>> = snapshot
+        .into_iter()
+        .map(|(file, bytes)| (tree_rel(&file, &place), bytes))
+        .collect();
+
     if let Some(history) = &options.history {
         crate::run_options::copy_history_map(history, &out);
     }
     let baseline_saved = read_baseline(&out.join("baseline.json")).is_some_and(|saved| {
         saved.kind == Baseline::Green && saved.template.as_deref() == Some(suite.as_str())
     });
+    // Where the baseline (and a coverage tool) runs, with what environment and clock.
+    let mut ready: Option<Ready> = None;
+    let mut run_dir = package.clone();
+    let mut run_env = project.clone();
+    let mut baseline_suite = baseline_suite;
+    let mut baseline_clock = timeout;
+    if in_tree && !baseline_saved {
+        let waiting = mutants
+            .iter()
+            .filter(|mutant| !result_path(&out, &mutant.id).exists())
+            .count();
+        let slots = match prepared_slots(&place, workers_n.min(waiting.max(1)), &pinned_files) {
+            Ok(slots) => slots,
+            Err(message) => {
+                return attach_suite(
+                    Envelope::new(false, command, message, "Nothing was mutated and nothing ran in your tree. Fix the cause, then make the same call."),
+                    &suite,
+                )
+            }
+        };
+        run_dir = slot_root(&slots[0], &place);
+        let target = slots[0].target.clone();
+        run_env.retain(|(key, _)| key != "CARGO_TARGET_DIR");
+        run_env.push(("CARGO_TARGET_DIR".into(), target.display().to_string()));
+        baseline_suite = with_target_dir(&baseline_suite, &target);
+        // The first build of the tree happens here, as in a tree check.
+        baseline_clock = timeout.saturating_mul(10).max(Duration::from_secs(1800));
+        ready = Some(Ready {
+            slots,
+            first_checked: true,
+        });
+    }
+    let mut unset_here = unset.clone();
+    if ready.is_some() {
+        unset_here.retain(|key| key != "CARGO_TARGET_DIR");
+    }
     if !baseline_saved {
         if let Some(message) = run_build(
             options.build.as_deref(),
-            &package,
-            &package,
-            &project,
-            &unset,
-            timeout,
+            &run_dir,
+            &run_dir,
+            &run_env,
+            &unset_here,
+            baseline_clock,
             true,
         ) {
             return attach_suite(
@@ -379,12 +485,12 @@ pub fn run(flags: &Flags) -> Envelope {
             files: &python_files,
         };
         let suite_env = SuiteEnv {
-            timeout,
-            env: &project,
-            unset: &unset,
+            timeout: baseline_clock,
+            env: &run_env,
+            unset: &unset_here,
         };
         match python_baseline(
-            &package,
+            &run_dir,
             &out,
             &suite,
             &python_suite,
@@ -397,13 +503,13 @@ pub fn run(flags: &Flags) -> Envelope {
         }
     } else {
         prepared_baseline(
-            &package,
+            &run_dir,
             &out,
             &suite,
             &baseline_suite,
-            timeout,
-            &project,
-            &unset,
+            baseline_clock,
+            &run_env,
+            &unset_here,
         )
     };
     if baseline.kind == Baseline::Green && caller_line_map.is_none() {
@@ -445,7 +551,9 @@ pub fn run(flags: &Flags) -> Envelope {
             baseline.line_map = Some("lines.json".into());
             has_line_map = true;
         } else if baseline.line_map.is_none() {
-            match collect_language(&package, &out, &suite, timeout) {
+            // In your package a coverage tool runs as before, with no extra environment.
+            let tool_env: &[(String, String)] = if ready.is_some() { &run_env } else { &[] };
+            match collect_language(&run_dir, &out, &suite, baseline_clock, tool_env) {
                 Collect::Skip => {}
                 Collect::Ready(adopted) => {
                     baseline.line_map = Some("lines.json".into());
@@ -492,7 +600,15 @@ pub fn run(flags: &Flags) -> Envelope {
             next.push_str(&format!(" Last output: {}", baseline.tail));
         }
         let mut summary = summary.to_string();
-        if baseline.kind == Baseline::TimedOut {
+        if baseline.kind == Baseline::TimedOut && ready.is_some() {
+            summary = format!(
+                "The baseline timed out in the mutant tree, where it also builds: the clock was {} s (10 times the suite clock, at least 30 minutes). Nothing was mutated.",
+                baseline_clock.as_secs()
+            );
+            next = format!(
+                "Pass targetDir (a cargo target folder of this checkout) so the tree starts warm, or a larger timeoutMs. {next}"
+            );
+        } else if baseline.kind == Baseline::TimedOut {
             summary = format!(
                 "The baseline timed out: the clock was {} s ({}). Nothing was mutated.",
                 clock.ms.div_ceil(1000),
@@ -502,6 +618,9 @@ pub fn run(flags: &Flags) -> Envelope {
                 "Make the same call with timeoutMs {} (twice this clock) or more. {next}",
                 clock.ms.saturating_mul(2)
             );
+        }
+        if ready.is_some() && baseline.kind == Baseline::Red {
+            next.push_str(" The baseline ran in the mutant tree (a copy of your tracked and untracked files outside your tree), not in your tree. If the suite passes in your tree, a test needs a file git ignores: list it in .probatio.json as \"copy\": [\"path\"].");
         }
         if let Some(lock) = &baseline.lock_note {
             summary.push(' ');
@@ -615,55 +734,6 @@ pub fn run(flags: &Flags) -> Envelope {
         }
     }
 
-    let repo = if let Some(path) = options.repo.clone() {
-        if !path.is_dir() || !worktree::is_git_repo(&path) {
-            return attach_suite(
-                Envelope::new(
-                    false,
-                    command,
-                    "repo is not a git repository",
-                    "Pass --repo as the git root.",
-                ),
-                &suite,
-            );
-        }
-        path
-    } else {
-        // The checkout's top, not the package: a package that is a workspace member or a module
-        // needs the rest of the checkout (the workspace root manifest, sibling crates) to build.
-        // The suite still runs in the package's own folder inside the worktree.
-        worktree::toplevel(&package).unwrap_or_else(|| package.clone())
-    };
-    let git = worktree::is_git_repo(&repo);
-    let pinned = if let Some(name) = options.commit.clone() {
-        if !git {
-            return attach_suite(
-                Envelope::new(
-                    false,
-                    command,
-                    "that commit does not resolve",
-                    "Pass --commit that exists in the repository.",
-                ),
-                &suite,
-            );
-        }
-        match worktree::resolve_commit(&repo, &name) {
-            Ok(sha) => Some(sha),
-            Err(message) => {
-                return attach_suite(
-                    Envelope::new(
-                        false,
-                        command,
-                        message,
-                        "Pass --commit that exists in the repository.",
-                    ),
-                    &suite,
-                )
-            }
-        }
-    } else {
-        None
-    };
     let run_id = worktree::run_id_for(&out);
     if git {
         let _ = worktree::remove_leftovers(&repo, &run_id);
@@ -928,20 +998,13 @@ pub fn run(flags: &Flags) -> Envelope {
         });
         started_this_call += 1;
     }
-    let workers_n = flags.int("workers", 1).unwrap_or(1).max(1) as usize;
     // Written before the first mutant, so a second agent's tally can count what is still waiting.
     let _ = write_run_json(&out, flags, &suite, false);
     let place = Place {
-        git,
-        repo: &repo,
-        package: &package,
         timeout: score_timeout,
         deadline,
+        ..place
     };
-    let pinned_files: HashMap<String, Vec<u8>> = snapshot
-        .into_iter()
-        .map(|(file, bytes)| (tree_rel(&file, &place), bytes))
-        .collect();
     let tree = match run_jobs(
         &jobs,
         workers_n,
@@ -949,6 +1012,7 @@ pub fn run(flags: &Flags) -> Envelope {
         &mut verdicts,
         max_selected,
         &pinned_files,
+        ready,
     ) {
         Ok(tree) => tree,
         Err(error) => {
@@ -1046,6 +1110,18 @@ pub fn run(flags: &Flags) -> Envelope {
             envelope.next.push(' ');
             envelope.next.push_str(&note);
         }
+        if let Some((value, sentence)) = tree.seed_parts() {
+            envelope.next.push(' ');
+            envelope.next.push_str(&sentence);
+            envelope = envelope.with_extra("targetDir", value);
+        }
+    }
+    envelope = envelope.with_extra(
+        "baselineIn",
+        Value::String(if in_tree { "mutant tree" } else { "package" }.into()),
+    );
+    if let Some(table) = crate::table::from_results(&out, Some(&out.join("results"))) {
+        envelope = envelope.with_extra("table", Value::String(table));
     }
     if !still.is_empty() {
         let auto = if auto_map {
@@ -1245,6 +1321,8 @@ pub(crate) fn forward_run_flags(argv: &mut Vec<String>, flags: &Flags) {
         "budget-ms",
         "commit",
         "workers",
+        "worktree-root",
+        "target-dir",
     ] {
         if let Some(value) = flags.get(key) {
             if value != "true" {
@@ -1723,6 +1801,9 @@ struct Place<'a> {
     timeout: Duration,
     /// No mutant starts after this, once one has been scored (`--budget-ms`, `--max-minutes`).
     deadline: Option<Instant>,
+    /// `--target-dir`: a cargo target folder of this checkout that each slot's build folder
+    /// starts as a copy of.
+    seed: Option<&'a Path>,
 }
 
 impl Place<'_> {
@@ -1740,6 +1821,8 @@ pub(crate) struct TreeInfo {
     /// How long the unmutated suite run in the tree took (it builds what the kept cache lacks).
     pub check_ms: Option<u64>,
     pub target: PathBuf,
+    /// What starting the build folders from `--target-dir` did (every slot's, added).
+    pub seeded: Option<crate::slots::Seeded>,
 }
 
 impl TreeInfo {
@@ -1756,7 +1839,15 @@ impl TreeInfo {
             longest,
             check_ms: None,
             target: slot.target.clone(),
+            seeded: slot.seeded.clone(),
         }
+    }
+
+    /// `targetDir` for an answer, and its sentence, when the build folder was started from one.
+    pub fn seed_parts(&self) -> Option<(Value, String)> {
+        self.seeded
+            .as_ref()
+            .map(|seeded| (seeded.value(), seeded.sentence()))
     }
 
     pub fn value(&self) -> Value {
@@ -1803,6 +1894,13 @@ fn snapshot_files(package: &Path, mutants: &[LoadedMutant]) -> Vec<(String, Vec<
     seen
 }
 
+/// Trees made before the baseline (`--worktree-root`, `--target-dir`), and whether the first one
+/// already ran the suite unmutated (the baseline ran there).
+struct Ready {
+    slots: Vec<crate::slots::Slot>,
+    first_checked: bool,
+}
+
 fn run_jobs(
     jobs: &[ScoreJob],
     workers: usize,
@@ -1810,36 +1908,60 @@ fn run_jobs(
     verdicts: &mut Vec<Verdict>,
     max_selected: usize,
     snapshot: &HashMap<String, Vec<u8>>,
+    ready: Option<Ready>,
 ) -> Result<Option<TreeInfo>, String> {
     if jobs.is_empty() {
         return Ok(None);
     }
     let count = workers.max(1).min(jobs.len());
     let source = if place.git { place.repo } else { place.package };
-    let mut slots = crate::slots::acquire(source, place.git, count)?;
     let pinned = jobs.iter().any(|job| job.commit.is_some());
+    let (mut slots, first_checked, made) = match ready {
+        Some(ready) if !pinned => (ready.slots, ready.first_checked, true),
+        _ => (
+            crate::slots::acquire(source, place.git, count)?,
+            false,
+            false,
+        ),
+    };
     let mut tree = None;
     if !pinned {
-        let extra: Vec<String> = project_copy(place.package)
-            .iter()
-            .map(|rel| tree_rel(rel, place))
-            .collect();
-        for slot in &mut slots {
-            slot.snapshot = snapshot.clone();
-            slot.prepare(&extra)
-                .map_err(|error| format!("The mutant tree could not be made: {error}"))?;
-            let root = slot_root(slot, place);
-            link_node_modules(place.package, &root)?;
+        if !made {
+            let extra: Vec<String> = project_copy(place.package)
+                .iter()
+                .map(|rel| tree_rel(rel, place))
+                .collect();
+            for slot in &mut slots {
+                seed_slot(slot, place)?;
+                slot.snapshot = snapshot.clone();
+                slot.prepare(&extra)
+                    .map_err(|error| format!("The mutant tree could not be made: {error}"))?;
+                let root = slot_root(slot, place);
+                link_node_modules(place.package, &root)?;
+            }
         }
         let mut info = TreeInfo::of(&slots[0]);
+        let mut seeded: Option<crate::slots::Seeded> = None;
+        for slot in &slots {
+            if let Some(each) = &slot.seeded {
+                match &mut seeded {
+                    Some(total) => total.add(each),
+                    None => seeded = Some(each.clone()),
+                }
+            }
+        }
+        info.seeded = seeded;
         let check_started = Instant::now();
         // One unmutated run in each tree, at once: it builds what the kept target directory does not
         // have yet (a first run, or files a mutant edited last time), so no mutant's clock is spent
-        // on that, and it shows the suite passes in the tree as it does in your package.
+        // on that, and it shows the suite passes in the tree as it does in your package. A tree the
+        // baseline already ran in needs no second run.
         let checks: Vec<Result<(), String>> = std::thread::scope(|scope| {
             let handles: Vec<_> = slots
                 .iter_mut()
-                .map(|slot| scope.spawn(|| check_tree(&jobs[0], slot, place)))
+                .enumerate()
+                .filter(|(index, _)| !(first_checked && *index == 0))
+                .map(|(_, slot)| scope.spawn(|| check_tree(&jobs[0], slot, place)))
                 .collect();
             handles
                 .into_iter()
@@ -2013,6 +2135,7 @@ fn plain_job(package: &Path, suite: &str, file: &str) -> Result<ScoreJob, String
             replacement: String::new(),
             tests: Vec::new(),
             line: None,
+            op: String::new(),
         },
         rendered,
         launch: None,
@@ -2053,10 +2176,45 @@ fn ready_slot(
         .map(|rel| tree_rel(rel, place))
         .collect();
     let slot = &mut slots[0];
+    seed_slot(slot, place)?;
     slot.snapshot = snapshot;
     slot.prepare(&extra)
         .map_err(|error| format!("The mutant tree could not be made: {error}"))?;
     link_node_modules(place.package, &slot_root(slot, place))?;
+    Ok(slots)
+}
+
+/// Start a slot's build folder from `--target-dir`, when the call named one.
+fn seed_slot(slot: &mut crate::slots::Slot, place: &Place) -> Result<(), String> {
+    let Some(from) = place.seed else {
+        return Ok(());
+    };
+    let checkout = if place.git { place.repo } else { place.package };
+    let seeded = slot.seed(from, checkout)?;
+    slot.seeded = Some(seeded);
+    Ok(())
+}
+
+/// `count` slots with their trees made (and their build folders started from `--target-dir`),
+/// before the baseline, so the baseline can run in the first tree.
+fn prepared_slots(
+    place: &Place,
+    count: usize,
+    snapshot: &HashMap<String, Vec<u8>>,
+) -> Result<Vec<crate::slots::Slot>, String> {
+    let source = if place.git { place.repo } else { place.package };
+    let mut slots = crate::slots::acquire(source, place.git, count.max(1))?;
+    let extra: Vec<String> = project_copy(place.package)
+        .iter()
+        .map(|rel| tree_rel(rel, place))
+        .collect();
+    for slot in &mut slots {
+        seed_slot(slot, place)?;
+        slot.snapshot = snapshot.clone();
+        slot.prepare(&extra)
+            .map_err(|error| format!("The mutant tree could not be made: {error}"))?;
+        link_node_modules(place.package, &slot_root(slot, place))?;
+    }
     Ok(slots)
 }
 
@@ -2078,6 +2236,7 @@ pub(crate) fn time_tree(
     suite: &str,
     timeout: Duration,
     file: &str,
+    seed: Option<&Path>,
 ) -> Result<TreeTiming, String> {
     let job = plain_job(package, suite, file)?;
     let (repo, git) = tree_source(package);
@@ -2087,6 +2246,7 @@ pub(crate) fn time_tree(
         package,
         timeout,
         deadline: None,
+        seed,
     };
     let snapshot = snapshot_files(package, std::slice::from_ref(&job.mutant))
         .into_iter()
@@ -2123,6 +2283,8 @@ pub(crate) struct PatchCall<'a> {
     pub patch: &'a Path,
     pub reverse: bool,
     pub confirm: bool,
+    /// `--target-dir`: the build folder starts as a copy of it.
+    pub seed: Option<&'a Path>,
 }
 
 pub(crate) struct PatchScore {
@@ -2146,6 +2308,7 @@ pub(crate) fn score_patch(call: &PatchCall) -> Result<PatchScore, String> {
         package: call.package,
         timeout: call.timeout,
         deadline: None,
+        seed: call.seed,
     };
     let package_rel = tree_rel("", &place).trim_end_matches('/').to_string();
     // The diff's paths are from the top of the checkout (`git diff`), or from the package
@@ -2280,6 +2443,8 @@ pub(crate) struct FaultCall<'a> {
     pub timeout: Duration,
     pub confirm: bool,
     pub faults: &'a [FaultSpec],
+    /// `--target-dir`: the build folder starts as a copy of it.
+    pub seed: Option<&'a Path>,
 }
 
 #[derive(Clone)]
@@ -2308,6 +2473,7 @@ pub(crate) fn score_faults(
         package: call.package,
         timeout: call.timeout,
         deadline: None,
+        seed: call.seed,
     };
     let mut snapshot: HashMap<String, Vec<u8>> = HashMap::new();
     for fault in call.faults {
@@ -2890,6 +3056,16 @@ fn names_the_file(timed: &TimedRun, file: &str) -> bool {
 }
 
 /// `cargo test`, with or without more arguments or a `{tests}` token.
+/// A suite that builds with cargo (a `targetDir` can start its build folder warm).
+pub(crate) fn is_cargo_suite(command: &str) -> bool {
+    command.split_whitespace().any(|word| {
+        matches!(
+            word.rsplit(['/', '\\']).next().unwrap_or(word),
+            "cargo" | "cargo.exe"
+        )
+    })
+}
+
 fn is_cargo_test(command: &str) -> bool {
     let words = command_words(command);
     words.len() >= 2 && matches!(file_name(&words[0]), "cargo" | "cargo.exe") && words[1] == "test"
@@ -3159,6 +3335,14 @@ fn write_result(
     if let Some(line) = mutant.line {
         entries.push(("line", Value::Int(line)));
     }
+    // What the mutant changed, for the table a reply starts with. A whole body is not copied.
+    if !mutant.op.is_empty() {
+        entries.push(("op", Value::String(mutant.op.clone())));
+    }
+    if mutant.op != crate::operators::BODY_DEFAULT {
+        entries.push(("original", Value::String(mutant.original.clone())));
+    }
+    entries.push(("replacement", Value::String(mutant.replacement.clone())));
     entries.extend([
         ("outcome", Value::String(scored.kind.as_str().into())),
         ("selectedCount", Value::Int(selection.selected_count as i64)),
@@ -3389,6 +3573,11 @@ fn load_one(value: &Value) -> Result<LoadedMutant, String> {
         replacement: field("replacement")?.to_string(),
         tests,
         line: value.get("line").and_then(Value::as_int),
+        op: value
+            .get("op")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
     })
 }
 
@@ -3978,18 +4167,34 @@ fn store_lines(out: &Path, text: &str) -> Option<decide::TestMap> {
 }
 
 /// A second look after a green baseline. A failure here does not change that baseline.
-fn collect_language(package: &Path, out: &Path, suite: &str, timeout: Duration) -> Collect {
+fn collect_language(
+    package: &Path,
+    out: &Path,
+    suite: &str,
+    timeout: Duration,
+    env: &[(String, String)],
+) -> Collect {
     if is_go_coverage(suite) {
-        collect_go(package, out, timeout)
+        collect_go(package, out, timeout, env)
     } else if is_node_coverage(suite) {
-        collect_node(package, out, timeout)
+        collect_node(package, out, timeout, env)
     } else if is_java_coverage(suite) {
         collect_java(package, out)
     } else if is_rust_coverage(suite) {
-        collect_rust(package, out, timeout)
+        collect_rust(package, out, timeout, env)
     } else {
         Collect::Skip
     }
+}
+
+/// A coverage tool's command, in `dir`, with the suite's environment (in a mutant tree that
+/// includes its own `CARGO_TARGET_DIR`).
+fn run_tool(script: &str, dir: &Path, timeout: Duration, env: &[(String, String)]) {
+    let pairs: Vec<(&str, &str)> = env
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    let _ = process::run_shell_prepared(script, Some(dir), Some(dir), timeout, &pairs, &[]);
 }
 
 fn empty_coverage_note(suite: &str) -> Option<String> {
@@ -4010,10 +4215,10 @@ fn empty_coverage_note(suite: &str) -> Option<String> {
     }
 }
 
-fn collect_go(package: &Path, out: &Path, timeout: Duration) -> Collect {
+fn collect_go(package: &Path, out: &Path, timeout: Duration, env: &[(String, String)]) -> Collect {
     let dest = out.join("coverage-raw.out");
     let script = format!("go test -coverprofile={} ./...", shell_quote(&dest));
-    let _timed = process::run_shell(&script, Some(package), timeout);
+    run_tool(&script, package, timeout, env);
     match fs::read_to_string(&dest)
         .ok()
         .and_then(|text| crate::coverage::normalize(&text))
@@ -4024,7 +4229,12 @@ fn collect_go(package: &Path, out: &Path, timeout: Duration) -> Collect {
     }
 }
 
-fn collect_node(package: &Path, out: &Path, timeout: Duration) -> Collect {
+fn collect_node(
+    package: &Path,
+    out: &Path,
+    timeout: Duration,
+    env: &[(String, String)],
+) -> Collect {
     let dir = out.join("v8-coverage");
     let _ = fs::create_dir_all(&dir);
     let lcov = out.join("coverage-raw.lcov");
@@ -4033,7 +4243,7 @@ fn collect_node(package: &Path, out: &Path, timeout: Duration) -> Collect {
         shell_quote(&dir),
         shell_quote(&lcov)
     );
-    let _timed = process::run_shell(&script, Some(package), timeout);
+    run_tool(&script, package, timeout, env);
     if let Some(map) = fs::read_to_string(&lcov)
         .ok()
         .and_then(|text| crate::coverage::lcov_lines(&text))
@@ -4065,13 +4275,18 @@ fn collect_java(package: &Path, out: &Path) -> Collect {
     }
 }
 
-fn collect_rust(package: &Path, out: &Path, timeout: Duration) -> Collect {
+fn collect_rust(
+    package: &Path,
+    out: &Path,
+    timeout: Duration,
+    env: &[(String, String)],
+) -> Collect {
     if !tool_on_path("cargo-llvm-cov") {
         return Collect::Empty("cargo llvm-cov is not on PATH.".into());
     }
     let lcov = out.join("coverage-raw.lcov");
     let script = format!("cargo llvm-cov --lcov --output-path {}", shell_quote(&lcov));
-    let _timed = process::run_shell(&script, Some(package), timeout);
+    run_tool(&script, package, timeout, env);
     match fs::read_to_string(&lcov)
         .ok()
         .and_then(|text| crate::coverage::lcov_lines(&text))
@@ -4628,8 +4843,10 @@ mod tests {
         ];
         let started = std::time::Instant::now();
         let envelope = run(&Flags::parse(&args));
+        // The mutant's suite sleeps 30 s: well under that means it was stopped at the deadline.
+        // (8 s was exceeded twice on a loaded Windows machine running the whole suite at once.)
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(8),
+            started.elapsed() < std::time::Duration::from_secs(20),
             "the suite process was still alive after the deadline: {:?}",
             started.elapsed()
         );
@@ -6154,7 +6371,7 @@ mod tests {
         .unwrap();
         let out = package.join("out");
         fs::create_dir_all(&out).unwrap();
-        let collected = collect_rust(&package, &out, Duration::from_secs(1));
+        let collected = collect_rust(&package, &out, Duration::from_secs(1), &[]);
         assert!(matches!(collected, Collect::Empty(note) if note.contains("not on PATH")));
         assert!(!out.join("lines.json").exists());
         let _ = fs::remove_dir_all(&package);

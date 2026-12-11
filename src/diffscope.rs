@@ -495,6 +495,8 @@ pub fn diff(flags: &Flags) -> Envelope {
         "budget-ms",
         "max-minutes",
         "line-map",
+        "worktree-root",
+        "target-dir",
     ] {
         if let Some(value) = flags.get(key) {
             argv.push(format!("--{key}"));
@@ -712,6 +714,10 @@ pub fn diff(flags: &Flags) -> Envelope {
     {
         next.push(' ');
         next.push_str(lock);
+    }
+    if let Some((_, seeded)) = envelope.extra.iter().find(|(key, _)| key == "targetDir") {
+        next.push(' ');
+        next.push_str(&crate::slots::Seeded::from_value(seeded).sentence());
     }
     envelope.next = format!("{started_over}{next}");
     envelope
@@ -1071,6 +1077,8 @@ fn continue_argv(flags: &Flags, package: &Path, out: &Path) -> Vec<String> {
         "max-minutes",
         "operators",
         "line-map",
+        "worktree-root",
+        "target-dir",
     ] {
         if let Some(value) = flags.get(key) {
             argv.push(format!("--{key}"));
@@ -1305,6 +1313,18 @@ fn estimate(
             )
         }
     };
+    // A target folder the call would refuse is refused here too, before its cost is stated.
+    if let Some(from) = flags.get("target-dir") {
+        let checkout = crate::worktree::toplevel(package).unwrap_or_else(|| package.to_path_buf());
+        if let Err(why) = crate::slots::target_fits(Path::new(from), &checkout) {
+            return Envelope::new(
+                false,
+                COMMAND,
+                format!("targetDir {from} was not used: {why}."),
+                "Nothing ran. Pass the lane's own cargo target folder as targetDir, or leave it out.",
+            );
+        }
+    }
     let workers = flags.int("workers", 1).unwrap_or(1).max(1) as usize;
     let timeout = std::time::Duration::from_millis(
         flags.int("timeout-ms", 120_000).unwrap_or(120_000).max(1),
@@ -1330,7 +1350,13 @@ fn estimate(
                 None,
             )
         }
-        None => match crate::runner::time_tree(package, &suite, timeout, &points[0].0.file) {
+        None => match crate::runner::time_tree(
+            package,
+            &suite,
+            timeout,
+            &points[0].0.file,
+            flags.get("target-dir").map(Path::new),
+        ) {
             Ok(timing) => (
                 "tree check",
                 timing.per_mutant_ms,
@@ -1352,9 +1378,25 @@ fn estimate(
     let baseline_kept = at.continuing && at.run_out.join("baseline.json").is_file();
     let baseline = if baseline_kept { 0 } else { baseline };
     let rounds = |mutants: usize| mutants.div_ceil(workers) as u64;
-    let this_call_ms = baseline + check + rounds(at.this_call) * per;
     let calls = at.pending.div_ceil(at.max).max(1) as u64;
-    let all_ms = baseline + calls * check + rounds(at.pending) * per;
+    // With worktreeRoot or targetDir the baseline runs in the mutant tree and is its check too.
+    let in_tree = flags.get("worktree-root").is_some() || flags.get("target-dir").is_some();
+    let (this_call_ms, all_ms) = if in_tree {
+        let first = if baseline_kept {
+            check
+        } else {
+            baseline.max(check)
+        };
+        (
+            first + rounds(at.this_call) * per,
+            calls * first + rounds(at.pending) * per,
+        )
+    } else {
+        (
+            baseline + check + rounds(at.this_call) * per,
+            baseline + calls * check + rounds(at.pending) * per,
+        )
+    };
     let limit = if at.lifted {
         "a line map or serial lifts maxMutants".to_string()
     } else {
@@ -1429,7 +1471,27 @@ fn estimate(
                 ""
             }
         ));
+        if let Some((_, sentence)) = timing.tree.seed_parts() {
+            summary.push(' ');
+            summary.push_str(&sentence);
+        } else if timing.cold && crate::runner::is_cargo_suite(&suite) {
+            summary.push_str(" targetDir (the checkout's own cargo target folder) would start the build folder as a copy of it instead: one copy, no cold build.");
+        }
     }
+    // The copy is a full copy per tree on NTFS (a block clone on ReFS, a reflink on btrfs, XFS
+    // or APFS): say what it costs before a run pays it once per worker.
+    let copy = flags.get("target-dir").map(|from| {
+        let (files, bytes) = crate::slots::target_size(Path::new(from));
+        summary.push_str(&format!(
+            " targetDir: {files} files, {} MB, copied into each mutant tree ({workers} here) once (a full copy per tree on NTFS), then again only when your build there changes; the folder is only read.",
+            bytes.div_ceil(1_000_000)
+        ));
+        Value::object(vec![
+            ("files", Value::Int(files as i64)),
+            ("bytes", Value::Int(bytes as i64)),
+            ("trees", Value::Int(workers as i64)),
+        ])
+    });
     let mut call = continue_argv(flags, package, out);
     call.retain(|word| word != "--continue" && word != "--estimate");
     if at.continuing {
@@ -1451,6 +1513,9 @@ fn estimate(
         ("calls", Value::Int(calls as i64)),
         ("workers", Value::Int(workers as i64)),
     ];
+    if let Some(copy) = copy {
+        entries.push(("targetDirCopy", copy));
+    }
     if let Some(timing) = &tree {
         entries.push(("setupMs", Value::Int(timing.setup_ms as i64)));
     }
@@ -1465,6 +1530,9 @@ fn estimate(
     .with_extra("notRun", Value::Int(at.pending as i64))
     .with_extra("estimate", Value::object(entries))
     .with_extra("suiteCommand", Value::String(suite));
+    if let Some((value, _)) = tree.as_ref().and_then(|timing| timing.tree.seed_parts()) {
+        envelope = envelope.with_extra("targetDir", value);
+    }
     if let Some(timing) = tree {
         envelope = envelope
             .with_extra(

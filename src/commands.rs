@@ -146,11 +146,18 @@ fn mutate(args: &[String]) -> Envelope {
     if let Some(envelope) = refused(command, &flags) {
         return envelope;
     }
+    let (rest, flags) = match in_worktree(command, &args[1..], flags) {
+        Ok(found) => found,
+        Err(envelope) => return *envelope,
+    };
     let cwd = std::env::current_dir().unwrap_or_default();
-    let flags = match with_default_package(command, &args[1..], flags, &cwd) {
+    let flags = match with_default_package(command, &rest, flags, &cwd) {
         Ok(flags) => flags,
         Err(envelope) => return *envelope,
     };
+    if let Some(envelope) = package_outside_worktree(command, &flags) {
+        return envelope;
+    }
     match action {
         "generate" => generate::generate(&flags),
         "diff" => crate::diffscope::diff(&flags),
@@ -160,6 +167,134 @@ fn mutate(args: &[String]) -> Envelope {
         "tally" => tally_command(&flags),
         _ => unreachable!(),
     }
+}
+
+/// Flags that name a path. With `--worktree-root` a relative one is read from that folder.
+const PATH_FLAGS: &[&str] = &[
+    "package",
+    "out",
+    "patches",
+    "line-map",
+    "history",
+    "target-dir",
+    "state",
+    "root",
+];
+
+/// `--worktree-root`: a lane's worktree, read from as if the command ran there (the default
+/// package, the diff, the base, relative paths), though the caller's working directory is
+/// another checkout. The process moves into it; every relative path flag is made absolute from
+/// it, so a `nextCall` works from anywhere.
+fn in_worktree(
+    command: &str,
+    args: &[String],
+    flags: Flags,
+) -> Result<(Vec<String>, Flags), Box<Envelope>> {
+    let Some(given) = flags.get("worktree-root").map(std::path::PathBuf::from) else {
+        return Ok((args.to_vec(), flags));
+    };
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let root = if given.is_absolute() {
+        given
+    } else {
+        cwd.join(given)
+    };
+    // Resolved, so `../lane` and the paths read from it print as the folder they are.
+    let root = crate::slots::resolved(&root);
+    if !root.is_dir() {
+        return Err(Box::new(Envelope::new(
+            false,
+            command,
+            format!("--worktree-root {} is not a folder", root.display()),
+            "Pass the lane's worktree folder (git worktree list names it).",
+        )));
+    }
+    if let Err(error) = std::env::set_current_dir(&root) {
+        return Err(Box::new(Envelope::new(
+            false,
+            command,
+            format!(
+                "--worktree-root {} could not be entered: {error}",
+                root.display()
+            ),
+            "Pass a worktree folder this process can read.",
+        )));
+    }
+    let tests_is_path = command == "mutate.run";
+    let mut out: Vec<String> = Vec::with_capacity(args.len());
+    let mut index = 0;
+    while index < args.len() {
+        let word = &args[index];
+        let name = word
+            .strip_prefix("--")
+            .map(|body| body.split('=').next().unwrap_or(body));
+        let is_path = name.is_some_and(|name| {
+            PATH_FLAGS.contains(&name)
+                || name == "worktree-root"
+                || tests_is_path && name == "tests"
+        });
+        if !is_path {
+            out.push(word.clone());
+            index += 1;
+            continue;
+        }
+        let absolute = |value: &str| {
+            let path = std::path::Path::new(value);
+            if path.is_absolute() {
+                value.to_string()
+            } else {
+                crate::slots::resolved(&root.join(path))
+                    .display()
+                    .to_string()
+            }
+        };
+        if let Some((flag, value)) = word.split_once('=') {
+            out.push(format!("{flag}={}", absolute(value)));
+            index += 1;
+        } else if let Some(value) = args.get(index + 1).filter(|next| !next.starts_with("--")) {
+            out.push(word.clone());
+            out.push(absolute(value));
+            index += 2;
+        } else {
+            out.push(word.clone());
+            index += 1;
+        }
+    }
+    let flags = Flags::parse(&out);
+    Ok((out, flags))
+}
+
+/// A package outside `--worktree-root` is the wrong checkout (usually the main one, passed by
+/// habit): refused, so a lane's review never scores the main checkout.
+fn package_outside_worktree(command: &str, flags: &Flags) -> Option<Envelope> {
+    let root = flags.get("worktree-root")?;
+    let package = flags.get("package")?;
+    let plain = |path: &str| {
+        let path = std::path::Path::new(path);
+        let full = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let text = full.display().to_string();
+        let text = text
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&text)
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_string();
+        if cfg!(windows) {
+            text.to_ascii_lowercase()
+        } else {
+            text
+        }
+    };
+    let (root_text, package_text) = (plain(root), plain(package));
+    if package_text == root_text || package_text.starts_with(&format!("{root_text}/")) {
+        return None;
+    }
+    Some(Envelope::new(
+        false,
+        command,
+        format!("--package {package} is outside --worktree-root {root}"),
+        "Leave --package out (it defaults to the worktree), or pass a folder inside the worktree. Nothing ran.",
+    ))
 }
 
 /// `mutate diff`, `patch`, `generate`, and `run` with no `--package` take the git root of the

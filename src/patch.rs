@@ -105,6 +105,7 @@ pub fn patch(flags: &Flags) -> Envelope {
         patch: &patch_file,
         reverse: flags.bool("reverse", false),
         confirm: flags.bool("confirm", true),
+        seed: flags.get("target-dir").map(Path::new),
     };
     let scored = crate::runner::score_patch(&call);
     if written {
@@ -169,7 +170,39 @@ pub fn patch(flags: &Flags) -> Envelope {
             format!("Run the suite command with the diff applied to see why. Last output: {}", scored.output),
         ),
     };
-    Envelope::new(ok, COMMAND, summary, next)
+    let place = scored.files.first().cloned().unwrap_or_default();
+    let more = if scored.files.len() > 1 {
+        format!(" (+{} files)", scored.files.len() - 1)
+    } else {
+        String::new()
+    };
+    let change = if flags.bool("reverse", false) {
+        "the diff, reversed"
+    } else {
+        "the diff"
+    };
+    let table = crate::table::render(
+        vec![crate::table::Row::new(
+            &format!("{place}{more}"),
+            None,
+            change,
+            outcome,
+            &scored.killed_by,
+            None,
+        )],
+        "diff",
+        None,
+    );
+    let mut next = next;
+    let mut envelope =
+        Envelope::new(ok, COMMAND, summary, "").with_extra("table", Value::String(table));
+    if let Some((value, sentence)) = scored.tree.seed_parts() {
+        next.push(' ');
+        next.push_str(&sentence);
+        envelope = envelope.with_extra("targetDir", value);
+    }
+    envelope.next = next;
+    envelope
         .with_extra("outcome", Value::String(outcome.into()))
         .with_extra(
             "killedBy",

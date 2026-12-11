@@ -108,6 +108,25 @@ fn mark_envelope(envelope: &mut Value, id: &str) {
     }
 }
 
+/// The content blocks of a finished job. An envelope with a `table` (the faults and how each
+/// ended, in text) gives it first, as its own block, and the JSON after it leaves it out: a
+/// reviewer pastes the table, and the table is not sent twice. `structuredContent` keeps it.
+fn completed_content(envelope: &Value) -> Vec<Value> {
+    match envelope.get("table").and_then(Value::as_str) {
+        Some(table) if !table.trim().is_empty() => {
+            let mut rest = envelope.clone();
+            if let Value::Object(entries) = &mut rest {
+                entries.retain(|(key, _)| key != "table");
+            }
+            vec![
+                text_block(table),
+                text_block(&json::stringify_compact(&rest)),
+            ]
+        }
+        _ => vec![text_block(&json::stringify_compact(envelope))],
+    }
+}
+
 /// Where a job's progress is read from while it runs.
 #[derive(Clone, Debug, Default)]
 pub struct Watch {
@@ -345,7 +364,7 @@ impl Job {
             let mut envelope = envelope.clone();
             mark_envelope(&mut envelope, &self.id);
             let ok = envelope.get("ok").and_then(Value::as_bool) == Some(true);
-            let mut content = vec![text_block(&json::stringify_compact(&envelope))];
+            let mut content = completed_content(&envelope);
             if let Some(note) = &self.note {
                 content.push(text_block(note));
             }
@@ -460,10 +479,7 @@ pub fn from_record(id: &str) -> Option<Value> {
         mark_envelope(&mut envelope, id);
         let ok = envelope.get("ok").and_then(Value::as_bool) == Some(true);
         return Some(Value::object(vec![
-            (
-                "content",
-                Value::Array(vec![text_block(&json::stringify_compact(&envelope))]),
-            ),
+            ("content", Value::Array(completed_content(&envelope))),
             ("structuredContent", envelope),
             ("isError", Value::Bool(!ok)),
         ]));
@@ -890,6 +906,31 @@ mod tests {
             clamp_wait(Some(-3), DEFAULT_STATUS_WAIT),
             Duration::from_secs(0)
         );
+    }
+
+    /// A reviewer pastes the table: it is the first block, and the JSON after it does not carry
+    /// it again. An answer with no table is one JSON block, as before.
+    #[test]
+    fn a_finished_answer_with_a_table_gives_the_table_first_and_not_twice() {
+        let envelope = json::parse(
+            r#"{"ok":true,"summary":"1 of 2 survived.","table":"| fault | outcome |\n| a.rs:3 | survived |","survived":1}"#,
+        )
+        .unwrap();
+        let content = completed_content(&envelope);
+        assert_eq!(content.len(), 2);
+        let text = |at: usize| {
+            content[at]
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(text(0), "| fault | outcome |\n| a.rs:3 | survived |");
+        let rest = json::parse(&text(1)).unwrap();
+        assert!(rest.get("table").is_none());
+        assert_eq!(rest.get("survived").and_then(Value::as_int), Some(1));
+        let plain = json::parse(r#"{"ok":true,"summary":"x"}"#).unwrap();
+        assert_eq!(completed_content(&plain).len(), 1);
     }
 
     /// A run that ended with `ok` false is `failed`, and its summary carries the cause and the

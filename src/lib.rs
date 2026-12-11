@@ -29,6 +29,7 @@ pub mod schema_cmd;
 pub mod script_line;
 pub mod sealed;
 pub mod slots;
+pub mod table;
 pub mod tally;
 pub mod testcode;
 #[cfg(test)]

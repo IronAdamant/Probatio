@@ -29,6 +29,9 @@ struct Row {
     killed_by: Vec<String>,
     says: Option<String>,
     reason: Option<String>,
+    /// The line as it is and as the fault makes it, for the table.
+    original: String,
+    replacement: String,
 }
 
 impl Row {
@@ -105,6 +108,8 @@ pub fn run(
                     killed_by: Vec::new(),
                     says: None,
                     reason: Some("not scored: the run stopped before it".into()),
+                    original: resolved.spec.original.clone(),
+                    replacement: resolved.spec.replacement.clone(),
                 });
                 ready.push((rows.len() - 1, resolved));
             }
@@ -120,6 +125,16 @@ pub fn run(
                 killed_by: Vec::new(),
                 says: None,
                 reason: Some(reason),
+                original: item
+                    .get("expect")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                replacement: item
+                    .get("replacement")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
             }),
         }
     }
@@ -206,6 +221,7 @@ pub fn run(
         timeout: Duration::from_millis(clock.ms),
         confirm: flags.bool("confirm", true),
         faults: &specs,
+        seed: flags.get("target-dir").map(Path::new),
     };
     let mut scores: Vec<Option<FaultScore>> = (0..specs.len()).map(|_| None).collect();
     let mut on_baseline = |ms: u64| {
@@ -345,7 +361,15 @@ pub fn run(
     if scored == 0 {
         summary = format!("No seeded fault was scored. {summary}");
     }
-    Envelope::new(scored > 0, COMMAND, summary, next.join(" "))
+    if let Some((_, sentence)) = tree.seed_parts() {
+        next.push(sentence);
+    }
+    let mut envelope = Envelope::new(scored > 0, COMMAND, summary, next.join(" "))
+        .with_extra("table", Value::String(table_of(&rows, &result_file)));
+    if let Some((value, _)) = tree.seed_parts() {
+        envelope = envelope.with_extra("targetDir", value);
+    }
+    envelope
         .with_extra("faults", all)
         .with_extra("survived", Value::Int(survived as i64))
         .with_extra("killed", Value::Int(killed as i64))
@@ -366,6 +390,29 @@ pub fn run(
         .with_extra("treePath", Value::String(tree.path.display().to_string()))
         .with_extra("treePathLength", Value::Int(tree.length as i64))
         .with_extra("longestTreePathLength", Value::Int(tree.longest as i64))
+}
+
+/// The reviewer's table: one row per fault, survivors first.
+fn table_of(rows: &[Row], all_in: &Path) -> String {
+    let rows = rows
+        .iter()
+        .map(|row| {
+            let reason = if row.outcome == "refused" || row.outcome == "error" {
+                row.reason.as_deref()
+            } else {
+                None
+            };
+            crate::table::Row::new(
+                &row.file,
+                Some(row.line),
+                &crate::table::change(&row.original, &row.replacement, ""),
+                row.outcome,
+                &row.killed_by,
+                reason,
+            )
+        })
+        .collect();
+    crate::table::render(rows, "seeded fault", Some(all_in))
 }
 
 fn rows_value(rows: &[Row]) -> Value {

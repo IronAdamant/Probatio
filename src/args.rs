@@ -182,6 +182,8 @@ pub fn command_flags(command: &str) -> Option<&'static [(&'static str, bool)]> {
             ("line-map", false),
             ("path", false),
             ("first", false),
+            ("worktree-root", false),
+            ("target-dir", false),
         ]),
         "mutate.patch" => Some(&[
             ("package", false),
@@ -194,6 +196,8 @@ pub fn command_flags(command: &str) -> Option<&'static [(&'static str, bool)]> {
             ("reverse", false),
             ("confirm", false),
             ("low-priority", false),
+            ("worktree-root", false),
+            ("target-dir", false),
         ]),
         "mutate.generate" => Some(&[
             ("package", false),
@@ -210,6 +214,7 @@ pub fn command_flags(command: &str) -> Option<&'static [(&'static str, bool)]> {
             ("operators", false),
             ("tests-dir", false),
             ("include-tests", false),
+            ("worktree-root", false),
         ]),
         "mutate.run" => Some(&[
             ("hide", false),
@@ -243,6 +248,8 @@ pub fn command_flags(command: &str) -> Option<&'static [(&'static str, bool)]> {
             ("max-selected", false),
             ("confirm-count", false),
             ("low-priority", false),
+            ("worktree-root", false),
+            ("target-dir", false),
         ]),
         "mutate.sealed" => Some(&[
             ("hide", false),
@@ -278,7 +285,12 @@ pub fn command_flags(command: &str) -> Option<&'static [(&'static str, bool)]> {
             ("label", true),
             ("fix", false),
         ]),
-        "mutate.tally" => Some(&[("out", true), ("state", false), ("root", false)]),
+        "mutate.tally" => Some(&[
+            ("out", true),
+            ("state", false),
+            ("root", false),
+            ("worktree-root", false),
+        ]),
         "mutate.help" => Some(&[]),
         "ledger.build" => Some(&[
             ("package", true),
