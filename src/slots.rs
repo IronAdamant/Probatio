@@ -741,8 +741,33 @@ fn forget_admin(admin: &Path, tree: &Path) {
     };
     let named = PathBuf::from(text.trim());
     let named = named.parent().unwrap_or(&named);
-    if normal(named) == normal(tree) {
+    if normal(&resolved(named)) == normal(&resolved(tree)) {
         let _ = remove_dir_robust(admin);
+    }
+}
+
+/// `path` with its nearest existing ancestor resolved, so two spellings of one folder compare
+/// equal even after the folder itself is gone: git writes the real path, which can differ from
+/// the one a caller holds (macOS `/var` is `/private/var`; Windows `C:\Users\RUNNER~1` is the
+/// long name).
+fn resolved(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut at = path;
+    loop {
+        if let Ok(real) = at.canonicalize() {
+            let mut full = real;
+            for part in rest.iter().rev() {
+                full.push(part);
+            }
+            return full;
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                at = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
     }
 }
 
@@ -1775,13 +1800,17 @@ mod tests {
             names
         };
         assert_eq!(entries().len(), 2);
-        forget_worktree(&repo, &one);
+        // Another spelling of the same folder, as a caller may hold it (git wrote the real path).
+        let spelled = repo
+            .join("..")
+            .join(one.file_name().expect("a folder name"));
+        forget_worktree(&repo, &spelled);
         let left = entries();
         assert_eq!(left.len(), 1, "{left:?}");
         let gitdir =
             fs::read_to_string(repo.join(".git/worktrees").join(&left[0]).join("gitdir")).unwrap();
         assert!(
-            normal(Path::new(gitdir.trim())).starts_with(&normal(&two)),
+            normal(&resolved(Path::new(gitdir.trim()))).starts_with(&normal(&resolved(&two))),
             "the other worktree's entry was dropped: {gitdir}"
         );
         let _ = fs::remove_dir_all(&repo);

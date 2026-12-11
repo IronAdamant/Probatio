@@ -20,7 +20,7 @@ Added:
 
 Fixed:
 
-- A mutant tree's removal ran `git worktree prune`, which also drops the entry of every other worktree whose folder is missing at that moment (a lane on an unmounted drive, a folder being moved). Removal now deletes only that tree's own `.git/worktrees/<name>` entry, after checking its `gitdir` names the tree.
+- A mutant tree's removal ran `git worktree prune`, which also drops the entry of every other worktree whose folder is missing at that moment (a lane on an unmounted drive, a folder being moved). Removal now deletes only that tree's own `.git/worktrees/<name>` entry, after checking its `gitdir` names the tree (both paths resolved through their nearest existing folder, since git writes the real path: macOS `/private/var`, Windows long names).
 - `runner::tests::run_timeout_is_not_a_kill` allowed 8 s and twice took longer on a loaded Windows machine running the whole suite; it allows 20 s, still well under the 30 s its mutant sleeps.
 - `tests/cli.rs` reads the envelope from the reply's JSON text block, not the first block, which is now the table when there is one.
 
