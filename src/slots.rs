@@ -1062,32 +1062,65 @@ fn checkouts_of(checkout: &Path) -> Vec<(String, PathBuf)> {
     found
 }
 
-/// The checkouts whose folder a crate's metadata names. rustc records the absolute path of each
-/// source file and the folder it ran in, so the `.rmeta` of a workspace member names the checkout
-/// it was built from even when its dep-info names its sources relative to it. A path inside a
-/// checkout nested in another counts for the inner one only.
-fn checkouts_named(bytes: &[u8], checkouts: &[(String, PathBuf)]) -> Vec<usize> {
+/// The absolute paths of Rust source files in a crate's metadata, as rustc recorded them: each
+/// `.rs` ending, read back over path characters to where an absolute path starts (`/`, or a drive
+/// `X:/` on Windows). Backslashes are read as `/`. Duplicates once.
+fn source_paths_in(bytes: &[u8]) -> Vec<String> {
     let text = String::from_utf8_lossy(bytes).replace('\\', "/");
-    let text = if cfg!(windows) {
-        text.to_ascii_lowercase()
-    } else {
-        text
-    };
-    let mut named = Vec::new();
-    for (at, (path, _)) in checkouts.iter().enumerate() {
-        let needle = format!("{path}/");
-        let found = text.match_indices(&needle).any(|(start, _)| {
-            // Not the start of a longer checkout's path (a worktree inside this one).
-            !checkouts.iter().any(|(other, _)| {
-                other.len() > path.len()
-                    && other.starts_with(&needle)
-                    && text[start..].starts_with(&format!("{other}/"))
+    let mut found = Vec::new();
+    for (end, _) in text.match_indices(".rs") {
+        let after = text[end + 3..].chars().next();
+        if after.is_some_and(|ch| ch.is_alphanumeric() || ch == '_') {
+            continue;
+        }
+        // Back over path characters: printable, and not the replacement for an invalid byte.
+        let run_start = text[..end]
+            .char_indices()
+            .rev()
+            .find(|(_, ch)| ch.is_control() || *ch == '\u{fffd}' || *ch == '"')
+            .map(|(at, ch)| at + ch.len_utf8())
+            .unwrap_or(0);
+        let run = &text[run_start..end + 3];
+        let start = if cfg!(windows) {
+            let bytes = run.as_bytes();
+            (0..bytes.len().saturating_sub(2)).rev().find(|&at| {
+                bytes[at].is_ascii_alphabetic() && bytes[at + 1] == b':' && bytes[at + 2] == b'/'
             })
-        });
-        if found {
-            named.push(at);
+        } else {
+            run.find('/')
+        };
+        if let Some(start) = start {
+            found.push(run[start..].to_string());
         }
     }
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// The checkouts a crate's metadata names. rustc records the absolute path of each source file,
+/// so the `.rmeta` of a workspace member names the checkout it was built from even when its
+/// dep-info names its sources relative to it. Each path is resolved first: rustc writes the
+/// folder as cargo was started in it (`/var/...` on macOS for `/private/var/...`, a short name on
+/// Windows), and the checkouts are held resolved. A path inside a checkout nested in another
+/// counts for the inner one only.
+fn checkouts_named(bytes: &[u8], checkouts: &[(String, PathBuf)]) -> Vec<usize> {
+    let mut named = Vec::new();
+    for path in source_paths_in(bytes) {
+        let text = normal(&resolved(Path::new(&path)));
+        let inner = checkouts
+            .iter()
+            .enumerate()
+            .filter(|(_, (top, _))| text.starts_with(&format!("{top}/")))
+            .max_by_key(|(_, (top, _))| top.len())
+            .map(|(at, _)| at);
+        if let Some(at) = inner {
+            if !named.contains(&at) {
+                named.push(at);
+            }
+        }
+    }
+    named.sort_unstable();
     named
 }
 
@@ -2008,25 +2041,41 @@ mod tests {
     /// another checkout counts for the inner one only, and a longer sibling name is not a match.
     #[test]
     fn metadata_names_the_checkout_it_was_built_in() {
-        let checkouts = vec![
-            ("c:/w/main".to_string(), PathBuf::from("c:/w/main")),
-            (
-                "c:/w/main/.lanes/a".to_string(),
-                PathBuf::from("c:/w/main/.lanes/a"),
-            ),
-            ("c:/w/lane".to_string(), PathBuf::from("c:/w/lane")),
-        ];
-        let named = |bytes: &str| checkouts_named(bytes.as_bytes(), &checkouts);
+        let root = crate::testdir::TempDir::new("named");
+        for dir in ["main/.lanes/a/src", "lane/src", "lane2/src"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let checkouts: Vec<(String, PathBuf)> = ["main", "main/.lanes/a", "lane"]
+            .iter()
+            .map(|dir| {
+                let path = resolved(&root.join(dir));
+                (normal(&path), path)
+            })
+            .collect();
+        let named = |parts: &[&str]| {
+            let mut bytes = b"rust\x00\x01".to_vec();
+            for part in parts {
+                bytes.extend_from_slice(part.as_bytes());
+                bytes.push(0xc1);
+            }
+            checkouts_named(&bytes, &checkouts)
+        };
+        let at = |rel: &str| root.join(rel).display().to_string();
+        // The nested worktree is named, not the checkout around it.
+        assert_eq!(named(&[&at("main/.lanes/a/src/lib.rs")]), vec![1]);
+        assert_eq!(named(&[&at("main/src/lib.rs")]), vec![0]);
+        // A sibling whose name starts the same is not a checkout.
+        assert_eq!(named(&[&at("lane2/src/lib.rs")]), Vec::<usize>::new());
+        // Another spelling of the lane (as cargo may have been started in it) is the lane.
+        assert_eq!(named(&[&at("lane2/../lane/src/lib.rs")]), vec![2]);
         assert_eq!(
-            named("\u{1}c:\\w\\main\\.lanes\\a\\src\\lib.rs\u{c1}"),
-            vec![1]
+            source_paths_in(b"x\x01/a b/src/lib.rs\xc1C:\\w\\x.rs\x00rsync.rsx"),
+            if cfg!(windows) {
+                vec!["C:/w/x.rs".to_string()]
+            } else {
+                vec!["/a b/src/lib.rs".to_string(), "/w/x.rs".to_string()]
+            }
         );
-        assert_eq!(named("\u{1}c:/w/main/src/lib.rs\u{0}"), vec![0]);
-        assert_eq!(
-            named("c:/w/lane2/src/lib.rs c:/w/lanes/x.rs"),
-            Vec::<usize>::new()
-        );
-        assert_eq!(named("c:/w/lane/src/lib.rs"), vec![2]);
     }
 
     /// Cargo 1.100's layout (`build/<package>/<hash>/fingerprint` and `out/`), with a workspace
