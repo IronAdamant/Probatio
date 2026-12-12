@@ -1164,6 +1164,8 @@ pub fn target_fits(from: &Path, checkout: &Path) -> Result<bool, String> {
                 {
                     continue;
                 }
+                let path = resolved(&path);
+                let text = normal(&path);
                 if text.starts_with(&format!("{own_top}/")) {
                     own = true;
                     continue;
@@ -2155,5 +2157,35 @@ mod tests {
         drop(slots);
         let _ = fs::remove_dir_all(&lane);
         let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_target_built_through_a_symlinked_checkout_path_fits() {
+        let base = crate::testdir::TempDir::new("symlink-target-fits");
+        let _ = fs::remove_dir_all(&base);
+        let real_checkout = base.join("real");
+        let link_checkout = base.join("link");
+        let target = base.join("target");
+        fs::create_dir_all(real_checkout.join("src")).unwrap();
+        fs::write(real_checkout.join("src/lib.rs"), "pub fn a() {}\n").unwrap();
+        std::os::unix::fs::symlink(&real_checkout, &link_checkout).unwrap();
+        let deps = target.join("debug/deps");
+        fs::create_dir_all(target.join("debug/.fingerprint")).unwrap();
+        fs::create_dir_all(&deps).unwrap();
+        let sym_source = link_checkout.join("src/lib.rs");
+        fs::write(
+            deps.join("one-1234.d"),
+            format!(
+                "{}/libone.rlib: {}\n\n{}:\n",
+                deps.display(),
+                sym_source.display(),
+                sym_source.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(target_fits(&target, &real_checkout), Ok(true));
+        assert_eq!(target_fits(&target, &link_checkout), Ok(true));
+        let _ = fs::remove_dir_all(&base);
     }
 }

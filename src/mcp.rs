@@ -495,10 +495,12 @@ fn agent_tools_lines(markdown: &str) -> Vec<(String, Vec<String>)> {
     lines
 }
 
-/// Restats `AGENTS.md` in the server's working directory on each request.
-/// Size and modified time are compared, so an unchanged file is never reread.
+/// Restats `AGENTS.md` (or `GEMINI.md` fallback) in the server's working directory on each
+/// request. Size and modified time are compared, so an unchanged file is never reread.
 pub struct Watcher {
-    path: std::path::PathBuf,
+    primary: std::path::PathBuf,
+    fallback: Option<std::path::PathBuf>,
+    active: std::path::PathBuf,
     env_tools: Option<String>,
     env_disable: Option<String>,
     stamp: Option<(std::time::SystemTime, u64)>,
@@ -511,15 +513,21 @@ impl Watcher {
         env_tools: Option<String>,
         env_disable: Option<String>,
     ) -> Result<Watcher, String> {
-        let stamp = stamp_of(&path);
-        let text = fs::read_to_string(&path).ok();
+        let fallback = (path.file_name() == Some(std::ffi::OsStr::new("AGENTS.md")))
+            .then(|| path.with_file_name("GEMINI.md"));
+        let (active, stamp) = resolve_config_file(&path, fallback.as_deref());
+        let text = stamp
+            .as_ref()
+            .and_then(|_| fs::read_to_string(&active).ok());
         let surface = Surface::resolve(
             env_tools.as_deref(),
             env_disable.as_deref(),
             text.as_deref(),
         )?;
         Ok(Watcher {
-            path,
+            primary: path,
+            fallback,
+            active,
             env_tools,
             env_disable,
             stamp,
@@ -531,14 +539,18 @@ impl Watcher {
         &self.surface
     }
 
-    /// True when `AGENTS.md` changed and the tool list changed with it.
+    /// True when `AGENTS.md` (or `GEMINI.md` fallback) changed and the tool list changed with it.
     pub fn refresh(&mut self) -> bool {
-        let stamp = stamp_of(&self.path);
-        if stamp == self.stamp {
+        let (active, stamp) = resolve_config_file(&self.primary, self.fallback.as_deref());
+        if active == self.active && stamp == self.stamp {
             return false;
         }
+        self.active = active;
         self.stamp = stamp;
-        let text = fs::read_to_string(&self.path).ok();
+        let text = self
+            .stamp
+            .as_ref()
+            .and_then(|_| fs::read_to_string(&self.active).ok());
         // The env values were checked at startup, so only the file can change the outcome here.
         let Ok(surface) = Surface::resolve(
             self.env_tools.as_deref(),
@@ -553,8 +565,26 @@ impl Watcher {
     }
 }
 
+fn resolve_config_file(
+    primary: &Path,
+    fallback: Option<&Path>,
+) -> (PathBuf, Option<(std::time::SystemTime, u64)>) {
+    if let Some(stamp) = stamp_of(primary) {
+        return (primary.to_path_buf(), Some(stamp));
+    }
+    if let Some(fb) = fallback {
+        if let Some(stamp) = stamp_of(fb) {
+            return (fb.to_path_buf(), Some(stamp));
+        }
+    }
+    (primary.to_path_buf(), None)
+}
+
 fn stamp_of(path: &Path) -> Option<(std::time::SystemTime, u64)> {
     let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
     Some((meta.modified().ok()?, meta.len()))
 }
 
@@ -579,16 +609,9 @@ const LIST_CHANGED: &str = r#"{"jsonrpc":"2.0","method":"notifications/tools/lis
 pub fn serve() -> i32 {
     crate::process::contain_descendants();
     let env = |key: &str| std::env::var(key).ok();
-    let cwd = std::env::current_dir().unwrap_or_default();
-    let path = {
-        let a = cwd.join("AGENTS.md");
-        if a.is_file() {
-            a
-        } else {
-            let g = cwd.join("GEMINI.md");
-            if g.is_file() { g } else { a }
-        }
-    };
+    let path = std::env::current_dir()
+        .unwrap_or_default()
+        .join("AGENTS.md");
     let mut watcher = match Watcher::start(path, env("PROBATIO_TOOLS"), env("PROBATIO_DISABLE")) {
         Ok(watcher) => watcher,
         Err(message) => {
@@ -1662,6 +1685,46 @@ mod tests {
             !watcher.refresh(),
             "a changed file with the same tool set sends no notice"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gemini_md_fallback_works_at_startup_and_mid_session() {
+        let dir = crate::testdir::TempDir::new("watch-gemini");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let agents = dir.join("AGENTS.md");
+        let gemini = dir.join("GEMINI.md");
+
+        // Neither file exists at startup; creating GEMINI.md mid-session is picked up.
+        let mut watcher = Watcher::start(agents.clone(), None, None).unwrap();
+        assert!(watcher.surface().is_enabled("probatio"));
+        fs::write(&gemini, "```agent-tools\nprobatio: disable cli\n```\n").unwrap();
+        assert!(watcher.refresh());
+        assert!(!watcher.surface().is_enabled("probatio"));
+        assert!(watcher.surface().is_enabled("schema"));
+
+        // Creating AGENTS.md later takes precedence over GEMINI.md.
+        fs::write(
+            &agents,
+            "```agent-tools\nprobatio: disable diagnostics\n```\n",
+        )
+        .unwrap();
+        assert!(watcher.refresh());
+        assert!(watcher.surface().is_enabled("probatio"));
+        assert!(!watcher.surface().is_enabled("schema"));
+
+        // Removing AGENTS.md falls back to GEMINI.md again.
+        fs::remove_file(&agents).unwrap();
+        assert!(watcher.refresh());
+        assert!(!watcher.surface().is_enabled("probatio"));
+        assert!(watcher.surface().is_enabled("schema"));
+
+        // Startup with only GEMINI.md present loads it immediately.
+        let started = Watcher::start(agents, None, None).unwrap();
+        assert!(!started.surface().is_enabled("probatio"));
+        assert!(started.surface().is_enabled("schema"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 
