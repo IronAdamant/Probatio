@@ -2,7 +2,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use crate::args::Flags;
 use crate::envelope::Envelope;
@@ -377,9 +376,7 @@ fn fix_edited_killers(repo: &Path, commit: &str, hide: &[String], kills: &[Vec<S
             older: false,
         };
     }
-    let diff = Command::new("git")
-        .arg("-C")
-        .arg(repo)
+    let diff = crate::git_util::git_cmd(repo)
         .args(["diff", "--name-only", &format!("{commit}^"), commit])
         .output();
     let Ok(diff) = diff else {
@@ -450,9 +447,7 @@ fn killer_in_file(id: &str, rel: &str, repo: &Path, commit: &str) -> bool {
     if leaf.len() < 4 {
         return false;
     }
-    let shown = Command::new("git")
-        .arg("-C")
-        .arg(repo)
+    let shown = crate::git_util::git_cmd(repo)
         .args(["show", &format!("{commit}:{rel}")])
         .output();
     let Ok(shown) = shown else { return false };

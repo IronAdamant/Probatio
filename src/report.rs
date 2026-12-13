@@ -14,6 +14,7 @@ pub struct Failure {
 pub struct Report {
     pub tests: i64,
     pub fail: i64,
+    pub skipped: i64,
     pub failures: Vec<Failure>,
 }
 
@@ -63,15 +64,19 @@ fn parse_line(line: &str) -> Option<Report> {
         .get("fail")
         .and_then(Value::as_int)
         .unwrap_or(failures.len() as i64);
+    let skipped = value.get("skipped").and_then(Value::as_int).unwrap_or(0);
     Some(Report {
         tests,
         fail,
+        skipped,
         failures,
     })
 }
 
 pub fn judge_baseline(report: &Report) -> Baseline {
-    if report.tests > 0 && !failing(report) {
+    if report.skipped > 0 {
+        Baseline::UnexpectedSkips
+    } else if report.tests > 0 && !failing(report) {
         Baseline::Green
     } else if report.tests > 0 {
         Baseline::Red

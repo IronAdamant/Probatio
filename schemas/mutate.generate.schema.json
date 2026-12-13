@@ -118,7 +118,8 @@
     "operators": {
       "enum": [
         "core",
-        "wide"
+        "wide",
+        "mcdc"
       ]
     },
     "stringLiteralMutants": {

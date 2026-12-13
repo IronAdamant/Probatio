@@ -132,8 +132,55 @@ fn language(file: &str) -> Kind {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OperatorSet {
+    Core,
+    Wide,
+    Mcdc,
+}
+
+impl OperatorSet {
+    pub fn parse(raw: Option<&str>) -> Result<OperatorSet, String> {
+        match raw {
+            None | Some("core") => Ok(OperatorSet::Core),
+            Some("wide") => Ok(OperatorSet::Wide),
+            Some("mcdc") => Ok(OperatorSet::Mcdc),
+            Some(_) => Err("--operators must be core, wide, or mcdc".into()),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OperatorSet::Core => "core",
+            OperatorSet::Wide => "wide",
+            OperatorSet::Mcdc => "mcdc",
+        }
+    }
+}
+
 pub fn mutants_in(file: &str, text: &str) -> Vec<Mutant> {
     scan(file, text, false)
+}
+
+/// Scan with an explicit operator set: `core` (default), `wide` (adds arithmetic, constants,
+/// dropped statements), or `mcdc` (adds MC/DC compound-boolean sub-clause isolation).
+pub fn scan_set(file: &str, text: &str, set: OperatorSet) -> Vec<Mutant> {
+    let mut found = scan(file, text, set == OperatorSet::Wide);
+    if set == OperatorSet::Mcdc {
+        for point in crate::mcdc::mcdc_mutants(file, text) {
+            if !found.iter().any(|item| {
+                item.start == point.start && item.end == point.end && item.op == point.op
+            }) {
+                found.push(point);
+            }
+        }
+    }
+    found
+}
+
+/// MC/DC compound-boolean sub-clause isolation mutants (`#113`).
+pub fn mcdc_mutants(file: &str, text: &str) -> Vec<Mutant> {
+    crate::mcdc::mcdc_mutants(file, text)
 }
 
 /// `wide` adds spaced arithmetic, integer constants, and a dropped statement.
@@ -878,143 +925,9 @@ fn word_edge(text: &str, start: usize, end: usize) -> bool {
 /// The op of a whole-function default.
 pub const BODY_DEFAULT: &str = "body-to-default";
 
-/// Rust: for each `fn` whose body holds a changed line, one mutant that replaces the whole body
-/// with a default return: `{}` when it returns nothing, `{ Ok(Default::default()) }` for a
-/// `Result`, `{ Default::default() }` otherwise. When no test fails with it, the tests that reach
-/// that function cannot fail for it. A return type that cannot have a default (`impl`, `dyn`,
-/// `Self`, `&mut`, `!`) and `main` are left out, so no build is spent on a mutant that never
-/// compiles. Other languages get none.
+/// Polyglot whole-function defaults (`testsCannotFail`): Rust, Python, TS/JS, Go, Java, and C#.
 pub fn body_defaults(file: &str, text: &str, changed: &[u32]) -> Vec<Mutant> {
-    if !is_rust(file) {
-        return Vec::new();
-    }
-    let code = code_mask(file, text);
-    let bytes = text.as_bytes();
-    let is_code = |at: usize| code.get(at).copied().unwrap_or(false);
-    let line_of = |at: usize| text[..at].bytes().filter(|byte| *byte == b'\n').count() as u32 + 1;
-    let mut found = Vec::new();
-    let mut index = 0;
-    while let Some(offset) = text.get(index..).and_then(|rest| rest.find("fn")) {
-        let at = index + offset;
-        index = at + 2;
-        if !is_code(at) || !word_edge(text, at, at + 2) {
-            continue;
-        }
-        let rest = &text[at + 2..];
-        let name_start = at + 2 + (rest.len() - rest.trim_start().len());
-        let name_len = text[name_start..]
-            .bytes()
-            .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
-            .count();
-        if name_len == 0 {
-            continue; // `fn(u8) -> u8`, a function pointer type
-        }
-        let name = &text[name_start..name_start + name_len];
-        // The parameter list, then the first `{` (the body) or `;` (no body) outside brackets.
-        let Some(open) =
-            (name_start + name_len..bytes.len()).find(|at| is_code(*at) && bytes[*at] == b'(')
-        else {
-            continue;
-        };
-        let mut depth = 0i32;
-        let mut close = None;
-        for (at, byte) in bytes.iter().enumerate().skip(open) {
-            if !is_code(at) {
-                continue;
-            }
-            match byte {
-                b'(' => depth += 1,
-                b')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        close = Some(at);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let Some(close) = close else { continue };
-        let mut depth = 0i32;
-        let mut brace = None;
-        for (at, byte) in bytes.iter().enumerate().skip(close + 1) {
-            if !is_code(at) {
-                continue;
-            }
-            match byte {
-                b'(' | b'[' | b'<' => depth += 1,
-                b')' | b']' => depth -= 1,
-                b'>' if at > 0 && bytes[at - 1] != b'-' => depth -= 1,
-                b'{' if depth <= 0 => {
-                    brace = Some(at);
-                    break;
-                }
-                b';' if depth <= 0 => break,
-                _ => {}
-            }
-        }
-        let Some(brace) = brace else { continue };
-        let mut depth = 0i32;
-        let mut end = None;
-        for (at, byte) in bytes.iter().enumerate().skip(brace) {
-            if !is_code(at) {
-                continue;
-            }
-            match byte {
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = Some(at + 1);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let Some(end) = end else { continue };
-        let (first, last) = (line_of(brace), line_of(end - 1));
-        if name == "main" || !changed.iter().any(|line| (first..=last).contains(line)) {
-            continue;
-        }
-        let body = &text[brace..end];
-        if body[1..body.len() - 1].trim().is_empty() {
-            continue;
-        }
-        let signature = &text[close + 1..brace];
-        let returns = signature
-            .split_once("->")
-            .map(|(_, ret)| ret.split(" where").next().unwrap_or("").trim())
-            .unwrap_or("");
-        let refused = ["impl ", "dyn ", "Self", "&mut", "&'a mut"];
-        if returns == "!" || refused.iter().any(|word| returns.contains(word)) {
-            continue;
-        }
-        let replacement = if returns.is_empty() || returns == "()" {
-            "{}".to_string()
-        } else if returns
-            .split('<')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .ends_with("Result")
-        {
-            "{ Ok(Default::default()) }".to_string()
-        } else {
-            "{ Default::default() }".to_string()
-        };
-        push_mutant(
-            &mut found,
-            file,
-            text,
-            brace,
-            end,
-            BODY_DEFAULT,
-            &replacement,
-        );
-        index = brace + 1;
-    }
-    found
+    crate::body_defaults::body_defaults(file, text, changed)
 }
 
 pub fn code_mask(file: &str, text: &str) -> Vec<bool> {
@@ -1436,7 +1349,9 @@ mod tests {
             "{\n    Ok(\"a{\".into())\n}",
             "a brace in a string is not the body's end"
         );
-        assert!(body_defaults("a.py", "def f():\n    return 1\n", &[1, 2]).is_empty());
+        let py = body_defaults("a.py", "def f():\n    return 1\n", &[1, 2]);
+        assert_eq!(py.len(), 1);
+        assert_eq!(py[0].replacement, "    return None");
     }
 
     /// A large Rust workspace (one crate: 5 of 15 mutants did not build). A Rust closure with no arguments

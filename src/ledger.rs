@@ -2,7 +2,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use crate::envelope::Envelope;
 use crate::json::{self, Value};
@@ -511,11 +510,8 @@ fn entry_patch(
 }
 
 fn apply_check(repo: &Path, diff: &str) -> bool {
-    let mut child = Command::new("git");
-    child
-        .arg("-C")
-        .arg(repo)
-        .args(["apply", "--check", "--whitespace=nowarn", "-"]);
+    let mut child = crate::git_util::git_cmd(repo);
+    child.args(["apply", "--check", "--whitespace=nowarn", "-"]);
     child.stdin(std::process::Stdio::piped());
     let Ok(mut child) = child.spawn() else {
         return false;
@@ -528,17 +524,7 @@ fn apply_check(repo: &Path, diff: &str) -> bool {
 }
 
 fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .output()
-        .map_err(|error| error.to_string())?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-    } else {
-        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
-    }
+    crate::git_util::git_output(repo, args)
 }
 
 fn git_root(path: &Path) -> Option<PathBuf> {

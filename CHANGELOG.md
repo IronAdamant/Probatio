@@ -6,6 +6,21 @@ Versions on npm, newest first. `0.4.0` was the crate version in git and was not 
 
 The version in git moved `0.1.0` at `922a301`, back to `0.0.5` at `c786540`, then `0.1.0` again at `4e0bd47`. npm never published the in-between `0.1.0` at `922a301`.
 
+## 0.13.0 (2026-12-14)
+
+Section 2 evolution: baseline denominator honesty across runners, commit/tree provenance in `run.json`, uniform 5-state `tool_ledger`, universal `--no-optional-locks` on git subprocesses, structured 3-way survivor triage, polyglot `body-to-default`, MC/DC sub-clause isolation operators, and optional pre-mutation diff suppression guard. `schemaVersion` stays 2.
+
+Added:
+
+- Multi-runner baseline zero-test and skip honesty (`decide::judge_baseline`): fails closed on 0 executed tests or unexpected skips/ignores across Cargo/libtest (`running 0 tests`, `ignored`), Go (`[no test files]`, `testing: warning: no tests to run`, `--- SKIP:`), pytest (`no tests ran`, `collected 0 items`, `skipped`), Jest/Vitest (`No tests found`, `0 total`, `skipped`), and TAP.
+- `run/run.json` commit/tree provenance (`git_commit`, `git_tree`, `timestamp`): computed via private temporary `GIT_INDEX_FILE` + `--no-optional-locks` so uncommitted worktrees record their exact tested tree without modifying `.git/index`.
+- Uniform 5-state `tool_ledger` (`PASS | FAIL | NOT_INSTALLED | UNSUPPORTED_ENV | NOT_RUN`) in `run/run.json` and `mutate_run`/`mutate_diff` envelopes covering baseline runners and coverage collectors (`cargo-llvm-cov`, `coverage.py`, `unittest-trace`, `jacoco`, `node:test`, `go-cover`).
+- Universal `--no-optional-locks` + `GIT_OPTIONAL_LOCKS=0` across all production `git` spawns (`git_util::git_cmd`).
+- Structured 3-way survivor triage on `findings add` (`missing_test` | `redundant_code` | `proven_equivalent`) requiring a substantive `--invariant` / `--domain-proof` rationale whenever marking equivalence, while retaining backwards compatibility for legacy finding files.
+- Polyglot whole-function `body-to-default` (`testsCannotFail`) ported from Rust to Python, TypeScript/JavaScript, Go, Java, and C#.
+- MC/DC compound-boolean sub-clause isolation operators (`--operators mcdc`, `mcdc-clause-true` / `mcdc-clause-false`) for R2 auth/lock guards.
+- Optional pre-mutation diff suppression guard (`--check-suppressions` / MCP `check_suppressions: true`) flagging newly added `#[ignore]` / `.skip()` / `@pytest.mark.skip` / `t.Skip` directives and net-deleted assertions in touched test files before mutating.
+
 ## 0.12.0 (2026-12-11)
 
 From a field report of 2026-12-11 by the lead of a multi-agent session: seeded faults were the most valuable review technique of the session, and every lane reviewer built its own seeded binary by hand, because Probatio read the main checkout and was not on the reviewers' allowed list. A lane reviewer now gives a worktree and a target folder, the seeds run over the lane's diff, and the answer starts with the table of which survived. `schemaVersion` stays 2: fields and arguments were added, none renamed or removed.

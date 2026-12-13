@@ -2,7 +2,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 use crate::envelope::Envelope;
@@ -171,17 +170,7 @@ pub fn pin_commit(package: &Path, repo: Option<&str>, commit: Option<&str>) -> R
 }
 
 fn git_show(repo: &Path, spec: &str) -> Result<String, String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["show", spec])
-        .output()
-        .map_err(|error| error.to_string())?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-    } else {
-        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
-    }
+    crate::git_util::git_output(repo, &["show", spec])
 }
 
 pub fn record(
@@ -416,7 +405,8 @@ pub fn compare(request: &Compare) -> Envelope {
             "Fix the command and run it again.",
         );
     }
-    let wide = operators == "wide";
+    let op_set = crate::operators::OperatorSet::parse(Some(operators))
+        .unwrap_or(crate::operators::OperatorSet::Core);
     let mut points = Vec::new();
     for module in modules {
         let text = if let Some(commit) = commit {
@@ -443,7 +433,7 @@ pub fn compare(request: &Compare) -> Envelope {
             };
             text
         };
-        points.extend(crate::operators::scan(module, &text, wide));
+        points.extend(crate::operators::scan_set(module, &text, op_set));
     }
     if points.is_empty() {
         return Envelope::new(

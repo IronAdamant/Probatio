@@ -9,9 +9,11 @@ use std::time::{Duration, Instant};
 use crate::args::Flags;
 use crate::decide::{self, Baseline, Counts, Selection, Verdict};
 use crate::envelope::Envelope;
+use crate::git_util::{self, Provenance};
 use crate::json::{self, Value};
 use crate::process::{self, TimedRun};
 use crate::report;
+use crate::tool_ledger::{self, LedgerEntry, ToolStatus};
 use crate::worktree;
 
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
@@ -115,6 +117,10 @@ struct BaselineRun {
     tail: String,
     /// How long the baseline waited on another cargo's build lock, and who may hold it.
     lock_note: Option<String>,
+    /// Concise single-line denominator evidence for Contract 1 `tool_ledger`.
+    evidence: Option<String>,
+    /// Cached `tool_ledger` entries persisted in `baseline.json` for resumed runs.
+    ledger: Vec<LedgerEntry>,
 }
 
 /// "Waited 95 s for a cargo build lock (not counted against the clock): ..." naming the holder
@@ -512,6 +518,19 @@ pub fn run(flags: &Flags) -> Envelope {
             &unset_here,
         )
     };
+    let mut tool_ledger: Vec<LedgerEntry> = Vec::new();
+    let baseline_entry = baseline_ledger_entry(&suite, &baseline);
+    tool_ledger.push(baseline_entry);
+    let mut coverage_entry: Option<LedgerEntry> = None;
+    if baseline.kind == Baseline::Green && caller_line_map.is_some() {
+        if let Some(name) = coverage_tool_name(&suite, python.as_ref()) {
+            coverage_entry = Some(LedgerEntry::new(
+                name,
+                ToolStatus::NotRun,
+                "skipped; caller provided --line-map",
+            ));
+        }
+    }
     if baseline.kind == Baseline::Green && caller_line_map.is_none() {
         if python.is_some() {
             if baseline.line_map.as_deref() == Some("lines.json") {
@@ -519,6 +538,7 @@ pub fn run(flags: &Flags) -> Envelope {
                 if path.to_str().is_some_and(usable_line_map) {
                     map = load_map_file(&path);
                     has_line_map = true;
+                    coverage_entry = Some(python_coverage_pass_entry(python.as_ref()));
                 }
             } else if baseline.line_map.is_none() {
                 match adopt_coverage(&out) {
@@ -526,47 +546,57 @@ pub fn run(flags: &Flags) -> Envelope {
                         baseline.line_map = Some("lines.json".into());
                         map = adopted;
                         has_line_map = true;
+                        coverage_entry = Some(python_coverage_pass_entry(python.as_ref()));
                     }
                     None => baseline.line_map = Some(String::new()),
                 }
             }
             if baseline.line_map.as_deref() == Some("") {
-                coverage_note = Some(match python.as_ref().map(|parsed| parsed.kind) {
-                    Some(PythonKind::Unittest) => "The unittest reporter did not write a line map (tracing failed or no package line ran).".into(),
-                    _ => "coverage.py did not write a map.".into(),
-                });
+                let (note, entry) =
+                    python_coverage_missing(python.as_ref(), &python_program, &out, &run_dir);
+                coverage_note = Some(note);
+                coverage_entry = Some(entry);
             }
         } else if baseline.line_map.as_deref() == Some("lines.json") {
             let path = out.join("lines.json");
             if path.to_str().is_some_and(usable_line_map) {
                 map = load_map_file(&path);
                 has_line_map = true;
+                coverage_entry = cached_coverage_entry(&baseline, &suite, true);
             }
         } else if baseline.line_map.as_deref() == Some("") {
             coverage_note = empty_coverage_note(&suite);
+            coverage_entry = cached_coverage_entry(&baseline, &suite, false);
         } else if baseline.line_map.is_none()
             && usable_line_map(&out.join("lines.json").display().to_string())
         {
             map = load_map_file(&out.join("lines.json"));
             baseline.line_map = Some("lines.json".into());
             has_line_map = true;
+            coverage_entry = cached_coverage_entry(&baseline, &suite, true);
         } else if baseline.line_map.is_none() {
             // In your package a coverage tool runs as before, with no extra environment.
             let tool_env: &[(String, String)] = if ready.is_some() { &run_env } else { &[] };
             match collect_language(&run_dir, &out, &suite, baseline_clock, tool_env) {
                 Collect::Skip => {}
-                Collect::Ready(adopted) => {
+                Collect::Ready(adopted, entry) => {
                     baseline.line_map = Some("lines.json".into());
                     map = adopted;
                     has_line_map = true;
+                    coverage_entry = Some(entry);
                 }
-                Collect::Empty(note) => {
+                Collect::Empty(note, entry) => {
                     baseline.line_map = Some(String::new());
                     coverage_note = Some(note);
+                    coverage_entry = Some(entry);
                 }
             }
         }
     }
+    if let Some(entry) = coverage_entry {
+        tool_ledger.push(entry);
+    }
+    baseline.ledger = tool_ledger.clone();
     let caller_is_auto = caller_line_map
         .as_ref()
         .is_some_and(|path| path == &out.join("lines.json"));
@@ -627,7 +657,8 @@ pub fn run(flags: &Flags) -> Envelope {
             summary.push_str(lock);
         }
         return attach_suite(Envelope::new(false, command, summary, next), &suite)
-            .with_extra("clock", clock.value());
+            .with_extra("clock", clock.value())
+            .with_extra("tool_ledger", tool_ledger::to_json_array(&tool_ledger));
     }
 
     let pending: Vec<&LoadedMutant> = mutants
@@ -998,8 +1029,17 @@ pub fn run(flags: &Flags) -> Envelope {
         });
         started_this_call += 1;
     }
+    let provenance = if git {
+        git_util::compute_provenance(&repo, pinned.as_deref())
+    } else {
+        Provenance {
+            git_commit: None,
+            git_tree: None,
+            timestamp: git_util::unix_timestamp(),
+        }
+    };
     // Written before the first mutant, so a second agent's tally can count what is still waiting.
-    let _ = write_run_json(&out, flags, &suite, false);
+    let _ = write_run_json(&out, flags, &suite, &provenance, &tool_ledger);
     let place = Place {
         timeout: score_timeout,
         deadline,
@@ -1144,8 +1184,8 @@ pub fn run(flags: &Flags) -> Envelope {
         ]);
     }
     let _ = write_history_file(&out, options.agent.as_deref());
-    let _ = write_run_json(&out, flags, &suite, counts.survived > 0);
-    envelope
+    let _ = write_run_json(&out, flags, &suite, &provenance, &tool_ledger);
+    envelope.with_extra("tool_ledger", tool_ledger::to_json_array(&tool_ledger))
 }
 
 /// Most mutants errored before a test could judge them: the mutant tree did not build or start.
@@ -1187,9 +1227,15 @@ fn broken_tree(counts: &Counts, jobs: &[ScoreJob]) -> Envelope {
     )
 }
 
-fn write_run_json(out: &Path, flags: &Flags, suite: &str, _survived: bool) -> Result<(), String> {
+fn write_run_json(
+    out: &Path,
+    flags: &Flags,
+    suite: &str,
+    provenance: &Provenance,
+    tool_ledger: &[LedgerEntry],
+) -> Result<(), String> {
     let patches = flags.texts("patches");
-    let value = Value::object(vec![
+    let mut entries = vec![
         (
             "package",
             Value::String(flags.get("package").unwrap_or("").into()),
@@ -1205,7 +1251,16 @@ fn write_run_json(out: &Path, flags: &Flags, suite: &str, _survived: bool) -> Re
             "workers",
             Value::Int(flags.int("workers", 1).unwrap_or(1) as i64),
         ),
-    ]);
+    ];
+    if let Some(commit) = &provenance.git_commit {
+        entries.push(("git_commit", Value::String(commit.clone())));
+    }
+    if let Some(tree) = &provenance.git_tree {
+        entries.push(("git_tree", Value::String(tree.clone())));
+    }
+    entries.push(("timestamp", Value::Int(provenance.timestamp as i64)));
+    entries.push(("tool_ledger", tool_ledger::to_json_array(tool_ledger)));
+    let value = Value::object(entries);
     fs::write(out.join("run.json"), json::stringify(&value)).map_err(|error| error.to_string())
 }
 
@@ -1646,6 +1701,8 @@ fn prepared_baseline(
 }
 
 fn baseline_from(timed: &TimedRun) -> BaselineRun {
+    let stats = decide::parse_baseline_stats(&timed.stdout, &timed.stderr);
+    let evidence = stats.evidence_summary();
     BaselineRun {
         kind: decide::judge_baseline(
             timed.spawned,
@@ -1659,11 +1716,17 @@ fn baseline_from(timed: &TimedRun) -> BaselineRun {
         template: None,
         line_map: None,
         lock_note: lock_note(timed.lock_wait),
-        tail: if decide::ran_no_tests(&timed.stdout) {
+        tail: if stats.ran_no_tests && stats.runner == Some("tap") {
             "# tests 0".into()
+        } else if stats.ran_no_tests || stats.skipped.unwrap_or(0) > 0 {
+            evidence
+                .clone()
+                .unwrap_or_else(|| output_tail(&timed.stdout, &timed.stderr))
         } else {
             output_tail(&timed.stdout, &timed.stderr)
         },
+        evidence,
+        ledger: Vec::new(),
     }
 }
 
@@ -1717,6 +1780,7 @@ fn write_baseline(out: &Path, baseline: &BaselineRun) -> Result<(), String> {
         Baseline::Green => "green",
         Baseline::Red => "red",
         Baseline::NoReport => "no-report",
+        Baseline::UnexpectedSkips => "unexpected-skips",
         Baseline::TimedOut => "timed-out",
         Baseline::MissingTool => "missing-tool",
     };
@@ -1733,6 +1797,12 @@ fn write_baseline(out: &Path, baseline: &BaselineRun) -> Result<(), String> {
     if let Some(line_map) = &baseline.line_map {
         entries.push(("lineMap", Value::String(line_map.clone())));
     }
+    if let Some(evidence) = &baseline.evidence {
+        entries.push(("evidence", Value::String(evidence.clone())));
+    }
+    if !baseline.ledger.is_empty() {
+        entries.push(("tool_ledger", tool_ledger::to_json_array(&baseline.ledger)));
+    }
     let value = Value::object(entries);
     fs::write(out.join("baseline.json"), json::stringify(&value)).map_err(|error| error.to_string())
 }
@@ -1745,6 +1815,7 @@ fn read_baseline(path: &Path) -> Option<BaselineRun> {
         "green" => Baseline::Green,
         "red" => Baseline::Red,
         "no-report" => Baseline::NoReport,
+        "unexpected-skips" => Baseline::UnexpectedSkips,
         "timed-out" => Baseline::TimedOut,
         "missing-tool" => Baseline::MissingTool,
         _ => return None,
@@ -1761,6 +1832,14 @@ fn read_baseline(path: &Path) -> Option<BaselineRun> {
         Some(Value::String(text)) => Some(text.clone()),
         _ => None,
     };
+    let evidence = value
+        .get("evidence")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let ledger = value
+        .get("tool_ledger")
+        .map(tool_ledger::from_json_array)
+        .unwrap_or_default();
     Some(BaselineRun {
         kind,
         duration_ms,
@@ -1768,6 +1847,8 @@ fn read_baseline(path: &Path) -> Option<BaselineRun> {
         line_map,
         tail: String::new(),
         lock_note: None,
+        evidence,
+        ledger,
     })
 }
 
@@ -2381,11 +2462,8 @@ pub(crate) fn score_patch(call: &PatchCall) -> Result<PatchScore, String> {
     apply.extend(patch_options(call.reverse, &prefix, loose));
     apply.push(call.patch.display().to_string());
     let words: Vec<&str> = apply.iter().map(String::as_str).collect();
-    let applied = std::process::Command::new("git")
-        .arg("-C")
-        .arg(&slot.tree)
+    let applied = git_util::git_cmd(&slot.tree)
         .args(&words)
-        .stdin(std::process::Stdio::null())
         .output()
         .map_err(|error| format!("git did not start: {error}"))?;
     if !applied.status.success() {
@@ -2583,11 +2661,8 @@ fn patch_files(
     let mut args = vec!["apply".to_string(), "--check".into(), "--numstat".into()];
     args.extend(patch_options(reverse, prefix, loose));
     args.push(patch.display().to_string());
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(source)
+    let output = git_util::git_cmd(source)
         .args(&args)
-        .stdin(std::process::Stdio::null())
         .output()
         .map_err(|error| format!("git did not start: {error}"))?;
     if !output.status.success() {
@@ -3603,8 +3678,8 @@ struct PythonLaunch {
 
 enum Collect {
     Skip,
-    Ready(decide::TestMap),
-    Empty(String),
+    Ready(decide::TestMap, LedgerEntry),
+    Empty(String, LedgerEntry),
 }
 
 #[cfg(test)]
@@ -3813,13 +3888,25 @@ fn python_baseline(
         kind: parsed.kind,
     };
     let timed = launch_python(package, package, &launch, None, coverage, suite);
+    let kind = judge_python_baseline(&timed);
+    let evidence = report::parse(&timed.stdout)
+        .map(|rep| {
+            let passed = rep.tests.saturating_sub(rep.fail);
+            format!(
+                "{passed} passed, {} failed, {} skipped",
+                rep.fail, rep.skipped
+            )
+        })
+        .or_else(|| decide::parse_baseline_stats(&timed.stdout, &timed.stderr).evidence_summary());
     Ok(BaselineRun {
-        kind: judge_python_baseline(&timed),
+        kind,
         duration_ms: Some(duration_ms(timed.duration)),
         template: Some(template.to_string()),
         line_map: None,
         tail: output_tail(&timed.stdout, &timed.stderr),
         lock_note: None,
+        evidence,
+        ledger: Vec::new(),
     })
 }
 
@@ -3837,7 +3924,16 @@ fn judge_python_baseline(timed: &TimedRun) -> Baseline {
         return Baseline::MissingTool;
     }
     match report::parse(&timed.stdout) {
-        Some(report) => report::judge_baseline(&report),
+        Some(report) => {
+            let judged = report::judge_baseline(&report);
+            if judged == Baseline::Green
+                && decide::has_unexpected_skips(&timed.stdout, &timed.stderr)
+            {
+                Baseline::UnexpectedSkips
+            } else {
+                judged
+            }
+        }
         None => Baseline::NoReport,
     }
 }
@@ -4189,12 +4285,189 @@ fn collect_language(
 
 /// A coverage tool's command, in `dir`, with the suite's environment (in a mutant tree that
 /// includes its own `CARGO_TARGET_DIR`).
-fn run_tool(script: &str, dir: &Path, timeout: Duration, env: &[(String, String)]) {
+fn run_tool(script: &str, dir: &Path, timeout: Duration, env: &[(String, String)]) -> TimedRun {
     let pairs: Vec<(&str, &str)> = env
         .iter()
         .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect();
-    let _ = process::run_shell_prepared(script, Some(dir), Some(dir), timeout, &pairs, &[]);
+    process::run_shell_prepared(script, Some(dir), Some(dir), timeout, &pairs, &[])
+}
+
+fn baseline_ledger_entry(suite: &str, baseline: &BaselineRun) -> LedgerEntry {
+    match baseline.kind {
+        Baseline::Green => LedgerEntry::new(
+            suite,
+            ToolStatus::Pass,
+            baseline.evidence.as_deref().unwrap_or("baseline exited 0"),
+        ),
+        Baseline::Red => {
+            let reason = if baseline.tail.is_empty() {
+                "baseline exited non-zero".to_string()
+            } else {
+                format!("baseline failed: {}", baseline.tail)
+            };
+            LedgerEntry::new(suite, ToolStatus::Fail, reason)
+        }
+        Baseline::NoReport => LedgerEntry::new(
+            suite,
+            ToolStatus::Fail,
+            baseline
+                .evidence
+                .as_deref()
+                .unwrap_or("baseline returned 0 executed tests or no report"),
+        ),
+        Baseline::UnexpectedSkips => LedgerEntry::new(
+            suite,
+            ToolStatus::Fail,
+            baseline
+                .evidence
+                .as_deref()
+                .unwrap_or("baseline had unexpected skipped or ignored tests"),
+        ),
+        Baseline::TimedOut => LedgerEntry::new(suite, ToolStatus::Fail, "baseline timed out"),
+        Baseline::MissingTool => {
+            let reason = if baseline.tail.is_empty() {
+                "suite runner not found on PATH".to_string()
+            } else {
+                format!("suite runner missing: {}", baseline.tail)
+            };
+            LedgerEntry::new(suite, ToolStatus::NotInstalled, reason)
+        }
+    }
+}
+
+fn coverage_tool_name(suite: &str, python: Option<&ParsedPython>) -> Option<&'static str> {
+    if let Some(parsed) = python {
+        return Some(match parsed.kind {
+            PythonKind::Pytest => "coverage.py",
+            PythonKind::Unittest => "unittest-trace",
+        });
+    }
+    if is_rust_coverage(suite) {
+        Some("cargo-llvm-cov")
+    } else if is_java_coverage(suite) {
+        Some("jacoco")
+    } else if is_node_coverage(suite) {
+        Some("node:test")
+    } else if is_go_coverage(suite) {
+        Some("go-cover")
+    } else {
+        None
+    }
+}
+
+fn python_coverage_pass_entry(python: Option<&ParsedPython>) -> LedgerEntry {
+    match python.map(|parsed| parsed.kind) {
+        Some(PythonKind::Unittest) => LedgerEntry::new(
+            "unittest-trace",
+            ToolStatus::Pass,
+            "wrote per-test line map via stdlib tracing",
+        ),
+        _ => LedgerEntry::new("coverage.py", ToolStatus::Pass, "wrote per-test line map"),
+    }
+}
+
+fn python_coverage_missing(
+    python: Option<&ParsedPython>,
+    program: &str,
+    out: &Path,
+    run_dir: &Path,
+) -> (String, LedgerEntry) {
+    if matches!(python.map(|p| p.kind), Some(PythonKind::Unittest)) {
+        let note = "The unittest reporter did not write a line map (tracing failed or no package line ran).".to_string();
+        let entry = LedgerEntry::new("unittest-trace", ToolStatus::Fail, &note);
+        return (note, entry);
+    }
+    let note = "coverage.py did not write a map.".to_string();
+    let data_file = out.join("coverage-raw.json.data");
+    if data_file.is_file() {
+        return (
+            note,
+            LedgerEntry::new(
+                "coverage.py",
+                ToolStatus::Fail,
+                "coverage.py ran but recorded no covered package lines",
+            ),
+        );
+    }
+    let probe = process::run_argv(
+        program,
+        &["-c".into(), "import coverage".into()],
+        Some(run_dir),
+        Some(run_dir),
+        Duration::from_secs(5),
+        &[],
+    );
+    if !probe.spawned {
+        return (
+            note,
+            LedgerEntry::new(
+                "coverage.py",
+                ToolStatus::NotInstalled,
+                "python interpreter not found on PATH; running without line-coverage filter",
+            ),
+        );
+    }
+    if probe.status != Some(0) {
+        let detail = output_tail(&probe.stdout, &probe.stderr);
+        let lower = detail.to_ascii_lowercase();
+        if lower.contains("no module named") || lower.contains("modulenotfounderror") {
+            return (
+                note,
+                LedgerEntry::new(
+                    "coverage.py",
+                    ToolStatus::NotInstalled,
+                    "coverage module not installed; running without line-coverage filter",
+                ),
+            );
+        }
+        return (
+            note,
+            LedgerEntry::new(
+                "coverage.py",
+                ToolStatus::UnsupportedEnv,
+                if detail.is_empty() {
+                    "probe failed: import coverage exited non-zero".to_string()
+                } else {
+                    format!("probe failed: {detail}")
+                },
+            ),
+        );
+    }
+    (
+        note,
+        LedgerEntry::new(
+            "coverage.py",
+            ToolStatus::Fail,
+            "coverage.py is installed but did not write a coverage map",
+        ),
+    )
+}
+
+fn cached_coverage_entry(baseline: &BaselineRun, suite: &str, ready: bool) -> Option<LedgerEntry> {
+    let name = coverage_tool_name(suite, None)?;
+    if let Some(found) = baseline.ledger.iter().find(|item| item.tool == name) {
+        return Some(found.clone());
+    }
+    if ready {
+        return Some(LedgerEntry::new(
+            name,
+            ToolStatus::Pass,
+            "reused line map from cached baseline",
+        ));
+    }
+    if name == "cargo-llvm-cov" && !tool_on_path("cargo-llvm-cov") {
+        return Some(LedgerEntry::new(
+            name,
+            ToolStatus::NotInstalled,
+            "not found on PATH; running without line-coverage filter",
+        ));
+    }
+    Some(LedgerEntry::new(
+        name,
+        ToolStatus::Fail,
+        empty_coverage_note(suite).unwrap_or_else(|| "coverage collector wrote no map".into()),
+    ))
 }
 
 fn empty_coverage_note(suite: &str) -> Option<String> {
@@ -4216,16 +4489,45 @@ fn empty_coverage_note(suite: &str) -> Option<String> {
 }
 
 fn collect_go(package: &Path, out: &Path, timeout: Duration, env: &[(String, String)]) -> Collect {
+    if !tool_on_path("go") {
+        let note = "go is not on PATH.".to_string();
+        return Collect::Empty(
+            note,
+            LedgerEntry::new(
+                "go-cover",
+                ToolStatus::NotInstalled,
+                "go not found on PATH; running without line-coverage filter",
+            ),
+        );
+    }
     let dest = out.join("coverage-raw.out");
     let script = format!("go test -coverprofile={} ./...", shell_quote(&dest));
-    run_tool(&script, package, timeout, env);
+    let timed = run_tool(&script, package, timeout, env);
     match fs::read_to_string(&dest)
         .ok()
         .and_then(|text| crate::coverage::normalize(&text))
         .and_then(|json| store_lines(out, &json))
     {
-        Some(map) => Collect::Ready(map),
-        None => Collect::Empty("go did not write a coverage map.".into()),
+        Some(map) => Collect::Ready(
+            map,
+            LedgerEntry::new(
+                "go-cover",
+                ToolStatus::Pass,
+                "wrote go test -coverprofile line map",
+            ),
+        ),
+        None => {
+            let tail = output_tail(&timed.stdout, &timed.stderr);
+            let evidence = if tail.is_empty() {
+                "go test -coverprofile did not write a coverage map".to_string()
+            } else {
+                format!("go test -coverprofile wrote no map: {tail}")
+            };
+            Collect::Empty(
+                "go did not write a coverage map.".into(),
+                LedgerEntry::new("go-cover", ToolStatus::Fail, evidence),
+            )
+        }
     }
 }
 
@@ -4235,6 +4537,16 @@ fn collect_node(
     timeout: Duration,
     env: &[(String, String)],
 ) -> Collect {
+    if !tool_on_path("node") {
+        return Collect::Empty(
+            "node did not write a coverage map.".into(),
+            LedgerEntry::new(
+                "node:test",
+                ToolStatus::NotInstalled,
+                "node not found on PATH; running without line-coverage filter",
+            ),
+        );
+    }
     let dir = out.join("v8-coverage");
     let _ = fs::create_dir_all(&dir);
     let lcov = out.join("coverage-raw.lcov");
@@ -4243,35 +4555,90 @@ fn collect_node(
         shell_quote(&dir),
         shell_quote(&lcov)
     );
-    run_tool(&script, package, timeout, env);
+    let timed = run_tool(&script, package, timeout, env);
     if let Some(map) = fs::read_to_string(&lcov)
         .ok()
         .and_then(|text| crate::coverage::lcov_lines(&text))
         .and_then(|json| store_lines(out, &json))
     {
-        return Collect::Ready(map);
+        return Collect::Ready(
+            map,
+            LedgerEntry::new("node:test", ToolStatus::Pass, "wrote lcov line map"),
+        );
     }
     if let Some(map) =
         crate::coverage::v8_lines(&dir, package).and_then(|json| store_lines(out, &json))
     {
-        return Collect::Ready(map);
+        return Collect::Ready(
+            map,
+            LedgerEntry::new("node:test", ToolStatus::Pass, "wrote v8 coverage line map"),
+        );
     }
-    Collect::Empty("node did not write a coverage map.".into())
+    let tail = output_tail(&timed.stdout, &timed.stderr);
+    let lower = tail.to_ascii_lowercase();
+    let (status, evidence) = if lower.contains("bad option")
+        || lower.contains("unknown option")
+        || lower.contains("unsupported")
+    {
+        (ToolStatus::UnsupportedEnv, format!("probe failed: {tail}"))
+    } else if tail.is_empty() {
+        (
+            ToolStatus::Fail,
+            "node --test did not write a coverage map".to_string(),
+        )
+    } else {
+        (
+            ToolStatus::Fail,
+            format!("node --test wrote no coverage map: {tail}"),
+        )
+    };
+    Collect::Empty(
+        "node did not write a coverage map.".into(),
+        LedgerEntry::new("node:test", status, evidence),
+    )
 }
 
 fn collect_java(package: &Path, out: &Path) -> Collect {
     let note = "The suite did not write a coverage report.".to_string();
     let pom = fs::read_to_string(package.join("pom.xml")).unwrap_or_default();
     if !pom.to_ascii_lowercase().contains("jacoco") {
-        return Collect::Empty(note);
+        return Collect::Empty(
+            note,
+            LedgerEntry::new(
+                "jacoco",
+                ToolStatus::NotInstalled,
+                "jacoco plugin not configured in pom.xml; running without line-coverage filter",
+            ),
+        );
     }
     let xml = match fs::read_to_string(package.join("target/site/jacoco/jacoco.xml")) {
         Ok(text) if !text.trim().is_empty() => text,
-        _ => return Collect::Empty(note),
+        _ => return Collect::Empty(
+            note,
+            LedgerEntry::new(
+                "jacoco",
+                ToolStatus::Fail,
+                "jacoco configured in pom.xml but target/site/jacoco/jacoco.xml missing or empty",
+            ),
+        ),
     };
     match crate::coverage::jacoco_lines(&xml, package).and_then(|json| store_lines(out, &json)) {
-        Some(map) => Collect::Ready(map),
-        None => Collect::Empty(note),
+        Some(map) => Collect::Ready(
+            map,
+            LedgerEntry::new(
+                "jacoco",
+                ToolStatus::Pass,
+                "parsed target/site/jacoco/jacoco.xml line map",
+            ),
+        ),
+        None => Collect::Empty(
+            note,
+            LedgerEntry::new(
+                "jacoco",
+                ToolStatus::Fail,
+                "jacoco.xml contained no parseable line coverage",
+            ),
+        ),
     }
 }
 
@@ -4282,18 +4649,51 @@ fn collect_rust(
     env: &[(String, String)],
 ) -> Collect {
     if !tool_on_path("cargo-llvm-cov") {
-        return Collect::Empty("cargo llvm-cov is not on PATH.".into());
+        return Collect::Empty(
+            "cargo llvm-cov is not on PATH.".into(),
+            LedgerEntry::new(
+                "cargo-llvm-cov",
+                ToolStatus::NotInstalled,
+                "not found on PATH; running without line-coverage filter",
+            ),
+        );
     }
     let lcov = out.join("coverage-raw.lcov");
     let script = format!("cargo llvm-cov --lcov --output-path {}", shell_quote(&lcov));
-    run_tool(&script, package, timeout, env);
+    let timed = run_tool(&script, package, timeout, env);
     match fs::read_to_string(&lcov)
         .ok()
         .and_then(|text| crate::coverage::lcov_lines(&text))
         .and_then(|json| store_lines(out, &json))
     {
-        Some(map) => Collect::Ready(map),
-        None => Collect::Empty("cargo llvm-cov did not write a coverage map.".into()),
+        Some(map) => Collect::Ready(
+            map,
+            LedgerEntry::new("cargo-llvm-cov", ToolStatus::Pass, "wrote lcov line map"),
+        ),
+        None => {
+            let tail = output_tail(&timed.stdout, &timed.stderr);
+            let lower = tail.to_ascii_lowercase();
+            let (status, evidence) = if lower.contains("llvm-tools")
+                || lower.contains("unsupported")
+                || lower.contains("component")
+            {
+                (ToolStatus::UnsupportedEnv, format!("probe failed: {tail}"))
+            } else if tail.is_empty() {
+                (
+                    ToolStatus::Fail,
+                    "cargo llvm-cov did not write a coverage map".to_string(),
+                )
+            } else {
+                (
+                    ToolStatus::Fail,
+                    format!("cargo llvm-cov wrote no map: {tail}"),
+                )
+            };
+            Collect::Empty(
+                "cargo llvm-cov did not write a coverage map.".into(),
+                LedgerEntry::new("cargo-llvm-cov", status, evidence),
+            )
+        }
     }
 }
 
@@ -6339,7 +6739,7 @@ mod tests {
         fs::create_dir_all(&out).unwrap();
         let collected = collect_java(&package, &out);
         assert!(
-            matches!(collected, Collect::Empty(note) if note.contains("did not write a coverage report"))
+            matches!(collected, Collect::Empty(note, entry) if note.contains("did not write a coverage report") && entry.tool == "jacoco" && entry.status == ToolStatus::NotInstalled)
         );
         assert!(!out.join("lines.json").exists());
         let _ = fs::remove_dir_all(&package);
@@ -6372,7 +6772,9 @@ mod tests {
         let out = package.join("out");
         fs::create_dir_all(&out).unwrap();
         let collected = collect_rust(&package, &out, Duration::from_secs(1), &[]);
-        assert!(matches!(collected, Collect::Empty(note) if note.contains("not on PATH")));
+        assert!(
+            matches!(collected, Collect::Empty(note, entry) if note.contains("not on PATH") && entry.tool == "cargo-llvm-cov" && entry.status == ToolStatus::NotInstalled)
+        );
         assert!(!out.join("lines.json").exists());
         let _ = fs::remove_dir_all(&package);
     }

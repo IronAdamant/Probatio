@@ -210,7 +210,7 @@ fn a_slow_diff_answers_with_a_job_and_status_returns_the_summary_after_it_ends()
     assert_eq!(text(&done, "status"), "completed", "{done:?}");
     assert_eq!(text(&done, "command"), "mutate.diff");
     assert!(
-        text(&done, "summary").starts_with("1 changed line in 1 file since HEAD: 1 mutant."),
+        text(&done, "summary").starts_with("1 changed line in 1 file since HEAD: 2 mutants."),
         "{done:?}"
     );
     assert_eq!(
@@ -219,7 +219,7 @@ fn a_slow_diff_answers_with_a_job_and_status_returns_the_summary_after_it_ends()
             .unwrap_or_default()
             .matches("\"line\":2")
             .count(),
-        1,
+        2,
         "{done:?}"
     );
     let again = server.call(

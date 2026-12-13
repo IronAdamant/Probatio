@@ -74,7 +74,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "mutate_diff",
         group: CORE,
-        description: "Would a test fail if a changed line were wrong? Seeds faults only in lines changed since `since` (a lane's diff: since main...HEAD, in its worktree), whole-function defaults first (tests that cannot fail), runs the tests per fault in a separate tree, returns survivors: file:line and what no test noticed. Test code and examples skipped. estimate: true gives count, time and builds first; maxMinutes is a budget, most suspicious first; continue: true goes on. Lane review: worktree_root, targetDir. Package not edited. Answers when the run ends, table first. Writes: out, mutant trees in Probatio's cache; with neither worktree_root nor targetDir the baseline runs in the package, writing its target/ as cargo test would.",
+        description: "Would a test fail if a changed line were wrong? Seeds faults only in lines changed since `since` (a lane's diff: since main...HEAD, in its worktree), whole-function defaults first (tests that cannot fail), runs the tests per fault in a separate tree, returns survivors: file:line and what no test noticed. Skips tests and examples. estimate: true gives count/time/builds; maxMinutes budgets; continue: true resumes. Lane review: worktree_root, targetDir. Package not edited; table first.",
         props: &[
             Prop { key: "package", kind: Kind::Str, help: "Project directory you edited, in a git checkout; a workspace member is fine. Default: the git root of the working directory." },
             Prop { key: "since", kind: Kind::Str, help: "HEAD (default): uncommitted edits. main: this branch's changes, from its merge-base. Or A..HEAD, A...HEAD." },
@@ -95,6 +95,8 @@ const TOOLS: &[ToolSpec] = &[
             Prop { key: "out", kind: Kind::Str, help: "Output directory. Default <project root>/.probatio/diff/<package path>." },
             Prop { key: "worktree_root", kind: Kind::Str, help: WORKTREE_HELP },
             Prop { key: "targetDir", kind: Kind::Str, help: TARGET_DIR_HELP },
+            Prop { key: "operators", kind: Kind::Str, help: "core, wide, or mcdc." },
+            Prop { key: "check_suppressions", kind: Kind::Bool, help: "Refuse diff if touched tests add skips or drop assertions." },
             Prop { key: "waitSeconds", kind: Kind::Int, help: WAIT_HELP },
         ],
         required: &[],
@@ -129,6 +131,7 @@ const TOOLS: &[ToolSpec] = &[
             Prop { key: "src", kind: Kind::Str, help: "Subdirectory of package to mutate. Default src." },
             Prop { key: "maxMutants", kind: Kind::Int, help: "Stop after this many mutants." },
             Prop { key: "includeTests", kind: Kind::Bool, help: "Also mutate test code. Default false." },
+            Prop { key: "operators", kind: Kind::Str, help: "core, wide, or mcdc." },
             Prop { key: "worktree_root", kind: Kind::Str, help: WORKTREE_READ_HELP },
         ],
         required: &["out"],
@@ -586,7 +589,11 @@ pub fn serve() -> i32 {
             a
         } else {
             let g = cwd.join("GEMINI.md");
-            if g.is_file() { g } else { a }
+            if g.is_file() {
+                g
+            } else {
+                a
+            }
         }
     };
     let mut watcher = match Watcher::start(path, env("PROBATIO_TOOLS"), env("PROBATIO_DISABLE")) {
@@ -1340,6 +1347,11 @@ fn build_argv(
             ) => {
                 if *flag {
                     argv.push(format!("--{}", kebab(key)));
+                }
+            }
+            ("check_suppressions", Arg::Bool(flag)) => {
+                if *flag {
+                    argv.push("--check-suppressions".into());
                 }
             }
             // A diff starts with `---` or `diff --git`, which would read as a flag of its own.
@@ -2371,6 +2383,7 @@ mod tests {
                     "lineMap" => "line-map".to_string(),
                     "paths" => "path".to_string(),
                     "worktree_root" => "worktree-root".to_string(),
+                    "check_suppressions" => "check-suppressions".to_string(),
                     other => kebab(other),
                 };
                 assert!(

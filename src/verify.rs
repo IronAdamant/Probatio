@@ -2,7 +2,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use crate::args::Flags;
 use crate::envelope::Envelope;
@@ -40,7 +39,8 @@ pub fn verify(flags: &Flags) -> Envelope {
         .parse_int("max-tests")
         .unwrap_or(None)
         .map(|value| value as usize);
-    let wide = flags.get("operators") == Some("wide");
+    let op_set = operators::OperatorSet::parse(flags.get("operators"))
+        .unwrap_or(operators::OperatorSet::Core);
     let repo = if let Some(path) = flags.get("repo") {
         let path = PathBuf::from(path);
         if !path.is_dir() || git(&path, &["rev-parse", "--is-inside-work-tree"]).is_err() {
@@ -105,7 +105,7 @@ pub fn verify(flags: &Flags) -> Envelope {
             continue;
         }
         package_files.push(rel.to_string());
-        for point in operators::scan(rel, &text, wide) {
+        for point in operators::scan_set(rel, &text, op_set) {
             if lines.contains(&point.line) {
                 chosen.push((point, text.clone()));
             }
@@ -198,10 +198,7 @@ pub fn verify(flags: &Flags) -> Envelope {
     .with_extra("missed", Value::Int(missed))
     .with_extra("notRun", Value::Int(not_run as i64))
     .with_extra("goldenContract", Value::Array(Vec::new()))
-    .with_extra(
-        "operators",
-        Value::String(if wide { "wide" } else { "core" }.into()),
-    )
+    .with_extra("operators", Value::String(op_set.as_str().into()))
 }
 
 fn baseline_only(flags: &Flags, package: &Path, out: &Path, git_note: &str) -> Envelope {
@@ -294,17 +291,7 @@ fn parse_ranges(diff: &str) -> Vec<(String, Vec<u32>)> {
 }
 
 fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .output()
-        .map_err(|error| error.to_string())?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-    } else {
-        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
-    }
+    crate::git_util::git_output(repo, args)
 }
 
 fn git_root(path: &Path) -> Option<PathBuf> {
@@ -316,6 +303,7 @@ fn git_root(path: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     #[test]
     fn an_uncommitted_edit_is_not_scored() {

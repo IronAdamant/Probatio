@@ -31,6 +31,7 @@ pub struct Decision {
     pub hash: String,
     pub status: String,
     pub reason: String,
+    pub invariant: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -38,10 +39,78 @@ pub struct Finding {
     pub id: String,
     pub status: String,
     pub reason: String,
+    pub invariant: Option<String>,
     pub file: Option<String>,
     pub line: Option<i64>,
     pub hash: Option<String>,
     pub agent: Option<String>,
+}
+
+/// Valid `--status` values accepted when recording a new finding.
+/// Legacy files containing `wont-fix` or `equivalent` without an invariant still load cleanly.
+pub fn is_valid_finding_status(status: &str) -> bool {
+    matches!(
+        status,
+        "open" | "fixed" | "missing_test" | "redundant_code" | "proven_equivalent" | "equivalent"
+    )
+}
+
+/// True when marking a survivor equivalent, which requires an explicit input-domain/invariant proof.
+pub fn requires_invariant(status: &str) -> bool {
+    matches!(status, "proven_equivalent" | "equivalent")
+}
+
+/// Enforce substance on `--invariant` / `--domain-proof` so equivalence claims cannot be hand-waved.
+pub fn validate_invariant(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "proven_equivalent requires a non-empty --invariant (or --domain-proof) explaining why every valid input produces identical behaviour"
+                .into(),
+        );
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const GENERIC: &[&str] = &[
+        "equivalent",
+        "proven equivalent",
+        "proven_equivalent",
+        "not applicable",
+        "n/a",
+        "na",
+        "none",
+        "same",
+        "same behavior",
+        "same behaviour",
+        "wont-fix",
+        "wontfix",
+        "todo",
+        "tbd",
+        "ok",
+        "looks fine",
+        "no change",
+        "cannot fail",
+        "dead code",
+        "ignore",
+        "skip",
+        "no impact",
+        "not needed",
+    ];
+    if GENERIC.contains(&lower.as_str()) {
+        return Err(format!(
+            "--invariant \"{trimmed}\" is too generic; state the input domain or invariant that makes the mutant unobservable"
+        ));
+    }
+    let words = trimmed
+        .split_whitespace()
+        .filter(|word| word.chars().any(|ch| ch.is_alphanumeric()))
+        .count();
+    if trimmed.chars().count() < 12 || words < 2 {
+        return Err(
+            "--invariant must be a substantive input-domain or invariant rationale (at least 12 characters and 2 words)"
+                .into(),
+        );
+    }
+    Ok(trimmed.to_string())
 }
 
 #[derive(Clone, Debug)]
@@ -278,6 +347,7 @@ pub fn fix_gap(
         hash,
         status: "fixed".into(),
         reason: format!("guarded by {guard}"),
+        invariant: None,
     });
     Ok(MemoryState { gaps, decisions })
 }
@@ -366,14 +436,24 @@ pub fn guard_allows(
 }
 
 pub fn append_finding(dir: &Path, finding: &Finding) -> Result<(), String> {
-    if !matches!(
-        finding.status.as_str(),
-        "open" | "fixed" | "equivalent" | "wont-fix"
-    ) {
-        return Err("status must be open, fixed, equivalent, or wont-fix".into());
+    if finding.status == "wont-fix" {
+        return Err(
+            "wont-fix is retired; triage survivors as missing_test, redundant_code, or proven_equivalent (with --invariant)"
+                .into(),
+        );
+    }
+    if !is_valid_finding_status(&finding.status) {
+        return Err(
+            "status must be missing_test, redundant_code, proven_equivalent, open, fixed, or legacy equivalent"
+                .into(),
+        );
     }
     if finding.reason.trim().is_empty() {
         return Err("a finding needs a reason".into());
+    }
+    if requires_invariant(&finding.status) {
+        let proof = finding.invariant.as_deref().unwrap_or("");
+        validate_invariant(proof)?;
     }
     fs::create_dir_all(dir).map_err(|error| error.to_string())?;
     let mut line = json::stringify_compact(&finding_value(finding));
@@ -672,14 +752,18 @@ fn gap_value(gap: &Gap) -> Value {
 }
 
 fn decision_value(item: &Decision) -> Value {
-    Value::object(vec![
+    let mut entries = vec![
         ("id", Value::String(item.id.clone())),
         ("file", Value::String(item.file.clone())),
         ("line", Value::Int(item.line)),
         ("hash", Value::String(item.hash.clone())),
         ("status", Value::String(item.status.clone())),
         ("reason", Value::String(item.reason.clone())),
-    ])
+    ];
+    if let Some(invariant) = &item.invariant {
+        entries.push(("invariant", Value::String(invariant.clone())));
+    }
+    Value::object(entries)
 }
 
 fn finding_value(item: &Finding) -> Value {
@@ -688,6 +772,9 @@ fn finding_value(item: &Finding) -> Value {
         ("status".into(), Value::String(item.status.clone())),
         ("reason".into(), Value::String(item.reason.clone())),
     ];
+    if let Some(invariant) = &item.invariant {
+        entries.push(("invariant".into(), Value::String(invariant.clone())));
+    }
     if let Some(file) = &item.file {
         entries.push(("file".into(), Value::String(file.clone())));
     }
@@ -765,6 +852,12 @@ fn decision_from(value: &Value) -> Option<Decision> {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
+        invariant: value
+            .get("invariant")
+            .or_else(|| value.get("domainProof"))
+            .or_else(|| value.get("domain_proof"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
     })
 }
 
@@ -777,6 +870,12 @@ fn finding_from(value: &Value) -> Option<Finding> {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
+        invariant: value
+            .get("invariant")
+            .or_else(|| value.get("domainProof"))
+            .or_else(|| value.get("domain_proof"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
         file: value
             .get("file")
             .and_then(Value::as_str)

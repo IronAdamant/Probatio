@@ -1,7 +1,6 @@
 //! Resume removes leftover probatio worktrees for this run before adding a new one.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 pub fn worktree_name(run_id: &str) -> String {
     format!("probatio-{run_id}-0")
@@ -204,17 +203,7 @@ pub fn is_git_repo(path: &Path) -> bool {
 }
 
 fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .output()
-        .map_err(|error| error.to_string())?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-    } else {
-        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
-    }
+    crate::git_util::git_output(repo, args)
 }
 
 pub fn run_id_for(out_dir: &Path) -> String {

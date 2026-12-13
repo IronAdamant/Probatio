@@ -17,10 +17,12 @@ pub struct Recorded {
     pub line: Option<i64>,
     pub hash: Option<String>,
     pub reason: String,
+    pub invariant: Option<String>,
 }
 
 /// The equivalent records in `<project root>/.probatio` (`state.json` decisions, then
-/// `findings.jsonl` in the order written).
+/// `findings.jsonl` in the order written). Matches both `proven_equivalent` and legacy
+/// `equivalent` records while preserving backwards compatibility with legacy files.
 pub fn load(package: &Path) -> Vec<Recorded> {
     let dir = crate::diffscope::probatio_dir(package);
     let mut latest: Vec<(String, String, Recorded)> = Vec::new();
@@ -37,6 +39,7 @@ pub fn load(package: &Path) -> Vec<Recorded> {
                 line: Some(decision.line),
                 hash: Some(decision.hash),
                 reason: decision.reason,
+                invariant: decision.invariant,
             },
         );
     }
@@ -49,12 +52,13 @@ pub fn load(package: &Path) -> Vec<Recorded> {
                 line: finding.line,
                 hash: finding.hash,
                 reason: finding.reason,
+                invariant: finding.invariant,
             },
         );
     }
     latest
         .into_iter()
-        .filter(|(_, status, _)| status == "equivalent")
+        .filter(|(_, status, _)| matches!(status.as_str(), "equivalent" | "proven_equivalent"))
         .map(|(_, _, record)| record)
         .collect()
 }
@@ -79,11 +83,11 @@ pub fn find<'a>(
     })
 }
 
-/// The `findings add` call that records one survivor as equivalent.
+/// The `findings add` call that records one survivor as proven equivalent with an invariant.
 pub fn record_hint(package: &Path, id: &str, file: &str, line: i64) -> String {
     let dir = crate::diffscope::probatio_dir(package);
     format!(
-        "probatio findings add --state {} --root {} --status equivalent --id {id} --file {file} --line {line} --reason <why>",
+        "probatio findings add --state {} --root {} --status proven_equivalent --id {id} --file {file} --line {line} --reason <why> --invariant <input-domain/invariant>",
         quote(&dir.display().to_string()),
         quote(&package.display().to_string())
     )
@@ -121,22 +125,30 @@ mod tests {
             id: id.into(),
             status: status.into(),
             reason: "spin loop bound".into(),
+            invariant: memory::requires_invariant(status)
+                .then(|| "n is u32 so n > 0 and n >= 1 partition the domain identically".into()),
             file: file.map(str::to_string),
             line: file.map(|_| 2),
             hash: file.map(|_| memory::line_hash(&line)),
             agent: None,
         };
-        memory::append_finding(&state, &finding("m1", "equivalent", None)).unwrap();
+        memory::append_finding(&state, &finding("m1", "proven_equivalent", None)).unwrap();
         memory::append_finding(&state, &finding("m2", "equivalent", Some("src/a.rs"))).unwrap();
-        memory::append_finding(&state, &finding("m3", "equivalent", None)).unwrap();
-        memory::append_finding(&state, &finding("m3", "open", None)).unwrap();
+        memory::append_finding(&state, &finding("m3", "proven_equivalent", None)).unwrap();
+        memory::append_finding(&state, &finding("m3", "missing_test", None)).unwrap();
+        // Legacy finding files without an invariant field still load cleanly.
+        let legacy_line =
+            "{\"id\":\"m4\",\"status\":\"equivalent\",\"reason\":\"legacy record\"}\n";
+        let mut raw = fs::read_to_string(state.join("findings.jsonl")).unwrap();
+        raw.push_str(legacy_line);
+        fs::write(state.join("findings.jsonl"), raw).unwrap();
         let recorded = load(&dir);
         assert_eq!(
             recorded
                 .iter()
                 .map(|record| record.id.as_str())
                 .collect::<Vec<_>>(),
-            ["m1", "m2"]
+            ["m1", "m2", "m4"]
         );
         assert_eq!(
             find(&recorded, &dir, "m1", "src/b.rs", 9).map(|record| record.id.as_str()),
@@ -158,7 +170,8 @@ mod tests {
         );
         let hint = record_hint(&dir, "m9", "src/a.rs", 2);
         assert!(
-            hint.contains("--status equivalent --id m9 --file src/a.rs --line 2"),
+            hint.contains("--status proven_equivalent --id m9 --file src/a.rs --line 2")
+                && hint.contains("--invariant"),
             "{hint}"
         );
     }

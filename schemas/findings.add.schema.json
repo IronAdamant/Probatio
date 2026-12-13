@@ -41,6 +41,14 @@
     {
       "name": "text",
       "required": false
+    },
+    {
+      "name": "invariant",
+      "required": false
+    },
+    {
+      "name": "domain-proof",
+      "required": false
     }
   ],
   "title": "probatio findings.add",

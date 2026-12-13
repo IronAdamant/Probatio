@@ -3,7 +3,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use crate::args::Flags;
 use crate::envelope::Envelope;
@@ -232,14 +231,44 @@ pub fn diff(flags: &Flags) -> Envelope {
     // No maxMutants: with a line map one call scores them all. maxMutants given: that many per call.
     let explicit_max = flags.get("max-mutants").is_some();
 
+    let check_suppressions = flags.bool("check-suppressions", false);
     let base = match resolve_since(&package, &since) {
         Ok(base) => base,
         Err(message) => return Envelope::new(false, COMMAND, message, "Pass --since as a ref (HEAD, main, origin/main) or a range ending at HEAD (main..HEAD, main...HEAD), from inside a git checkout."),
     };
-    let changed = match changed_lines(&package, &base.commit) {
+    let (changed, raw_diff) = match changed_lines_and_diff(&package, &base.commit) {
         Ok(changed) => changed,
         Err(message) => return Envelope::new(false, COMMAND, message, "Pass --since as a ref git can diff against (HEAD, main, origin/main), from inside a git checkout."),
     };
+    if check_suppressions {
+        let hits = crate::suppressions::scan_diff(&package, &raw_diff);
+        if !hits.is_empty() {
+            let hit_count = hits.len();
+            let ledger = vec![crate::tool_ledger::LedgerEntry::new(
+                "diff_suppression_guard",
+                crate::tool_ledger::ToolStatus::Fail,
+                format!("flagged {hit_count} test suppression(s) or deleted assertion(s) in diff"),
+            )];
+            return Envelope::new(
+                false,
+                COMMAND,
+                format!(
+                    "Pre-mutation suppression guard flagged {} in touched test files. Nothing was mutated.",
+                    count(hit_count, "test weakening")
+                ),
+                "Remove newly added test skips/ignores or restore deleted assertions before scoring mutations.",
+            )
+            .with_extra(
+                "suppressions",
+                Value::Array(
+                    hits.iter()
+                        .map(crate::suppressions::SuppressionHit::to_value)
+                        .collect(),
+                ),
+            )
+            .with_extra("tool_ledger", crate::tool_ledger::to_json_array(&ledger));
+        }
+    }
     let base_commit = base.commit.clone();
     let since = base.label;
     let changed: Vec<(String, Vec<u32>)> = changed
@@ -285,10 +314,20 @@ pub fn diff(flags: &Flags) -> Envelope {
         }
     }
     let line_count: usize = kept.iter().map(|(_, lines, _)| lines.len()).sum();
-    let wide = flags.get("operators") == Some("wide");
+    let op_set = match operators::OperatorSet::parse(flags.get("operators")) {
+        Ok(set) => set,
+        Err(message) => {
+            return Envelope::new(
+                false,
+                COMMAND,
+                message,
+                "Pass --operators core, wide, or mcdc.",
+            );
+        }
+    };
     let mut points: Vec<(Mutant, String)> = Vec::new();
     for (file, lines, text) in &kept {
-        for point in operators::scan(file, text, wide) {
+        for point in operators::scan_set(file, text, op_set) {
             if lines.contains(&point.line) {
                 points.push((point, text.clone()));
             }
@@ -364,7 +403,7 @@ pub fn diff(flags: &Flags) -> Envelope {
         } else {
             "Nothing to score. Edit code, or pass --since with an older ref."
         };
-        return Envelope::new(true, COMMAND, summary, next)
+        let mut empty = Envelope::new(true, COMMAND, summary, next)
             .with_extra("changedLines", Value::Int(line_count as i64))
             .with_extra("testLinesSkipped", Value::Int(test_lines_skipped as i64))
             .with_extra(
@@ -373,11 +412,15 @@ pub fn diff(flags: &Flags) -> Envelope {
             )
             .with_extra("pathLinesSkipped", Value::Int(path_lines_skipped as i64))
             .with_extra("mutantCount", Value::Int(0));
+        if check_suppressions {
+            empty = attach_suppression_pass(empty);
+        }
+        return empty;
     }
 
     let generate_out = out.join("generate");
     let run_out = out.join("run");
-    let plan_key = plan_key(&base_commit, &points, wide, include_tests);
+    let plan_key = plan_key(&base_commit, &points, op_set.as_str(), include_tests);
     // `--continue` keeps the last call's results when it scored the same mutants: the same
     // changed lines with the same text. Anything else starts over, and says so.
     let plan_matches =
@@ -469,9 +512,7 @@ pub fn diff(flags: &Flags) -> Envelope {
         })
         .cloned()
         .collect();
-    if let Err(message) =
-        crate::generate::write_mutants(&generate_out, &batch, if wide { "wide" } else { "core" })
-    {
+    if let Err(message) = crate::generate::write_mutants(&generate_out, &batch, op_set.as_str()) {
         return Envelope::new(
             false,
             COMMAND,
@@ -720,7 +761,7 @@ pub fn diff(flags: &Flags) -> Envelope {
         next.push_str(&crate::slots::Seeded::from_value(seeded).sentence());
     }
     envelope.next = format!("{started_over}{next}");
-    envelope
+    let mut envelope = envelope
         .with_extra("changedLines", Value::Int(line_count as i64))
         .with_extra("testLinesSkipped", Value::Int(test_lines_skipped as i64))
         .with_extra(
@@ -759,7 +800,30 @@ pub fn diff(flags: &Flags) -> Envelope {
         )
         .with_extra("resultFile", Value::String(full_list.display().to_string()))
         .with_extra("testsCannotFail", Value::Array(cannot_fail))
-        .with_extra("evidence", Value::String(evidence))
+        .with_extra("evidence", Value::String(evidence));
+    if check_suppressions {
+        envelope = attach_suppression_pass(envelope);
+    }
+    envelope
+}
+
+fn attach_suppression_pass(mut envelope: Envelope) -> Envelope {
+    let pass_entry = crate::tool_ledger::LedgerEntry::new(
+        "diff_suppression_guard",
+        crate::tool_ledger::ToolStatus::Pass,
+        "0 test suppressions or deleted assertions in diff",
+    )
+    .to_value();
+    if let Some((_, Value::Array(entries))) = envelope
+        .extra
+        .iter_mut()
+        .find(|(key, _)| key == "tool_ledger")
+    {
+        entries.push(pass_entry);
+    } else {
+        envelope = envelope.with_extra("tool_ledger", Value::Array(vec![pass_entry]));
+    }
+    envelope.with_extra("suppressions", Value::Array(Vec::new()))
 }
 
 /// A `--path` value as written: forward slashes, no leading `./`, no trailing `/`.
@@ -935,8 +999,8 @@ fn suspicious_first(
     )
 }
 
-/// The name of the function around `offset`: the nearest `fn`, `def`, `func`, or `function`
-/// before it.
+/// The name of the function around `offset`: the nearest `fn`, `def`, `func`, `function`, or
+/// C-like method signature (`name(...) {`) before it.
 fn enclosing_function(text: &str, offset: usize) -> Option<String> {
     let before = text.get(..offset)?;
     let mut best: Option<(usize, String)> = None;
@@ -960,7 +1024,38 @@ fn enclosing_function(text: &str, offset: usize) -> Option<String> {
             break;
         }
     }
-    best.map(|(_, name)| name)
+    if best.is_some() {
+        return best.map(|(_, name)| name);
+    }
+    // Fallback for Java/C#/TS class methods like `boolean g(int n) {` right before `offset`.
+    let head = before.trim_end();
+    let close = head.rfind(')')?;
+    let mut depth = 0i32;
+    let bytes = head.as_bytes();
+    let mut open = None;
+    let mut i = close + 1;
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b')' => depth += 1,
+            b'(' => {
+                depth -= 1;
+                if depth == 0 {
+                    open = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let open = open?;
+    let name_part = head[..open].trim_end();
+    let start = name_part
+        .rfind(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '$'))
+        .map(|pos| pos + 1)
+        .unwrap_or(0);
+    let name = &name_part[start..];
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 /// The text of the package's tracked test files (capped at 32 MB), to see which function names a
@@ -1013,8 +1108,13 @@ fn test_text(package: &Path) -> String {
 
 /// What a call scores: the base commit, every mutant in order, the text it was read from, and
 /// the options that change the set. Equal keys mean `--continue` may keep the earlier results.
-fn plan_key(base: &str, points: &[(Mutant, String)], wide: bool, include_tests: bool) -> String {
-    let mut text = format!("{base}\0{wide}\0{include_tests}\0");
+fn plan_key(
+    base: &str,
+    points: &[(Mutant, String)],
+    operators: &str,
+    include_tests: bool,
+) -> String {
+    let mut text = format!("{base}\0{operators}\0{include_tests}\0");
     let mut files: Vec<(&str, &str)> = Vec::new();
     // The set, not the order: the order follows which functions tests name, and a new test
     // must not make a continued call start over.
@@ -1089,7 +1189,12 @@ fn continue_argv(flags: &Flags, package: &Path, out: &Path) -> Vec<String> {
         argv.push("--path".into());
         argv.push(path);
     }
-    for key in ["include-tests", "low-priority", "serial"] {
+    for key in [
+        "include-tests",
+        "low-priority",
+        "serial",
+        "check-suppressions",
+    ] {
         if flags.bool(key, false) {
             argv.push(format!("--{key}"));
         }
@@ -1576,9 +1681,11 @@ fn position(item: &Value) -> (String, i64, i64) {
     )
 }
 
+type ChangedLines = Vec<(String, Vec<u32>)>;
+
 /// Changed lines per file, relative to the package: tracked edits from `git diff <base>` and
-/// every line of an untracked file.
-fn changed_lines(package: &Path, base: &str) -> Result<Vec<(String, Vec<u32>)>, String> {
+/// every line of an untracked file, alongside the raw unified diff text for suppression checks.
+fn changed_lines_and_diff(package: &Path, base: &str) -> Result<(ChangedLines, String), String> {
     let diff = git(
         package,
         &[
@@ -1607,7 +1714,7 @@ fn changed_lines(package: &Path, base: &str) -> Result<Vec<(String, Vec<u32>)>, 
         let count = text.lines().count() as u32;
         changed.push((file.to_string(), (1..=count.max(1)).collect()));
     }
-    Ok(changed)
+    Ok((changed, diff))
 }
 
 /// `+start,count` hunk headers of a `-U0` diff. A pure deletion marks the line before it.
@@ -1692,6 +1799,9 @@ fn survivors(
             mutant.line as i64,
         ) {
             entries.push(("equivalent", Value::String(record.reason.clone())));
+            if let Some(invariant) = &record.invariant {
+                entries.push(("invariant", Value::String(invariant.clone())));
+            }
         }
         found.push(Value::object(entries));
     }
@@ -1735,6 +1845,10 @@ fn survivor_sentence(mutant: &Mutant, text: &str) -> String {
         }
         "eq-to-neq" | "neq-to-eq" => "no test checks which way this comparison goes",
         "and-to-or" | "or-to-and" => "no test needs both sides of this condition",
+        "mcdc-clause-true" => "no test forces this guard sub-clause to fail independently (MC/DC)",
+        "mcdc-clause-false" => {
+            "no test requires this guard sub-clause to hold independently (MC/DC)"
+        }
         "true-to-false" | "false-to-true" => "no test depends on this value",
         _ => "no test checks this line",
     };
@@ -1811,9 +1925,7 @@ fn column(text: &str, offset: usize) -> usize {
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(dir)
+    let output = crate::git_util::git_cmd(dir)
         .args(args)
         .output()
         .map_err(|error| format!("git did not start: {error}"))?;
@@ -1832,6 +1944,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     #[test]
     fn two_survivors_on_one_line_are_one_untested_line() {
@@ -1900,7 +2013,7 @@ mod tests {
         assert!(
             envelope
                 .summary
-                .starts_with("1 changed line in 1 file since HEAD: 1 mutant."),
+                .starts_with("1 changed line in 1 file since HEAD: 2 mutants."),
             "{}",
             envelope.summary
         );
@@ -2268,13 +2381,13 @@ mod tests {
     fn a_capped_diff_covers_every_file_and_continues_without_rerunning() {
         let dir = edited(
             "diff-continue",
-            &[("src/A.java", java("A", 5)), ("src/B.java", java("B", 1))],
+            &[("src/A.java", java("A", 2)), ("src/B.java", java("B", 1))],
         );
         let first = diff(&flags_of(&dir, &["--max-mutants", "2"]));
         assert!(first.ok, "{} {}", first.summary, first.next);
         assert!(
             first.summary.starts_with(
-                "10 changed lines in 2 files since HEAD: 2 of 6 mutants scored, 2 this call."
+                "7 changed lines in 2 files since HEAD: 2 of 6 mutants scored, 2 this call."
             ),
             "{}",
             first.summary
@@ -2388,7 +2501,7 @@ mod tests {
         assert!(envelope.ok, "{} {}", envelope.summary, envelope.next);
         assert!(
             envelope.summary.starts_with(
-                "5 changed lines in 1 file since HEAD (4 changed lines outside path): 3 mutants."
+                "5 changed lines in 1 file since HEAD (4 changed lines outside path): 6 mutants."
             ),
             "{}",
             envelope.summary
@@ -2400,14 +2513,21 @@ mod tests {
         );
         assert_eq!(
             files_of(&value, "survivors"),
-            ["src/B.java", "src/B.java", "src/B.java"]
+            [
+                "src/B.java",
+                "src/B.java",
+                "src/B.java",
+                "src/B.java",
+                "src/B.java",
+                "src/B.java",
+            ]
         );
         let both = diff(&flags_of(&dir, &["--path", "src/*.java"]));
         assert_eq!(
             both.to_value("")
                 .get("mutantsTotal")
                 .and_then(Value::as_int),
-            Some(5),
+            Some(10),
             "{}",
             both.summary
         );
@@ -2427,7 +2547,7 @@ mod tests {
     /// serial: true scores every mutant in one call. A continued call keeps --path and --serial.
     #[test]
     fn serial_scores_every_mutant_in_one_call() {
-        let dir = edited("diff-serial", &[("src/A.java", java("A", 33))]);
+        let dir = edited("diff-serial", &[("src/A.java", java("A", 17))]);
         let capped = diff(&flags_of(&dir, &[]));
         assert!(capped.ok, "{} {}", capped.summary, capped.next);
         let value = capped.to_value("");
@@ -2437,14 +2557,14 @@ mod tests {
             "{}",
             capped.summary
         );
-        assert_eq!(value.get("notRun").and_then(Value::as_int), Some(3));
+        assert_eq!(value.get("notRun").and_then(Value::as_int), Some(4));
         assert!(capped.next.contains("serial: true"), "{}", capped.next);
         let serial = diff(&flags_of(&dir, &["--serial", "--path", "src"]));
         assert!(serial.ok, "{} {}", serial.summary, serial.next);
         let value = serial.to_value("");
         assert_eq!(
             value.get("scoredThisCall").and_then(Value::as_int),
-            Some(33),
+            Some(34),
             "{}",
             serial.summary
         );
@@ -2611,7 +2731,7 @@ class PoolTests(unittest.TestCase):
     /// A large Rust workspace: survivors and unbuildable rows were cut to 10 with no sign (one lane had 11).
     #[test]
     fn survivors_past_ten_are_counted_and_written_whole() {
-        let dir = edited("diff-left-out", &[("src/A.java", java("A", 12))]);
+        let dir = edited("diff-left-out", &[("src/A.java", java("A", 6))]);
         let envelope = diff(&flags_of(&dir, &["--max-mutants", "12"]));
         assert!(envelope.ok, "{} {}", envelope.summary, envelope.next);
         let value = envelope.to_value("");
@@ -2667,7 +2787,7 @@ class PoolTests(unittest.TestCase):
         let rest = diff(&flags_of(&dir, &["--continue"]));
         assert!(
             rest.summary
-                .contains(": 3 of 3 mutants scored, 2 this call."),
+                .contains(": 6 of 6 mutants scored, 5 this call."),
             "{}",
             rest.summary
         );
@@ -2700,7 +2820,7 @@ class PoolTests(unittest.TestCase):
             "{}",
             envelope.summary
         );
-        assert_eq!(value.get("notRun").and_then(Value::as_int), Some(2));
+        assert_eq!(value.get("notRun").and_then(Value::as_int), Some(5));
         assert!(
             envelope.next.contains("The time budget ended this call"),
             "{}",
@@ -2717,14 +2837,14 @@ class PoolTests(unittest.TestCase):
         let dir = edited("diff-estimate", &[("src/A.java", java("A", 4))]);
         let asked = diff(&flags_of(&dir, &["--estimate", "--max-mutants", "3"]));
         assert!(asked.ok, "{} {}", asked.summary, asked.next);
-        assert!(asked.summary.starts_with("6 changed lines in 1 file since HEAD: 4 mutants, 4 still to score. One call scores 3 (maxMutants 3): about"), "{}", asked.summary);
+        assert!(asked.summary.starts_with("6 changed lines in 1 file since HEAD: 8 mutants, 8 still to score. One call scores 3 (maxMutants 3): about"), "{}", asked.summary);
         let value = asked.to_value("");
         let estimate = value.get("estimate").unwrap();
         assert_eq!(
             estimate.get("basis").and_then(Value::as_str),
             Some("tree check")
         );
-        assert_eq!(estimate.get("calls").and_then(Value::as_int), Some(2));
+        assert_eq!(estimate.get("calls").and_then(Value::as_int), Some(3));
         assert!(value
             .get("treePathLength")
             .and_then(Value::as_int)
@@ -3065,15 +3185,16 @@ class PoolTests(unittest.TestCase):
             .to_string();
         assert!(
             first.next.contains(&format!(
-                "--status equivalent --id {id} --file src/A.java --line 2"
+                "--status proven_equivalent --id {id} --file src/A.java --line 2"
             )),
             "{}",
             first.next
         );
         let finding = crate::memory::Finding {
             id,
-            status: "equivalent".into(),
+            status: "proven_equivalent".into(),
             reason: "same result for every n".into(),
+            invariant: Some("domain invariant: all callers pass non-negative n".into()),
             file: None,
             line: None,
             hash: None,
@@ -3089,7 +3210,7 @@ class PoolTests(unittest.TestCase):
             "{survivors}"
         );
         assert!(
-            second.next.contains("First: src/A.java:3")
+            second.next.contains("First: src/A.java:")
                 && second
                     .next
                     .contains("1 mutant also survived, recorded as equivalent"),

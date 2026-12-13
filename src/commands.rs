@@ -642,11 +642,11 @@ fn golden_compare(flags: &Flags) -> Envelope {
         Err(envelope) => return *envelope,
     };
     let operators = flags.get("operators").unwrap_or("core");
-    if operators != "core" && operators != "wide" {
+    if crate::operators::OperatorSet::parse(Some(operators)).is_err() {
         return Envelope::new(
             false,
             "golden.compare",
-            "--operators must be core or wide",
+            "--operators must be core, wide, or mcdc",
             "Fix the command and run it again.",
         );
     }
@@ -877,14 +877,19 @@ fn findings_add(flags: &Flags) -> Envelope {
         Ok(value) => value.to_string(),
         Err(message) => return missing(command, &message),
     };
-    if !matches!(
-        status.as_str(),
-        "open" | "fixed" | "equivalent" | "wont-fix"
-    ) {
+    if status == "wont-fix" {
         return Envelope::new(
             false,
             command,
-            "--status must be open, fixed, equivalent, or wont-fix",
+            "wont-fix is retired; use structured 3-way triage: missing_test, redundant_code, or proven_equivalent",
+            "Pass --status missing_test, redundant_code, or proven_equivalent (with --invariant or --domain-proof).",
+        );
+    }
+    if !memory::is_valid_finding_status(&status) {
+        return Envelope::new(
+            false,
+            command,
+            "--status must be missing_test, redundant_code, proven_equivalent, open, fixed, or legacy equivalent",
             "Fix the command and run it again.",
         );
     }
@@ -896,10 +901,30 @@ fn findings_add(flags: &Flags) -> Envelope {
         Ok(value) => value.to_string(),
         Err(message) => return missing(command, &message),
     };
+    let raw_invariant = flags
+        .get("invariant")
+        .or_else(|| flags.get("domain-proof"))
+        .map(str::to_string);
+    let invariant = if memory::requires_invariant(&status) {
+        match memory::validate_invariant(raw_invariant.as_deref().unwrap_or("")) {
+            Ok(valid) => Some(valid),
+            Err(message) => {
+                return Envelope::new(
+                    false,
+                    command,
+                    message,
+                    "Pass --invariant (or --domain-proof) stating the input-domain invariant that makes the mutant unobservable.",
+                );
+            }
+        }
+    } else {
+        raw_invariant.filter(|text| !text.trim().is_empty())
+    };
     let mut finding = memory::Finding {
         id: id.clone(),
         status: status.clone(),
         reason,
+        invariant: invariant.clone(),
         file: flags.get("file").map(str::to_string),
         line: flags
             .parse_int("line")
@@ -932,6 +957,7 @@ fn findings_add(flags: &Flags) -> Envelope {
             hash: finding.hash.clone().unwrap_or_default(),
             status: status.clone(),
             reason: finding.reason.clone(),
+            invariant: invariant.clone(),
         });
         if let Err(message) = memory::save_state(&state_dir, &state) {
             return Envelope::new(
@@ -945,12 +971,28 @@ fn findings_add(flags: &Flags) -> Envelope {
     if let Err(message) = memory::append_finding(&state_dir, &finding) {
         return Envelope::new(false, command, message, "The finding was not written.");
     }
-    Envelope::new(
+    let mut envelope = Envelope::new(
         true,
         command,
         format!("Recorded {id} as {status}."),
         "Run status.",
     )
+    .with_extra("status", Value::String(status.clone()));
+    if matches!(
+        status.as_str(),
+        "missing_test" | "redundant_code" | "proven_equivalent" | "equivalent"
+    ) {
+        let triage = if status == "equivalent" {
+            "proven_equivalent"
+        } else {
+            status.as_str()
+        };
+        envelope = envelope.with_extra("triage", Value::String(triage.into()));
+    }
+    if let Some(proof) = invariant {
+        envelope = envelope.with_extra("invariant", Value::String(proof));
+    }
+    envelope
 }
 
 fn status_command(flags: &Flags) -> Envelope {

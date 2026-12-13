@@ -3,7 +3,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Instant;
 
 use crate::args::Flags;
@@ -56,19 +55,18 @@ pub fn generate(flags: &Flags) -> Envelope {
             return Envelope::new(false, command, message, "Fix the command and run it again.")
         }
     };
-    let wide = match flags.get("operators") {
-        None | Some("core") => false,
-        Some("wide") => true,
-        Some(_) => {
+    let op_set = match operators::OperatorSet::parse(flags.get("operators")) {
+        Ok(set) => set,
+        Err(message) => {
             return Envelope::new(
                 false,
                 command,
-                "--operators must be core or wide",
-                "core is the default. wide adds arithmetic, integer constants, and dropped statements.",
+                message,
+                "core is the default. wide adds arithmetic, integer constants, and dropped statements. mcdc adds compound-boolean sub-clause isolation.",
             );
         }
     };
-    let operators = if wide { "wide" } else { "core" };
+    let operators = op_set.as_str();
     let started = Instant::now();
     let over = |minutes: Option<u64>| {
         minutes.is_some_and(|limit| started.elapsed().as_secs() >= limit.saturating_mul(60))
@@ -138,7 +136,7 @@ pub fn generate(flags: &Flags) -> Envelope {
             crate::testcode::test_ranges(&rel, &loaded.text)
         };
         test_lines_skipped += crate::testcode::line_count(&ranges);
-        let mut points = operators::scan(&rel, &loaded.text, wide);
+        let mut points = operators::scan_set(&rel, &loaded.text, op_set);
         points.retain(|point| !crate::testcode::in_ranges(&ranges, point.line));
         points = shuffle(points, &mut rng);
         let slice: Vec<Mutant> = if let Some(per_file) = per_file {
@@ -334,9 +332,7 @@ impl Reader {
     fn blob(&mut self, root: &Path, spec: &str) -> Blob {
         use std::io::{BufRead, Read, Write};
         if self.batch.is_none() {
-            let spawned = Command::new("git")
-                .arg("-C")
-                .arg(root)
+            let spawned = crate::git_util::git_cmd(root)
                 .args(["cat-file", "--batch"])
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
@@ -680,6 +676,7 @@ fn shuffle<T>(mut items: Vec<T>, rng: &mut Rng) -> Vec<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     #[test]
     fn generate_writes_a_java_mutant_and_skips_a_comment() {

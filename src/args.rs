@@ -184,6 +184,7 @@ pub fn command_flags(command: &str) -> Option<&'static [(&'static str, bool)]> {
             ("first", false),
             ("worktree-root", false),
             ("target-dir", false),
+            ("check-suppressions", false),
         ]),
         "mutate.patch" => Some(&[
             ("package", false),
@@ -377,6 +378,8 @@ pub fn command_flags(command: &str) -> Option<&'static [(&'static str, bool)]> {
             ("root", false),
             ("out", false),
             ("text", false),
+            ("invariant", false),
+            ("domain-proof", false),
         ]),
         "status" => Some(&[
             ("state", true),

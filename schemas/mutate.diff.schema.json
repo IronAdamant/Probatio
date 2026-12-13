@@ -89,6 +89,10 @@
     {
       "name": "target-dir",
       "required": false
+    },
+    {
+      "name": "check-suppressions",
+      "required": false
     }
   ],
   "title": "probatio mutate.diff",

@@ -39,8 +39,54 @@ pub enum Baseline {
     Green,
     Red,
     NoReport,
+    UnexpectedSkips,
     TimedOut,
     MissingTool,
+}
+
+/// Parsed baseline denominator counts across supported test runners (TAP, Cargo/libtest, Go,
+/// pytest, Jest/Vitest). `None` fields mean the suite output did not match a known runner format.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BaselineStats {
+    pub runner: Option<&'static str>,
+    pub executed: Option<u64>,
+    pub passed: Option<u64>,
+    pub failed: Option<u64>,
+    pub skipped: Option<u64>,
+    pub ran_no_tests: bool,
+}
+
+impl BaselineStats {
+    /// Concise single-line evidence string for Contract 1 `tool_ledger`.
+    pub fn evidence_summary(&self) -> Option<String> {
+        let skipped = self.skipped.unwrap_or(0);
+        if let (Some(passed), Some(failed)) = (self.passed, self.failed) {
+            let skip_label = if self.runner == Some("cargo") {
+                "ignored"
+            } else {
+                "skipped"
+            };
+            return Some(format!(
+                "{passed} passed, {failed} failed, {skipped} {skip_label}"
+            ));
+        }
+        if self.ran_no_tests {
+            return Some(match self.runner {
+                Some(runner) => format!("{runner}: 0 tests executed"),
+                None => "0 tests executed".into(),
+            });
+        }
+        if skipped > 0 {
+            return Some(match self.runner {
+                Some(runner) => format!("{runner}: {skipped} skipped"),
+                None => format!("{skipped} skipped"),
+            });
+        }
+        self.executed.map(|count| match self.runner {
+            Some(runner) => format!("{runner}: {count} executed, 0 skipped"),
+            None => format!("{count} executed, 0 skipped"),
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,10 +127,14 @@ pub fn judge_baseline(
     if shell_reports_missing_command(code, stderr) {
         return Baseline::MissingTool;
     }
-    if code == Some(0) && ran_no_tests(stdout) {
-        return Baseline::NoReport;
-    }
     if code == Some(0) {
+        let stats = parse_baseline_stats(stdout, stderr);
+        if stats.skipped.unwrap_or(0) > 0 {
+            return Baseline::UnexpectedSkips;
+        }
+        if stats.ran_no_tests {
+            return Baseline::NoReport;
+        }
         Baseline::Green
     } else {
         Baseline::Red
@@ -102,6 +152,10 @@ pub fn baseline_refusal(kind: Baseline) -> Option<(&'static str, &'static str)> 
             "The baseline did not return a test report. Nothing was mutated.",
             "A run with no test report is not a kill count.",
         ),
+        Baseline::UnexpectedSkips => (
+            "The baseline suite skipped or ignored tests. Nothing was mutated.",
+            "Skipped tests weaken mutation coverage. Unskip or remove the ignore attribute, then run again.",
+        ),
         Baseline::TimedOut => (
             "The baseline timed out. Nothing was mutated.",
             "A timeout is the baseline clock. It is not a kill and not a gap.",
@@ -114,18 +168,366 @@ pub fn baseline_refusal(kind: Baseline) -> Option<(&'static str, &'static str)> 
     Some((summary, next))
 }
 
-/// A TAP summary (node --test) that counted no test. Exit 0 with nothing run is not a green suite:
-/// every mutant would then read survived, or error.
+/// True when a suite summary (TAP, Cargo/libtest, Go, pytest, Jest/Vitest) counted zero executed
+/// tests. Exit 0 with nothing run is not a green suite: every mutant would read survived or error.
 pub fn ran_no_tests(stdout: &str) -> bool {
-    let counts: Vec<i64> = stdout
-        .lines()
-        .filter_map(|line| {
-            line.trim()
-                .strip_prefix("# tests ")
-                .and_then(|rest| rest.trim().parse().ok())
-        })
+    parse_baseline_stats(stdout, "").ran_no_tests
+}
+
+/// True when the baseline output reports unexpected skipped or ignored tests.
+pub fn has_unexpected_skips(stdout: &str, stderr: &str) -> bool {
+    parse_baseline_stats(stdout, stderr).skipped.unwrap_or(0) > 0
+}
+
+/// Parse denominator honesty stats (executed/passed/failed/skipped) from TAP, Cargo/libtest, Go,
+/// pytest, or Jest/Vitest output. Generic commands like `echo ok` return empty default stats.
+pub fn parse_baseline_stats(stdout: &str, stderr: &str) -> BaselineStats {
+    let combined = if stderr.is_empty() {
+        stdout.to_string()
+    } else if stdout.is_empty() {
+        stderr.to_string()
+    } else {
+        format!("{stdout}\n{stderr}")
+    };
+    if let Some(stats) = parse_tap_stats(&combined) {
+        return stats;
+    }
+    if let Some(stats) = parse_cargo_stats(&combined) {
+        return stats;
+    }
+    if let Some(stats) = parse_go_stats(&combined) {
+        return stats;
+    }
+    if let Some(stats) = parse_jest_stats(&combined) {
+        return stats;
+    }
+    if let Some(stats) = parse_pytest_stats(&combined) {
+        return stats;
+    }
+    BaselineStats::default()
+}
+
+fn parse_tap_stats(text: &str) -> Option<BaselineStats> {
+    let mut tests_total = 0u64;
+    let mut saw_tests = false;
+    let mut passed = 0u64;
+    let mut saw_pass = false;
+    let mut failed = 0u64;
+    let mut saw_fail = false;
+    let mut skipped = 0u64;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("# tests ") {
+            if let Ok(n) = rest.trim().parse::<u64>() {
+                tests_total += n;
+                saw_tests = true;
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("# pass ") {
+            if let Ok(n) = rest.trim().parse::<u64>() {
+                passed += n;
+                saw_pass = true;
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("# fail ") {
+            if let Ok(n) = rest.trim().parse::<u64>() {
+                failed += n;
+                saw_fail = true;
+            }
+        } else if let Some(rest) = trimmed
+            .strip_prefix("# skipped ")
+            .or_else(|| trimmed.strip_prefix("# skip "))
+        {
+            if let Ok(n) = rest.trim().parse::<u64>() {
+                skipped += n;
+            }
+        }
+    }
+    if !saw_tests && skipped == 0 {
+        return None;
+    }
+    Some(BaselineStats {
+        runner: Some("tap"),
+        executed: saw_tests.then_some(tests_total),
+        passed: saw_pass.then_some(passed),
+        failed: saw_fail.then_some(failed),
+        skipped: Some(skipped),
+        ran_no_tests: saw_tests && tests_total == 0,
+    })
+}
+
+fn parse_cargo_stats(text: &str) -> Option<BaselineStats> {
+    let mut saw_running = false;
+    let mut running_total = 0u64;
+    let mut saw_result = false;
+    let mut passed = 0u64;
+    let mut failed = 0u64;
+    let mut ignored = 0u64;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("running ") {
+            let mut parts = rest.split_whitespace();
+            if let (Some(num), Some(unit)) = (parts.next(), parts.next()) {
+                if matches!(unit, "test" | "tests") {
+                    if let Ok(n) = num.parse::<u64>() {
+                        saw_running = true;
+                        running_total += n;
+                    }
+                }
+            }
+        }
+        if let Some(rest) = trimmed.strip_prefix("test result:") {
+            saw_result = true;
+            if let Some(n) = count_before_word(rest, "passed") {
+                passed += n;
+            }
+            if let Some(n) = count_before_word(rest, "failed") {
+                failed += n;
+            }
+            if let Some(n) = count_before_word(rest, "ignored") {
+                ignored += n;
+            }
+        }
+    }
+    if !saw_running && !saw_result {
+        return None;
+    }
+    let executed = if saw_result {
+        passed + failed
+    } else {
+        running_total
+    };
+    Some(BaselineStats {
+        runner: Some("cargo"),
+        executed: Some(executed),
+        passed: saw_result.then_some(passed),
+        failed: saw_result.then_some(failed),
+        skipped: Some(ignored),
+        ran_no_tests: executed == 0,
+    })
+}
+
+fn parse_go_stats(text: &str) -> Option<BaselineStats> {
+    let mut no_test_pkgs = 0u64;
+    let mut warn_no_tests = 0u64;
+    let mut ok_pkgs = 0u64;
+    let mut pass_tests = 0u64;
+    let mut fail_tests = 0u64;
+    let mut skip_tests = 0u64;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains("[no test files]") || trimmed.contains("[no tests to run]") {
+            no_test_pkgs += 1;
+            continue;
+        }
+        if trimmed.contains("testing: warning: no tests to run") {
+            warn_no_tests += 1;
+            continue;
+        }
+        if trimmed.starts_with("--- PASS:") {
+            pass_tests += 1;
+        } else if trimmed.starts_with("--- FAIL:") {
+            fail_tests += 1;
+        } else if trimmed.starts_with("--- SKIP:")
+            || trimmed.starts_with("SKIP\t")
+            || trimmed.starts_with("SKIP  ")
+        {
+            skip_tests += 1;
+        } else if is_go_ok_pkg_line(trimmed) {
+            ok_pkgs += 1;
+        }
+    }
+    if no_test_pkgs == 0
+        && warn_no_tests == 0
+        && ok_pkgs == 0
+        && pass_tests == 0
+        && fail_tests == 0
+        && skip_tests == 0
+    {
+        return None;
+    }
+    let ran_no_tests = (no_test_pkgs > 0 && ok_pkgs == 0 && pass_tests == 0 && fail_tests == 0)
+        || (warn_no_tests > 0 && pass_tests == 0 && fail_tests == 0 && ok_pkgs <= warn_no_tests);
+    let executed = if ran_no_tests {
+        Some(0)
+    } else if pass_tests > 0 || fail_tests > 0 {
+        Some(pass_tests + fail_tests)
+    } else {
+        Some(ok_pkgs)
+    };
+    Some(BaselineStats {
+        runner: Some("go test"),
+        executed,
+        passed: (pass_tests > 0 || fail_tests > 0).then_some(pass_tests),
+        failed: (pass_tests > 0 || fail_tests > 0).then_some(fail_tests),
+        skipped: Some(skip_tests),
+        ran_no_tests,
+    })
+}
+
+fn is_go_ok_pkg_line(trimmed: &str) -> bool {
+    let Some(rest) = trimmed
+        .strip_prefix("ok\t")
+        .or_else(|| trimmed.strip_prefix("ok  "))
+    else {
+        return false;
+    };
+    let mut parts = rest.split_whitespace();
+    let Some(pkg) = parts.next() else {
+        return false;
+    };
+    let Some(timing) = parts.next() else {
+        return false;
+    };
+    !pkg.is_empty()
+        && (timing == "(cached)"
+            || timing.ends_with('s')
+            || timing.ends_with("ms")
+            || timing.starts_with("coverage:"))
+}
+
+fn parse_jest_stats(text: &str) -> Option<BaselineStats> {
+    let mut saw_no_tests = false;
+    let mut saw_summary = false;
+    let mut passed = 0u64;
+    let mut failed = 0u64;
+    let mut skipped = 0u64;
+    let mut total: Option<u64> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("no tests found") {
+            saw_no_tests = true;
+        }
+        let body = trimmed
+            .strip_prefix("Tests:")
+            .or_else(|| trimmed.strip_prefix("Tests  "));
+        if let Some(rest) = body {
+            let rest_lower = rest.to_ascii_lowercase();
+            if rest_lower.contains("total")
+                || rest_lower.contains("passed")
+                || rest_lower.contains("failed")
+                || rest_lower.contains("skipped")
+            {
+                saw_summary = true;
+                if let Some(n) = count_before_word(&rest_lower, "passed") {
+                    passed += n;
+                }
+                if let Some(n) = count_before_word(&rest_lower, "failed") {
+                    failed += n;
+                }
+                if let Some(n) = count_before_word(&rest_lower, "skipped") {
+                    skipped += n;
+                }
+                if let Some(n) = count_before_word(&rest_lower, "total") {
+                    total = Some(total.unwrap_or(0) + n);
+                }
+            }
+        }
+    }
+    if !saw_no_tests && !saw_summary {
+        return None;
+    }
+    let executed = if saw_summary {
+        Some(passed + failed)
+    } else {
+        Some(0)
+    };
+    let ran_no_tests = saw_no_tests
+        || total == Some(0)
+        || (saw_summary && passed == 0 && failed == 0 && skipped == 0);
+    Some(BaselineStats {
+        runner: Some("jest"),
+        executed,
+        passed: saw_summary.then_some(passed),
+        failed: saw_summary.then_some(failed),
+        skipped: Some(skipped),
+        ran_no_tests,
+    })
+}
+
+fn parse_pytest_stats(text: &str) -> Option<BaselineStats> {
+    let mut saw_pytest = false;
+    let mut saw_no_tests = false;
+    let mut collected_zero = false;
+    let mut passed = 0u64;
+    let mut failed = 0u64;
+    let mut skipped = 0u64;
+    let mut deselected = 0u64;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("no tests ran") {
+            saw_pytest = true;
+            saw_no_tests = true;
+        }
+        if lower.contains("collected 0 items") {
+            saw_pytest = true;
+            collected_zero = true;
+        }
+        if looks_like_pytest_summary(&lower) {
+            saw_pytest = true;
+            if let Some(n) = count_before_word(&lower, "passed") {
+                passed += n;
+            }
+            if let Some(n) = count_before_word(&lower, "failed") {
+                failed += n;
+            }
+            if let Some(n) = count_before_word(&lower, "skipped") {
+                skipped += n;
+            }
+            if let Some(n) = count_before_word(&lower, "deselected") {
+                deselected += n;
+            }
+        }
+    }
+    if !saw_pytest {
+        return None;
+    }
+    let executed = passed + failed;
+    let ran_no_tests =
+        saw_no_tests || (executed == 0 && (collected_zero || deselected > 0 || skipped == 0));
+    Some(BaselineStats {
+        runner: Some("pytest"),
+        executed: Some(executed),
+        passed: Some(passed),
+        failed: Some(failed),
+        skipped: Some(skipped),
+        ran_no_tests,
+    })
+}
+
+fn looks_like_pytest_summary(lower: &str) -> bool {
+    let stripped = lower.trim_matches('=').trim();
+    if stripped.is_empty() {
+        return false;
+    }
+    let has_timing = stripped.contains(" in ")
+        && (stripped.ends_with('s') || stripped.ends_with(')'))
+        && stripped
+            .rsplit(" in ")
+            .next()
+            .is_some_and(|tail| tail.chars().next().is_some_and(|ch| ch.is_ascii_digit()));
+    if !has_timing {
+        return false;
+    }
+    count_before_word(stripped, "passed").is_some()
+        || count_before_word(stripped, "failed").is_some()
+        || count_before_word(stripped, "skipped").is_some()
+        || count_before_word(stripped, "deselected").is_some()
+}
+
+fn count_before_word(text: &str, keyword: &str) -> Option<u64> {
+    let tokens: Vec<&str> = text
+        .split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | ';' | '|' | '(' | ')' | '='))
+        .filter(|part| !part.is_empty())
         .collect();
-    !counts.is_empty() && counts.iter().all(|count| *count == 0)
+    for pair in tokens.windows(2) {
+        if pair[1] == keyword {
+            if let Ok(num) = pair[0].parse::<u64>() {
+                return Some(num);
+            }
+        }
+    }
+    None
 }
 
 /// The names libtest marks `FAILED` (`test tests::adds ... FAILED`), in order, once each.
@@ -553,6 +955,7 @@ mod tests {
         for kind in [
             Baseline::Red,
             Baseline::NoReport,
+            Baseline::UnexpectedSkips,
             Baseline::TimedOut,
             Baseline::MissingTool,
         ] {
@@ -752,5 +1155,132 @@ mod tests {
         assert_eq!(classify(false, Some(101), text), Verdict::Unviable);
         let ran = "test tests::a ... FAILED\nthread 'tests::a' panicked at src/lib.rs:9:5\ntest result: FAILED. 0 passed; 1 failed\n";
         assert_eq!(classify(false, Some(101), ran), Verdict::Killed);
+    }
+
+    #[test]
+    fn cargo_go_pytest_jest_and_tap_reject_zero_tests_and_unexpected_skips() {
+        // Cargo: 0 tests across binaries fails closed.
+        let cargo_zero = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
+        assert_eq!(
+            judge_baseline(true, false, Some(0), cargo_zero, ""),
+            Baseline::NoReport
+        );
+        assert!(ran_no_tests(cargo_zero));
+
+        // Cargo: multi-binary where one binary has 0 tests and another has 3 passed is Green.
+        let cargo_multi = "running 3 tests\ntest a ... ok\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\nrunning 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n";
+        assert_eq!(
+            judge_baseline(true, false, Some(0), cargo_multi, ""),
+            Baseline::Green
+        );
+
+        // Cargo: ignored > 0 fails closed with UnexpectedSkips.
+        let cargo_ignored = "running 4 tests\ntest result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n";
+        assert_eq!(
+            judge_baseline(true, false, Some(0), cargo_ignored, ""),
+            Baseline::UnexpectedSkips
+        );
+
+        // Go: [no test files] and warning: no tests to run fail closed; --- SKIP: fails closed.
+        assert_eq!(
+            judge_baseline(
+                true,
+                false,
+                Some(0),
+                "?   \texample.com/pkg\t[no test files]\n",
+                ""
+            ),
+            Baseline::NoReport
+        );
+        assert_eq!(
+            judge_baseline(
+                true,
+                false,
+                Some(0),
+                "testing: warning: no tests to run\nPASS\nok  \texample.com/pkg\t0.001s\n",
+                ""
+            ),
+            Baseline::NoReport
+        );
+        assert_eq!(
+            judge_baseline(
+                true,
+                false,
+                Some(0),
+                "=== RUN   TestAuth\n--- SKIP: TestAuth (0.00s)\nPASS\nok  \texample.com/pkg\t0.002s\n",
+                ""
+            ),
+            Baseline::UnexpectedSkips
+        );
+        assert_eq!(
+            judge_baseline(
+                true,
+                false,
+                Some(0),
+                "?   \texample.com/empty\t[no test files]\nok  \texample.com/real\t0.012s\n",
+                ""
+            ),
+            Baseline::Green
+        );
+
+        // pytest: no tests ran, collected 0 items, and skipped fail closed.
+        assert_eq!(
+            judge_baseline(true, false, Some(0), "=== no tests ran in 0.01s ===\n", ""),
+            Baseline::NoReport
+        );
+        assert_eq!(
+            judge_baseline(true, false, Some(0), "collected 0 items\n", ""),
+            Baseline::NoReport
+        );
+        assert_eq!(
+            judge_baseline(true, false, Some(0), "3 passed, 1 skipped in 0.14s\n", ""),
+            Baseline::UnexpectedSkips
+        );
+        assert_eq!(
+            judge_baseline(true, false, Some(0), "4 passed in 0.09s\n", ""),
+            Baseline::Green
+        );
+
+        // Jest/Vitest: 0 total, No tests found (often on stderr), and skipped fail closed.
+        assert_eq!(
+            judge_baseline(
+                true,
+                false,
+                Some(0),
+                "",
+                "No tests found, exiting with code 0\n"
+            ),
+            Baseline::NoReport
+        );
+        assert_eq!(
+            judge_baseline(true, false, Some(0), "", "Tests:       0 total\n"),
+            Baseline::NoReport
+        );
+        assert_eq!(
+            judge_baseline(
+                true,
+                false,
+                Some(0),
+                "",
+                "Tests:       1 skipped, 2 passed, 3 total\n"
+            ),
+            Baseline::UnexpectedSkips
+        );
+        assert_eq!(
+            judge_baseline(true, false, Some(0), "", "Tests:       3 passed, 3 total\n"),
+            Baseline::Green
+        );
+
+        // TAP: skipped > 0 fails closed.
+        assert_eq!(
+            judge_baseline(
+                true,
+                false,
+                Some(0),
+                "# tests 3\n# pass 2\n# fail 0\n# skipped 1\n",
+                ""
+            ),
+            Baseline::UnexpectedSkips
+        );
     }
 }

@@ -584,8 +584,9 @@ mod progress_tests {
         .unwrap();
         let finding = crate::memory::Finding {
             id: "m1".into(),
-            status: "equivalent".into(),
+            status: "proven_equivalent".into(),
             reason: "a spin bound".into(),
+            invariant: Some("retry count is capped at 10 by caller invariant".into()),
             file: None,
             line: None,
             hash: None,
