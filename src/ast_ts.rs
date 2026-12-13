@@ -359,11 +359,16 @@ fn tokenize(text: &str, tsx: bool) -> Vec<Tok> {
             index += len;
             continue;
         }
-        if is_ident_start(byte) {
-            let mut end = index + 1;
-            while end < bytes.len() && is_ident_cont(bytes[end]) {
-                end += 1;
-            }
+        let Some(first_ch) = rest.chars().next() else {
+            break;
+        };
+        if is_ident_start_char(first_ch) {
+            let ident_len = rest
+                .char_indices()
+                .find(|&(rel, ch)| rel > 0 && !is_ident_cont_char(ch))
+                .map(|(rel, _)| rel)
+                .unwrap_or(rest.len());
+            let end = index + ident_len;
             let word = &text[index..end];
             if type_skip == 0
                 && (word == "type" || word == "interface")
@@ -449,9 +454,10 @@ fn skip_jsx(text: &str, start: usize) -> usize {
     let mut index = start + 1;
     let mut depth = 1;
     while index < bytes.len() {
-        if text[index..].starts_with("//") {
-            index = text[index..]
-                .find('\n')
+        if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'/') {
+            index = bytes[index..]
+                .iter()
+                .position(|&b| b == b'\n')
                 .map(|at| index + at)
                 .unwrap_or(text.len());
             continue;
@@ -536,7 +542,7 @@ fn scan_string(text: &str, start: usize) -> usize {
             if bytes[index] == b'`' {
                 return index + 1;
             }
-            if text[index..].starts_with("${") {
+            if bytes[index] == b'$' && bytes.get(index + 1) == Some(&b'{') {
                 let mut depth = 1;
                 index += 2;
                 while index < bytes.len() && depth > 0 {
@@ -588,7 +594,7 @@ fn punct_len(text: &str) -> usize {
             return candidate.len();
         }
     }
-    1
+    text.chars().next().map(char::len_utf8).unwrap_or(1)
 }
 
 fn is_keyword(word: &str) -> bool {
@@ -631,12 +637,12 @@ fn is_keyword(word: &str) -> bool {
     )
 }
 
-fn is_ident_start(byte: u8) -> bool {
-    byte.is_ascii_alphabetic() || byte == b'_' || byte == b'$'
+fn is_ident_start_char(ch: char) -> bool {
+    ch.is_alphabetic() || ch == '_' || ch == '$'
 }
 
-fn is_ident_cont(byte: u8) -> bool {
-    is_ident_start(byte) || byte.is_ascii_digit()
+fn is_ident_cont_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_' || ch == '$'
 }
 
 #[cfg(test)]

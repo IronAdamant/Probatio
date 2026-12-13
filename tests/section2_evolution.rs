@@ -479,6 +479,66 @@ fn polyglot_body_defaults_and_mcdc_operators_work_via_api_and_cli() {
 }
 
 #[test]
+fn mcdc_cli_handles_utf8_identifiers_and_strings_across_python_rust_ts_go() {
+    let dir = init_repo("s2-mcdc-utf8");
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("src/check.py"),
+        "def ok(café, b):\n    return café and b\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/check.rs"),
+        "pub fn ok(café_flag: bool, name: &str) -> bool {\n    café_flag && name == \"héllo && 🚀\"\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/check.ts"),
+        "export function ok(café: boolean, b: boolean): boolean {\n  const msg = `café ${b}`;\n  return café && msg !== \"naïve\";\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/check.go"),
+        "package p\nfunc ok(café bool, b string) bool {\n\treturn café && b == \"日本語\"\n}\n",
+    )
+    .unwrap();
+    let out = dir.join("out-utf8");
+    let (code, env) = run_probatio(
+        &[
+            "mutate",
+            "generate",
+            "--package",
+            dir.to_str().unwrap(),
+            "--src",
+            "src",
+            "--working-tree",
+            "--operators",
+            "mcdc",
+            "--out",
+            out.to_str().unwrap(),
+        ],
+        &dir,
+    );
+    assert_eq!(code, 0, "{env:?}");
+    assert_eq!(env.get("ok").and_then(Value::as_bool), Some(true));
+    let manifest = fs::read_to_string(out.join("mutants.json")).unwrap();
+    for file in [
+        "src/check.py",
+        "src/check.rs",
+        "src/check.ts",
+        "src/check.go",
+    ] {
+        assert!(
+            manifest.contains(file),
+            "expected MC/DC mutants for {file} in {manifest}"
+        );
+    }
+    assert!(manifest.contains("mcdc-clause-true"), "{manifest}");
+    assert!(manifest.contains("mcdc-clause-false"), "{manifest}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn diff_suppression_guard_blocks_weakened_tests_before_mutation() {
     let dir = init_repo("s2-supp");
     fs::create_dir_all(dir.join("src")).unwrap();
@@ -530,6 +590,68 @@ fn diff_suppression_guard_blocks_weakened_tests_before_mutation() {
     assert!(ledger
         .iter()
         .any(|e| e.tool == "diff_suppression_guard" && e.status == ToolStatus::Fail));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn diff_suppression_guard_catches_whitespace_case_and_same_line_multi_hits() {
+    let dir = init_repo("s2-supp-adv");
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::create_dir_all(dir.join("tests")).unwrap();
+    fs::write(
+        dir.join("src/guard.rs"),
+        "pub fn ok(n: u32) -> bool {\n    n > 0\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("tests/guard_test.rs"),
+        "#[test]\nfn holds() {\n    assert!(true);\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("tests/test_py.py"),
+        "def test_ok():\n    assert True\n",
+    )
+    .unwrap();
+    git_ok(&dir, &["add", "."]);
+    git_ok(&dir, &["commit", "-q", "-m", "base"]);
+
+    fs::write(
+        dir.join("tests/guard_test.rs"),
+        "#[test]\n#[ ignore ] #[ allow(dead_code) ] // GITLEAKS:ALLOW\nfn holds() {\n    assert!(true);\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("tests/test_py.py"),
+        "def test_ok():\n    x = 1  # NOQA  # TYPE: IGNORE\n    assert x == 1\n",
+    )
+    .unwrap();
+
+    let (code, blocked) = run_probatio(
+        &[
+            "mutate",
+            "diff",
+            "--package",
+            dir.to_str().unwrap(),
+            "--check-suppressions",
+        ],
+        &dir,
+    );
+    assert_ne!(code, 0, "{blocked:?}");
+    assert_eq!(blocked.get("ok").and_then(Value::as_bool), Some(false));
+    let supp_json = json::stringify_compact(blocked.get("suppressions").unwrap());
+    for expected in [
+        "#[ignore]",
+        "#[allow(",
+        "gitleaks:allow",
+        "# noqa",
+        "# type: ignore",
+    ] {
+        assert!(
+            supp_json.contains(expected),
+            "missing pattern {expected} in {supp_json}"
+        );
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 

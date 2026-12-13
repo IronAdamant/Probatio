@@ -70,12 +70,15 @@ pub fn mcdc_mutants(file: &str, text: &str) -> Vec<Mutant> {
 }
 
 fn find_bool_ops(text: &str, code: &[bool], is_python: bool) -> Vec<(usize, usize)> {
-    let bytes = text.as_bytes();
     let mut ops = Vec::new();
     let mut i = 0;
-    while i < bytes.len() {
+    'scan: while i < text.len() {
+        let Some(ch) = text[i..].chars().next() else {
+            break;
+        };
+        let step = ch.len_utf8();
         if !code[i] {
-            i += 1;
+            i += step;
             continue;
         }
         if is_python {
@@ -85,11 +88,11 @@ fn find_bool_ops(text: &str, code: &[bool], is_python: bool) -> Vec<(usize, usiz
                     if word_edge(text, i, end) && code[i..end].iter().all(|bit| *bit) {
                         ops.push((i, end));
                         i = end;
-                        continue;
+                        continue 'scan;
                     }
                 }
             }
-            i += 1;
+            i += step;
         } else if (text[i..].starts_with("&&") || text[i..].starts_with("||"))
             && code.get(i + 1).copied().unwrap_or(false)
             && !is_blocked_clike_op(text, i, &text[i..i + 2])
@@ -97,7 +100,7 @@ fn find_bool_ops(text: &str, code: &[bool], is_python: bool) -> Vec<(usize, usiz
             ops.push((i, i + 2));
             i += 2;
         } else {
-            i += 1;
+            i += step;
         }
     }
     ops
@@ -119,10 +122,12 @@ fn is_blocked_clike_op(text: &str, index: usize, op: &str) -> bool {
     if "(,={;[:!|&<>+-*/%^~".contains(last) {
         return true;
     }
-    if last.is_ascii_alphanumeric() || last == '_' {
+    if last.is_alphanumeric() || last == '_' {
         let start = before
-            .rfind(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
-            .map(|at| at + 1)
+            .char_indices()
+            .rev()
+            .find(|&(_, ch)| !(ch.is_alphanumeric() || ch == '_'))
+            .map(|(at, ch)| at + ch.len_utf8())
             .unwrap_or(0);
         if matches!(
             &before[start..],
@@ -151,33 +156,29 @@ fn extract_left_clause(
 ) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut depth = 0i32;
-    let mut i = op_start;
     let mut boundary = 0usize;
-    while i > 0 {
-        i -= 1;
+    for (i, ch) in text.get(..op_start)?.char_indices().rev() {
         if !code[i] {
             continue;
         }
-        match bytes[i] {
-            b')' | b']' | b'}' => depth += 1,
-            b'(' | b'[' | b'{' => {
+        match ch {
+            ')' | ']' | '}' => depth += 1,
+            '(' | '[' | '{' => {
                 if depth == 0 {
                     boundary = i + 1;
                     break;
                 }
                 depth -= 1;
             }
-            b';' | b',' | b'?' | b':' if depth == 0 => {
+            ';' | ',' | '?' | ':' if depth == 0 => {
                 // Allow Rust `::` path separator inside a clause!
-                if bytes[i] == b':'
-                    && (i > 0 && bytes[i - 1] == b':' || bytes.get(i + 1) == Some(&b':'))
-                {
+                if ch == ':' && (i > 0 && bytes[i - 1] == b':' || bytes.get(i + 1) == Some(&b':')) {
                     continue;
                 }
                 boundary = i + 1;
                 break;
             }
-            b'=' if depth == 0 => {
+            '=' if depth == 0 => {
                 // Stop on assignment `=`, `+=`, `=>`, NOT on comparison `==`, `!=`, `<=`, `>=`.
                 let prev = if i > 0 { bytes[i - 1] } else { b' ' };
                 let next = bytes.get(i + 1).copied().unwrap_or(b' ');
@@ -192,15 +193,15 @@ fn extract_left_clause(
                     break;
                 }
             }
-            b'&' if depth == 0 && !is_python && i > 0 && bytes[i - 1] == b'&' => {
+            '&' if depth == 0 && !is_python && i > 0 && bytes[i - 1] == b'&' => {
                 boundary = i + 1;
                 break;
             }
-            b'|' if depth == 0 && !is_python && i > 0 && bytes[i - 1] == b'|' => {
+            '|' if depth == 0 && !is_python && i > 0 && bytes[i - 1] == b'|' => {
                 boundary = i + 1;
                 break;
             }
-            b'\n' if depth == 0 && is_python => {
+            '\n' if depth == 0 && is_python => {
                 let before_nl = text[..i].trim_end();
                 if !before_nl.ends_with('\\') {
                     boundary = i + 1;
@@ -208,7 +209,9 @@ fn extract_left_clause(
                 }
             }
             _ if depth == 0 => {
-                if let Some(after_kw) = keyword_boundary_ending_at(text, i + 1, is_python) {
+                if let Some(after_kw) =
+                    keyword_boundary_ending_at(text, code, i + ch.len_utf8(), is_python)
+                {
                     boundary = after_kw;
                     break;
                 }
@@ -227,78 +230,79 @@ fn extract_right_clause(
 ) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut depth = 0i32;
-    let mut i = op_end;
     let mut boundary = bytes.len();
-    while i < bytes.len() {
+    for (rel, ch) in text.get(op_end..)?.char_indices() {
+        let i = op_end + rel;
         if !code[i] {
-            i += 1;
             continue;
         }
-        match bytes[i] {
-            b'(' | b'[' | b'{' => {
+        match ch {
+            '(' | '[' | '{' => {
                 // In Rust/Go/etc. `if a && b {` opens the `if` body at depth 0!
-                if bytes[i] == b'{' && depth == 0 {
+                if ch == '{' && depth == 0 {
                     boundary = i;
                     break;
                 }
                 depth += 1;
-                i += 1;
             }
-            b')' | b']' | b'}' => {
+            ')' | ']' | '}' => {
                 if depth == 0 {
                     boundary = i;
                     break;
                 }
                 depth -= 1;
-                i += 1;
             }
-            b';' | b',' | b'?' if depth == 0 => {
+            ';' | ',' | '?' if depth == 0 => {
                 boundary = i;
                 break;
             }
-            b':' if depth == 0 => {
+            ':' if depth == 0 => {
                 let is_double = bytes.get(i + 1) == Some(&b':') || (i > 0 && bytes[i - 1] == b':');
                 if !is_double {
                     boundary = i;
                     break;
                 }
-                i += 1;
             }
-            b'&' if depth == 0 && !is_python && bytes.get(i + 1) == Some(&b'&') => {
+            '&' if depth == 0 && !is_python && bytes.get(i + 1) == Some(&b'&') => {
                 boundary = i;
                 break;
             }
-            b'|' if depth == 0 && !is_python && bytes.get(i + 1) == Some(&b'|') => {
+            '|' if depth == 0 && !is_python && bytes.get(i + 1) == Some(&b'|') => {
                 boundary = i;
                 break;
             }
-            b'\n' if depth == 0 && is_python => {
+            '\n' if depth == 0 && is_python => {
                 let before_nl = text[..i].trim_end();
                 if !before_nl.ends_with('\\') {
                     boundary = i;
                     break;
                 }
-                i += 1;
             }
-            _ if depth == 0 => {
-                if is_python
-                    && (starts_kw(text, i, "and")
-                        || starts_kw(text, i, "or")
-                        || starts_kw(text, i, "if")
-                        || starts_kw(text, i, "else"))
-                {
-                    boundary = i;
-                    break;
-                }
-                i += 1;
+            _ if depth == 0
+                && is_python
+                && (starts_kw(text, code, i, "and")
+                    || starts_kw(text, code, i, "or")
+                    || starts_kw(text, code, i, "if")
+                    || starts_kw(text, code, i, "else")) =>
+            {
+                boundary = i;
+                break;
             }
-            _ => i += 1,
+            _ => {}
         }
     }
     trim_span(text, op_end, boundary)
 }
 
-fn keyword_boundary_ending_at(text: &str, end: usize, is_python: bool) -> Option<usize> {
+fn keyword_boundary_ending_at(
+    text: &str,
+    code: &[bool],
+    end: usize,
+    is_python: bool,
+) -> Option<usize> {
+    if !text.is_char_boundary(end) {
+        return None;
+    }
     let keywords: &[&str] = if is_python {
         &[
             "and", "or", "if", "elif", "while", "return", "assert", "else", "yield", "lambda",
@@ -309,9 +313,12 @@ fn keyword_boundary_ending_at(text: &str, end: usize, is_python: bool) -> Option
         ]
     };
     for kw in keywords {
-        if end >= kw.len() && &text[end - kw.len()..end] == *kw {
+        if end >= kw.len() {
             let start = end - kw.len();
-            if word_edge(text, start, end) {
+            if text.get(start..end) == Some(*kw)
+                && code[start..end].iter().all(|bit| *bit)
+                && word_edge(text, start, end)
+            {
                 return Some(end);
             }
         }
@@ -319,12 +326,21 @@ fn keyword_boundary_ending_at(text: &str, end: usize, is_python: bool) -> Option
     None
 }
 
-fn starts_kw(text: &str, at: usize, kw: &str) -> bool {
-    text[at..].starts_with(kw) && word_edge(text, at, at + kw.len())
+fn starts_kw(text: &str, code: &[bool], at: usize, kw: &str) -> bool {
+    let end = at + kw.len();
+    text.get(at..end) == Some(kw)
+        && code
+            .get(at..end)
+            .is_some_and(|bits| bits.iter().all(|bit| *bit))
+        && word_edge(text, at, end)
 }
 
 fn trim_span(text: &str, start: usize, end: usize) -> Option<(usize, usize)> {
-    if start >= end || end > text.len() {
+    if start >= end
+        || end > text.len()
+        || !text.is_char_boundary(start)
+        || !text.is_char_boundary(end)
+    {
         return None;
     }
     let slice = &text[start..end];
@@ -354,7 +370,9 @@ fn valid_clause(clause: &str, is_python: bool) -> bool {
 }
 
 fn is_let_chain_lhs(text: &str, eq_pos: usize) -> bool {
-    let prefix = &text[..eq_pos];
+    let Some(prefix) = text.get(..eq_pos) else {
+        return false;
+    };
     let stmt_start = prefix
         .rfind([';', '{', '}', '\n'])
         .map(|pos| pos + 1)
@@ -380,7 +398,10 @@ fn is_let_chain_lhs(text: &str, eq_pos: usize) -> bool {
 }
 
 fn word_edge(text: &str, start: usize, end: usize) -> bool {
-    let ident = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+    if !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+        return false;
+    }
+    let ident = |ch: char| ch.is_alphanumeric() || ch == '_';
     let before = if start == 0 {
         None
     } else {
@@ -453,5 +474,68 @@ mod tests {
         assert!(applied.iter().any(|s| s.contains("if is_owner and True:")));
         assert!(applied.iter().any(|s| s.contains("if is_owner and False:")));
         assert_eq!(mutants.len(), 4);
+    }
+
+    #[test]
+    fn handles_utf8_identifiers_and_strings_without_panicking_across_languages() {
+        use crate::operators::{scan_set, OperatorSet};
+
+        // Python: exact Round-1 crash repro + tight `and(b)or` outer-loop continue + UTF-8 string.
+        let py = "def ok(café, b, c):\n    msg = \"héllo and 🚀\"\n    if café == \"café or ño\" and(b)or c:\n        return café and b\n    return False\n";
+        let py_mcdc = mcdc_mutants("src/check.py", py);
+        assert!(py_mcdc
+            .iter()
+            .any(|m| m.original == "café" && m.replacement == "True"));
+        assert!(py_mcdc
+            .iter()
+            .any(|m| m.original == "café" && m.replacement == "False"));
+        assert!(py_mcdc
+            .iter()
+            .any(|m| m.original == "café == \"café or ño\""));
+        assert!(py_mcdc.iter().any(|m| m.original == "(b)"));
+        assert!(py_mcdc.iter().any(|m| m.original == "c"));
+        for m in &py_mcdc {
+            let _ = apply(py, m.start, m.end, &m.replacement);
+        }
+        assert!(!scan_set("src/check.py", py, OperatorSet::Mcdc).is_empty());
+
+        // Rust: Unicode identifiers ending with ASCII (`café_x`) and non-ASCII (`café`) + UTF-8 literal.
+        let rust = "pub fn ok(café: bool, café_x: &str) -> bool {\n    let s = \"日本語 && 🚀\";\n    café && café_x == s\n}\n";
+        let rust_all = scan_set("src/check.rs", rust, OperatorSet::Mcdc);
+        assert!(rust_all
+            .iter()
+            .any(|m| m.op == MCDC_TRUE && m.original == "café"));
+        assert!(rust_all
+            .iter()
+            .any(|m| m.op == MCDC_FALSE && m.original == "café_x == s"));
+        for m in &rust_all {
+            let _ = apply(rust, m.start, m.end, &m.replacement);
+        }
+
+        // TypeScript: Unicode identifiers + UTF-8 template string + `&&` inside string literal.
+        let ts = "export function ok(café: boolean, b: boolean): boolean {\n  const tag = `café ${b}`;\n  return café && tag !== \"héllo && 🚀\";\n}\n";
+        let ts_all = scan_set("src/check.ts", ts, OperatorSet::Mcdc);
+        assert!(ts_all
+            .iter()
+            .any(|m| m.op == MCDC_TRUE && m.original == "café"));
+        assert!(ts_all
+            .iter()
+            .any(|m| m.op == MCDC_FALSE && m.original == "tag !== \"héllo && 🚀\""));
+        for m in &ts_all {
+            let _ = apply(ts, m.start, m.end, &m.replacement);
+        }
+
+        // Go: Unicode identifiers + UTF-8 string literal.
+        let go = "package auth\nfunc ok(café bool, b string) bool {\n\treturn café && b == \"naïve || 🚀\"\n}\n";
+        let go_all = scan_set("src/check.go", go, OperatorSet::Mcdc);
+        assert!(go_all
+            .iter()
+            .any(|m| m.op == MCDC_TRUE && m.original == "café"));
+        assert!(go_all
+            .iter()
+            .any(|m| m.op == MCDC_FALSE && m.original == "b == \"naïve || 🚀\""));
+        for m in &go_all {
+            let _ = apply(go, m.start, m.end, &m.replacement);
+        }
     }
 }

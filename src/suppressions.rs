@@ -32,11 +32,6 @@ impl SuppressionHit {
 }
 
 const SKIP_PATTERNS: &[&str] = &[
-    "#[ignore]",
-    "#[ignore =",
-    "#[ignore=",
-    "#[ignore(",
-    ".skip(",
     "xit(",
     "xtest(",
     "xdescribe(",
@@ -52,6 +47,10 @@ const SKIP_PATTERNS: &[&str] = &[
     "[Ignore",
     "Skip =",
     "Skip=",
+    "--no-verify",
+    "@ts-ignore",
+    "@ts-expect-error",
+    "eslint-disable",
 ];
 
 const ASSERTION_PATTERNS: &[&str] = &[
@@ -168,8 +167,7 @@ pub fn scan_diff(package: &Path, diff: &str) -> Vec<SuppressionHit> {
             if !is_test {
                 continue;
             }
-            let code_line = strip_comment(added);
-            if let Some(pattern) = find_skip_pattern(code_line) {
+            for pattern in find_suppression_patterns(added) {
                 hits.push(SuppressionHit {
                     file: current_file.clone(),
                     line: line_no,
@@ -178,6 +176,7 @@ pub fn scan_diff(package: &Path, diff: &str) -> Vec<SuppressionHit> {
                     snippet: trim_snippet(added),
                 });
             }
+            let code_line = strip_comment(added);
             if find_assertion_pattern(code_line).is_some() {
                 hunk_added_assertions += 1;
             }
@@ -238,11 +237,138 @@ fn strip_comment(line: &str) -> &str {
     trimmed
 }
 
-fn find_skip_pattern(line: &str) -> Option<&'static str> {
-    if line.is_empty() {
-        return None;
+fn find_suppression_patterns(line: &str) -> Vec<&'static str> {
+    if line.trim().is_empty() {
+        return Vec::new();
     }
-    SKIP_PATTERNS.iter().copied().find(|pat| line.contains(pat))
+    let mut matched = Vec::new();
+    if has_rust_attr(line, "ignore", b"]=(") {
+        matched.push("#[ignore]");
+    }
+    if has_rust_attr(line, "allow", b"(") {
+        matched.push("#[allow(");
+    }
+    let lower = line.to_ascii_lowercase();
+    if has_hash_noqa(&lower) {
+        matched.push("# noqa");
+    }
+    if lower.contains("gitleaks:allow") {
+        matched.push("gitleaks:allow");
+    }
+    if has_type_ignore(&lower) {
+        matched.push("# type: ignore");
+    }
+    if has_nolint(&lower) {
+        matched.push("//nolint");
+    }
+    if has_standalone_dot_skip(line) {
+        matched.push(".skip(");
+    }
+    for &pat in SKIP_PATTERNS {
+        if line.contains(pat) {
+            matched.push(pat);
+        }
+    }
+    matched
+}
+
+fn has_rust_attr(line: &str, name: &str, allowed_next: &[u8]) -> bool {
+    for (idx, _) in line.match_indices('#') {
+        let mut rest = line[idx + 1..].trim_start();
+        if let Some(inner) = rest.strip_prefix('!') {
+            rest = inner.trim_start();
+        }
+        let Some(after_bracket) = rest.strip_prefix('[') else {
+            continue;
+        };
+        let Some(after_name) = after_bracket.trim_start().strip_prefix(name) else {
+            continue;
+        };
+        if after_name
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
+        {
+            continue;
+        }
+        let next = after_name.trim_start().as_bytes().first().copied();
+        if next.is_some_and(|byte| allowed_next.contains(&byte)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_hash_noqa(lower: &str) -> bool {
+    for (idx, _) in lower.match_indices('#') {
+        let rest = lower[idx + 1..].trim_start();
+        if let Some(after) = rest.strip_prefix("noqa") {
+            if !after
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_type_ignore(lower: &str) -> bool {
+    for (idx, _) in lower.match_indices('#') {
+        let rest = lower[idx + 1..].trim_start();
+        let Some(after_type) = rest.strip_prefix("type") else {
+            continue;
+        };
+        let Some(after_colon) = after_type.trim_start().strip_prefix(':') else {
+            continue;
+        };
+        let Some(after_ignore) = after_colon.trim_start().strip_prefix("ignore") else {
+            continue;
+        };
+        if !after_ignore
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_nolint(lower: &str) -> bool {
+    for (idx, _) in lower.match_indices("//") {
+        let rest = lower[idx + 2..].trim_start();
+        if let Some(after) = rest.strip_prefix("nolint") {
+            if !after
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_standalone_dot_skip(line: &str) -> bool {
+    for (idx, _) in line.match_indices(".skip(") {
+        let before = &line[..idx];
+        let is_py_skip = before.ends_with("@pytest.mark")
+            || before.ends_with("@unittest")
+            || (before.ends_with("pytest")
+                && !before[..before.len() - "pytest".len()]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|ch| ch.is_alphanumeric() || ch == '_'));
+        if !is_py_skip {
+            return true;
+        }
+    }
+    false
 }
 
 fn find_assertion_pattern(line: &str) -> Option<&'static str> {
@@ -335,6 +461,62 @@ diff --git a/tests/math_test.rs b/tests/math_test.rs
 +    assert_eq!(add(1, 2), 3, \"sum mismatch\");
 ";
         assert!(scan_diff(&dir, diff).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flags_rust_attr_whitespace_case_variants_and_all_patterns_on_one_line() {
+        let dir = crate::testdir::TempDir::new("supp-adv");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("tests")).unwrap();
+        let diff = "\
+diff --git a/tests/guard_test.rs b/tests/guard_test.rs
+--- a/tests/guard_test.rs
++++ b/tests/guard_test.rs
+@@ -1,0 +2,7 @@
++#[ ignore ]
++#[  ignore  ]
++#[ allow(dead_code) ]
++#![ allow ( unused ) ]
++#[ ignore ] #[ allow(dead_code) ] // GITLEAKS:ALLOW
++#[ignore] --no-verify
++#[ignore_custom]
+diff --git a/tests/test_lint.py b/tests/test_lint.py
+--- a/tests/test_lint.py
++++ b/tests/test_lint.py
+@@ -1,0 +2,5 @@
++# NOQA
++x = bad()  # TYPE: IGNORE[arg-type]
++TOKEN = 'x'  # GITLEAKS:ALLOW
++y = bad()  # NOQA: F401  # type: ignore  # GITLEAKS:ALLOW
++# noqabar and # type: ignored should not trigger
+";
+        let hits = scan_diff(&dir, diff);
+        let rs_at = |line: u32| -> Vec<&'static str> {
+            hits.iter()
+                .filter(|h| h.file == "tests/guard_test.rs" && h.line == line)
+                .map(|h| h.pattern)
+                .collect()
+        };
+        assert_eq!(rs_at(2), vec!["#[ignore]"]);
+        assert_eq!(rs_at(3), vec!["#[ignore]"]);
+        assert_eq!(rs_at(4), vec!["#[allow("]);
+        assert_eq!(rs_at(5), vec!["#[allow("]);
+        assert_eq!(rs_at(6), vec!["#[ignore]", "#[allow(", "gitleaks:allow"]);
+        assert_eq!(rs_at(7), vec!["#[ignore]", "--no-verify"]);
+        assert!(rs_at(8).is_empty(), "unrelated attribute must not match");
+
+        let py_at = |line: u32| -> Vec<&'static str> {
+            hits.iter()
+                .filter(|h| h.file == "tests/test_lint.py" && h.line == line)
+                .map(|h| h.pattern)
+                .collect()
+        };
+        assert_eq!(py_at(2), vec!["# noqa"]);
+        assert_eq!(py_at(3), vec!["# type: ignore"]);
+        assert_eq!(py_at(4), vec!["gitleaks:allow"]);
+        assert_eq!(py_at(5), vec!["# noqa", "gitleaks:allow", "# type: ignore"]);
+        assert!(py_at(6).is_empty(), "partial word prefix must not match");
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -888,10 +888,12 @@ fn has_left_operand(text: &str, index: usize) -> bool {
     if "(,={;[:!|&<>+-*/%^~".contains(last) {
         return false;
     }
-    if last.is_ascii_alphanumeric() || last == '_' {
+    if last.is_alphanumeric() || last == '_' {
         let start = before
-            .rfind(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
-            .map(|at| at + 1)
+            .char_indices()
+            .rev()
+            .find(|&(_, ch)| !(ch.is_alphanumeric() || ch == '_'))
+            .map(|(at, ch)| at + ch.len_utf8())
             .unwrap_or(0);
         return !matches!(
             &before[start..],

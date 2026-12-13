@@ -1051,8 +1051,10 @@ fn enclosing_function(text: &str, offset: usize) -> Option<String> {
     let open = open?;
     let name_part = head[..open].trim_end();
     let start = name_part
-        .rfind(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '$'))
-        .map(|pos| pos + 1)
+        .char_indices()
+        .rev()
+        .find(|&(_, ch)| !(ch.is_alphanumeric() || ch == '_' || ch == '$'))
+        .map(|(pos, ch)| pos + ch.len_utf8())
         .unwrap_or(0);
     let name = &name_part[start..];
     (!name.is_empty()).then(|| name.to_string())
