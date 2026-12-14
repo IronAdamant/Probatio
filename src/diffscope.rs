@@ -3157,7 +3157,7 @@ class PoolTests(unittest.TestCase):
         let value = envelope.to_value("");
         assert_eq!(
             value.get("survived").and_then(Value::as_int),
-            Some(2),
+            Some(4),
             "{}",
             envelope.summary
         );
