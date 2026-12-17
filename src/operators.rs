@@ -218,7 +218,7 @@ pub fn scan(file: &str, text: &str, wide: bool) -> Vec<Mutant> {
                 }
             }
         }
-        if let Some(op) = match_at(text, &code, index, kind) {
+        if let Some(op) = match_at(text, &code, index, kind, crate::mcdc::is_cpp_file(file)) {
             let end = index + op.original.len();
             push_mutant(&mut found, file, text, index, end, op.op, op.replacement);
             index = end;
@@ -810,7 +810,13 @@ fn is_dotted_name(text: &str) -> bool {
         })
 }
 
-fn match_at<'a>(text: &str, code: &[bool], index: usize, kind: Kind) -> Option<&'a Op> {
+fn match_at<'a>(
+    text: &str,
+    code: &[bool],
+    index: usize,
+    kind: Kind,
+    is_cpp: bool,
+) -> Option<&'a Op> {
     if kind == Kind::Python {
         for word in PYTHON_BOOL {
             if !text[index..].starts_with(word.original) {
@@ -831,7 +837,7 @@ fn match_at<'a>(text: &str, code: &[bool], index: usize, kind: Kind) -> Option<&
         if !code[index..end].iter().all(|bit| *bit) {
             continue;
         }
-        if blocked(text, index, op.original) {
+        if blocked(text, code, index, op.original, is_cpp) {
             continue;
         }
         return Some(op);
@@ -849,7 +855,7 @@ fn match_at<'a>(text: &str, code: &[bool], index: usize, kind: Kind) -> Option<&
     None
 }
 
-fn blocked(text: &str, index: usize, original: &str) -> bool {
+fn blocked(text: &str, code: &[bool], index: usize, original: &str, is_cpp: bool) -> bool {
     let prev = text[..index].chars().next_back().unwrap_or(' ');
     let next = text[index + original.len()..].chars().next().unwrap_or(' ');
     match original {
@@ -871,7 +877,12 @@ fn blocked(text: &str, index: usize, original: &str) -> bool {
         "<=" => prev == '<' || next == '>' || next == '=',
         ">=" => prev == '>' || next == '=',
         "==" | "!=" | "===" | "!==" => next == '=',
-        "&&" => next == '&' || prev == '&' || !has_left_operand(text, index),
+        "&&" => {
+            next == '&'
+                || prev == '&'
+                || !has_left_operand(text, index)
+                || (is_cpp && crate::mcdc::is_cpp_rvalue_ref(text, code, index))
+        }
         "||" => next == '|' || prev == '|' || !has_left_operand(text, index),
         _ => false,
     }

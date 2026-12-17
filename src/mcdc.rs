@@ -18,6 +18,7 @@ pub fn mcdc_mutants(file: &str, text: &str) -> Vec<Mutant> {
         .and_then(|item| item.to_str())
         .map(|item| item.to_ascii_lowercase());
     let is_python = ext.as_deref() == Some("py");
+    let is_cpp = is_cpp_file(file);
     if matches!(
         ext.as_deref(),
         Some("cob" | "cbl" | "cobol" | "s" | "asm" | "nasm" | "yasm")
@@ -25,7 +26,7 @@ pub fn mcdc_mutants(file: &str, text: &str) -> Vec<Mutant> {
         return Vec::new();
     }
     let code = code_mask(file, text);
-    let ops = find_bool_ops(text, &code, is_python);
+    let ops = find_bool_ops(text, &code, is_python, is_cpp);
     let mut clauses: Vec<(usize, usize)> = Vec::new();
     for (op_start, op_end) in ops {
         if let Some(span) = extract_left_clause(text, &code, op_start, is_python) {
@@ -69,7 +70,12 @@ pub fn mcdc_mutants(file: &str, text: &str) -> Vec<Mutant> {
     found
 }
 
-fn find_bool_ops(text: &str, code: &[bool], is_python: bool) -> Vec<(usize, usize)> {
+fn find_bool_ops(
+    text: &str,
+    code: &[bool],
+    is_python: bool,
+    is_cpp: bool,
+) -> Vec<(usize, usize)> {
     let mut ops = Vec::new();
     let mut i = 0;
     'scan: while i < text.len() {
@@ -95,7 +101,7 @@ fn find_bool_ops(text: &str, code: &[bool], is_python: bool) -> Vec<(usize, usiz
             i += step;
         } else if (text[i..].starts_with("&&") || text[i..].starts_with("||"))
             && code.get(i + 1).copied().unwrap_or(false)
-            && !is_blocked_clike_op(text, i, &text[i..i + 2])
+            && !is_blocked_clike_op(text, code, i, &text[i..i + 2], is_cpp)
         {
             ops.push((i, i + 2));
             i += 2;
@@ -106,7 +112,13 @@ fn find_bool_ops(text: &str, code: &[bool], is_python: bool) -> Vec<(usize, usiz
     ops
 }
 
-fn is_blocked_clike_op(text: &str, index: usize, op: &str) -> bool {
+fn is_blocked_clike_op(
+    text: &str,
+    code: &[bool],
+    index: usize,
+    op: &str,
+    is_cpp: bool,
+) -> bool {
     let prev = text[..index].chars().next_back().unwrap_or(' ');
     let next = text[index + 2..].chars().next().unwrap_or(' ');
     if op == "&&" && (prev == '&' || next == '&') {
@@ -145,7 +157,293 @@ fn is_blocked_clike_op(text: &str, index: usize, op: &str) -> bool {
             return true;
         }
     }
+    if is_cpp && op == "&&" && is_cpp_rvalue_ref(text, code, index) {
+        return true;
+    }
     false
+}
+
+pub(crate) fn is_cpp_file(file: &str) -> bool {
+    matches!(
+        std::path::Path::new(file)
+            .extension()
+            .and_then(|item| item.to_str())
+            .map(|item| item.to_ascii_lowercase())
+            .as_deref(),
+        Some("cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "h" | "ipp" | "tpp" | "inl")
+    )
+}
+
+/// True when `&&` at `index` in a C++ file is an rvalue/forwarding reference (`T&&`, `auto&&`,
+/// `void f() &&`, `static_cast<T&&>(x)`, `for (T&& item : xs)`, `T&& ref = ...`) rather than a
+/// boolean `&&` operator.
+pub(crate) fn is_cpp_rvalue_ref(text: &str, code: &[bool], index: usize) -> bool {
+    let bytes = text.as_bytes();
+    let before = text[..index].trim_end();
+    // 1. Built-in C++ type/qualifier keyword directly before `&&` (e.g. `auto&&`, `int&&`, `const&&`).
+    if let Some((word, word_start)) = last_ident(before) {
+        if is_cpp_type_keyword(word) {
+            return true;
+        }
+        // Skip namespace qualification `ns::Type&&` to check leading `const`/`typename`/`struct`/etc.
+        let mut head = before[..word_start].trim_end();
+        while let Some(stripped) = head.strip_suffix("::") {
+            let trimmed = stripped.trim_end();
+            match last_ident(trimmed) {
+                Some((_, prev_start)) => head = trimmed[..prev_start].trim_end(),
+                None => break,
+            }
+        }
+        if let Some((qual, _)) = last_ident(head) {
+            if is_cpp_decl_prefix(qual) {
+                return true;
+            }
+        }
+    }
+    // 2. Immediately after `&&`: punctuation or ref-qualifier keyword that cannot start a boolean RHS.
+    let after_start = skip_ws_code(bytes, code, index + 2);
+    if after_start >= bytes.len() {
+        return true;
+    }
+    let next_byte = bytes[after_start];
+    if matches!(next_byte, b')' | b',' | b'>' | b';' | b'=' | b'{')
+        || (next_byte == b'-' && bytes.get(after_start + 1) == Some(&b'>'))
+    {
+        return true;
+    }
+    if let Some((word, word_end)) = first_ident(text, after_start) {
+        if matches!(
+            word,
+            "const" | "volatile" | "noexcept" | "override" | "final" | "requires"
+        ) {
+            return true;
+        }
+        let post = skip_ws_code(bytes, code, word_end);
+        // `T&& x = ...` (single `=`, not `==`): boolean `&&` result is a prvalue and cannot be assigned.
+        if post < bytes.len()
+            && bytes[post] == b'='
+            && bytes.get(post + 1) != Some(&b'=')
+        {
+            return true;
+        }
+        // Check enclosing `(...)` for parameter lists, lambdas, and range-for loops.
+        if let Some(open) = enclosing_open_paren(bytes, code, index) {
+            let pre_paren = text[..open].trim_end();
+            // Lambda `[](T&& x)` or `[&](T&& x)`.
+            if pre_paren.ends_with(']') {
+                return true;
+            }
+            if let Some((callee, callee_start)) = last_ident(pre_paren) {
+                // Range-for `for (T&& x : items)`.
+                if callee == "for" && post < bytes.len() && bytes[post] == b':' {
+                    return true;
+                }
+                // Control/expression contexts are boolean conditions, never parameter lists.
+                if is_cpp_expr_paren(callee) {
+                    return false;
+                }
+                if let Some(close) = matching_close_paren(bytes, code, open) {
+                    let after_close = skip_ws_code(bytes, code, close + 1);
+                    if after_close < bytes.len() {
+                        let ch = bytes[after_close];
+                        if matches!(ch, b'{' | b':')
+                            || (ch == b'-' && bytes.get(after_close + 1) == Some(&b'>'))
+                        {
+                            return true;
+                        }
+                        if ch == b'=' {
+                            let rhs = text[after_close + 1..].trim_start();
+                            if rhs.starts_with("default")
+                                || rhs.starts_with("delete")
+                                || rhs.starts_with('0')
+                            {
+                                return true;
+                            }
+                        }
+                        if let Some((kw, _)) = first_ident(text, after_close) {
+                            if matches!(
+                                kw,
+                                "const" | "volatile" | "noexcept" | "override" | "final" | "requires"
+                            ) {
+                                return true;
+                            }
+                        }
+                        if ch == b';' && has_decl_before_name(&text[..callee_start]) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_cpp_type_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "auto"
+            | "const"
+            | "volatile"
+            | "void"
+            | "bool"
+            | "char"
+            | "char8_t"
+            | "char16_t"
+            | "char32_t"
+            | "wchar_t"
+            | "short"
+            | "int"
+            | "long"
+            | "signed"
+            | "unsigned"
+            | "float"
+            | "double"
+            | "typename"
+            | "class"
+            | "struct"
+            | "enum"
+            | "union"
+    )
+}
+
+fn is_cpp_decl_prefix(word: &str) -> bool {
+    matches!(
+        word,
+        "const"
+            | "volatile"
+            | "typename"
+            | "struct"
+            | "class"
+            | "enum"
+            | "union"
+            | "mutable"
+            | "static"
+            | "thread_local"
+            | "constexpr"
+            | "constinit"
+            | "inline"
+            | "extern"
+            | "catch"
+    )
+}
+
+fn is_cpp_expr_paren(word: &str) -> bool {
+    matches!(
+        word,
+        "if" | "while"
+            | "switch"
+            | "return"
+            | "sizeof"
+            | "alignof"
+            | "decltype"
+            | "static_assert"
+            | "assert"
+            | "typeid"
+            | "co_return"
+            | "co_await"
+            | "co_yield"
+    )
+}
+
+fn has_decl_before_name(prefix: &str) -> bool {
+    let trimmed = prefix.trim_end();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let last = trimmed.as_bytes()[trimmed.len() - 1];
+    if matches!(last, b'*' | b'&' | b'>' | b'~') {
+        return true;
+    }
+    if trimmed.ends_with("::") {
+        return true;
+    }
+    let Some((word, _)) = last_ident(trimmed) else {
+        return false;
+    };
+    !matches!(
+        word,
+        "return" | "throw" | "co_return" | "co_yield" | "co_await" | "delete" | "new" | "case"
+    )
+}
+
+fn last_ident(text: &str) -> Option<(&str, usize)> {
+    let trimmed = text.trim_end();
+    let end = trimmed.len();
+    if end == 0 {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if !(bytes[end - 1].is_ascii_alphanumeric() || bytes[end - 1] == b'_') {
+        return None;
+    }
+    let mut start = end;
+    while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+        start -= 1;
+    }
+    Some((&trimmed[start..end], start))
+}
+
+fn first_ident(text: &str, start: usize) -> Option<(&str, usize)> {
+    let bytes = text.as_bytes();
+    if start >= bytes.len() || !(bytes[start].is_ascii_alphabetic() || bytes[start] == b'_') {
+        return None;
+    }
+    let mut end = start + 1;
+    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+        end += 1;
+    }
+    Some((&text[start..end], end))
+}
+
+fn skip_ws_code(bytes: &[u8], code: &[bool], mut at: usize) -> usize {
+    while at < bytes.len() && (!code[at] || bytes[at].is_ascii_whitespace()) {
+        at += 1;
+    }
+    at
+}
+
+fn enclosing_open_paren(bytes: &[u8], code: &[bool], from: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut i = from;
+    while i > 0 {
+        i -= 1;
+        if !code[i] {
+            continue;
+        }
+        match bytes[i] {
+            b')' => depth += 1,
+            b'(' => {
+                if depth == 0 {
+                    return Some(i);
+                }
+                depth -= 1;
+            }
+            b';' | b'{' | b'}' if depth == 0 => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn matching_close_paren(bytes: &[u8], code: &[bool], open: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for (i, byte) in bytes.iter().enumerate().skip(open) {
+        if !code[i] {
+            continue;
+        }
+        match byte {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn extract_left_clause(
@@ -253,6 +551,11 @@ fn extract_right_clause(
                 depth -= 1;
             }
             ';' | ',' | '?' if depth == 0 => {
+                boundary = i;
+                break;
+            }
+            '=' if depth == 0 && !is_python && bytes.get(i + 1) == Some(&b'>') => {
+                // Stop before Rust match-arm / lambda fat arrow `=>`.
                 boundary = i;
                 break;
             }
@@ -537,5 +840,85 @@ mod tests {
         for m in &go_all {
             let _ = apply(go, m.start, m.end, &m.replacement);
         }
+    }
+
+    /// Finding 6 (2026-12-16): Rust match guard `Some(v) if v > 0 && allowed => v,` must stop the
+    /// right clause before `=>`, and C++ `T&&` rvalue/forwarding references must not be treated as
+    /// boolean `&&` while real C++ boolean `&&` conditions keep working.
+    #[test]
+    fn rust_match_guard_stops_before_fat_arrow_and_cpp_rvalue_refs_are_skipped() {
+        let rust = "\
+pub fn pick(opt: Option<i32>, allowed: bool) -> i32 {
+    match opt {
+        Some(v) if v > 0 && allowed => v,
+        _ => 0,
+    }
+}
+";
+        let rust_mutants = mcdc_mutants("src/guard.rs", rust);
+        let originals: Vec<&str> = rust_mutants.iter().map(|m| m.original.as_str()).collect();
+        assert_eq!(
+            originals,
+            vec!["v > 0", "v > 0", "allowed", "allowed"],
+            "{originals:?}"
+        );
+        for m in &rust_mutants {
+            let mutated = apply(rust, m.start, m.end, &m.replacement);
+            assert!(
+                mutated.contains("=> v,"),
+                "match arm fat arrow was broken: {mutated}"
+            );
+        }
+
+        let cpp = "\
+#include <utility>
+template <typename T>
+void sink(T&& value) {
+    auto&& alias = std::forward<T&&>(value);
+    for (auto&& item : alias) {
+        (void)item;
+    }
+}
+struct Box {
+    Box(Box&& other) noexcept = default;
+    void take(const Box&& b);
+    void run() const && noexcept {}
+};
+auto fn = [](Box&& b) { return &b; };
+bool check(bool a, bool b) {
+    if (a && b) {
+        return true;
+    }
+    return a && b;
+}
+";
+        let cpp_mutants = mcdc_mutants("src/box.cpp", cpp);
+        let cpp_lines: Vec<(u32, &str)> = cpp_mutants
+            .iter()
+            .map(|m| (m.line, m.original.as_str()))
+            .collect();
+        // Only lines 16 (`if (a && b)`) and 19 (`return a && b;`) should yield MC/DC clauses.
+        assert_eq!(
+            cpp_lines,
+            vec![
+                (16, "a"),
+                (16, "a"),
+                (16, "b"),
+                (16, "b"),
+                (19, "a"),
+                (19, "a"),
+                (19, "b"),
+                (19, "b"),
+            ],
+            "unexpected C++ rvalue-ref mutants: {cpp_lines:?}"
+        );
+        let cpp_core = crate::operators::scan("src/box.cpp", cpp, false);
+        assert!(
+            cpp_core
+                .iter()
+                .filter(|m| m.original == "&&")
+                .all(|m| matches!(m.line, 16 | 19)),
+            "core && operator mutated C++ rvalue ref: {cpp_core:?}"
+        );
     }
 }

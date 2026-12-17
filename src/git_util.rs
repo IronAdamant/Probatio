@@ -1,9 +1,10 @@
-//! Git subprocess helpers with universal `--no-optional-locks` and Contract 3 provenance.
+//! Git subprocess helpers with universal `--no-optional-locks` and working-tree provenance.
 //!
 //! Every production `git` spawn in Probatio goes through `git_cmd` so read-only queries never
 //! contend on `.git/index.lock`. Provenance (`git_commit` + `git_tree`) uses a private temporary
-//! `GIT_INDEX_FILE` so uncommitted working-tree changes are hashed accurately without touching
-//! the repository's real `.git/index`.
+//! `GIT_INDEX_FILE` and `GIT_OBJECT_DIRECTORY` (reading the repo's own objects via
+//! `GIT_ALTERNATE_OBJECT_DIRECTORIES`) so uncommitted working-tree changes are hashed accurately
+//! without modifying `.git/index` or writing unreachable objects into `.git/objects`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -92,17 +93,23 @@ pub fn compute_provenance(repo: &Path, pinned_commit: Option<&str>) -> Provenanc
 }
 
 /// Compute the 40-char lowercase hex tree OID of `repo`'s working tree using a private
-/// temporary `GIT_INDEX_FILE` so the repo's real `.git/index` is never modified or locked.
+/// temporary `GIT_INDEX_FILE` and `GIT_OBJECT_DIRECTORY` (with the repository's real objects dir
+/// read-only via `GIT_ALTERNATE_OBJECT_DIRECTORIES`), so neither `.git/index` nor `.git/objects`
+/// is modified or left with unreachable objects.
 pub fn worktree_tree(repo: &Path) -> Option<String> {
-    let real_index = git_index_path(repo);
-    let temp = TempIndex::fresh();
+    let real_index = git_path(repo, "index");
+    let real_objects = git_path(repo, "objects")?;
+    let temp = TempGit::fresh()?;
     if let Some(index_path) = real_index {
         if index_path.is_file() {
-            fs::copy(&index_path, &temp.path).ok()?;
+            fs::copy(&index_path, &temp.index).ok()?;
         }
     }
+    let alternates = alternate_object_dirs(&real_objects);
     let add = git_cmd(repo)
-        .env("GIT_INDEX_FILE", &temp.path)
+        .env("GIT_INDEX_FILE", &temp.index)
+        .env("GIT_OBJECT_DIRECTORY", &temp.objects)
+        .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &alternates)
         .args(["add", "-A"])
         .output()
         .ok()?;
@@ -110,7 +117,9 @@ pub fn worktree_tree(repo: &Path) -> Option<String> {
         return None;
     }
     let tree = git_cmd(repo)
-        .env("GIT_INDEX_FILE", &temp.path)
+        .env("GIT_INDEX_FILE", &temp.index)
+        .env("GIT_OBJECT_DIRECTORY", &temp.objects)
+        .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &alternates)
         .arg("write-tree")
         .output()
         .ok()?;
@@ -123,8 +132,19 @@ pub fn worktree_tree(repo: &Path) -> Option<String> {
     is_hex_oid(&oid).then_some(oid)
 }
 
-fn git_index_path(repo: &Path) -> Option<PathBuf> {
-    let raw = git_output(repo, &["rev-parse", "--git-path", "index"]).ok()?;
+fn alternate_object_dirs(real_objects: &Path) -> std::ffi::OsString {
+    let mut dirs = std::ffi::OsString::from(real_objects);
+    if let Some(existing) = std::env::var_os("GIT_ALTERNATE_OBJECT_DIRECTORIES") {
+        if !existing.is_empty() {
+            dirs.push(if cfg!(windows) { ";" } else { ":" });
+            dirs.push(existing);
+        }
+    }
+    dirs
+}
+
+fn git_path(repo: &Path, entry: &str) -> Option<PathBuf> {
+    let raw = git_output(repo, &["rev-parse", "--git-path", entry]).ok()?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -150,23 +170,32 @@ pub fn is_hex_oid(text: &str) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-struct TempIndex {
-    path: PathBuf,
+struct TempGit {
+    dir: PathBuf,
+    index: PathBuf,
+    objects: PathBuf,
 }
 
-impl TempIndex {
-    fn fresh() -> TempIndex {
+impl TempGit {
+    fn fresh() -> Option<TempGit> {
         let seq = TEMP_INDEX_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let path = std::env::temp_dir().join(format!("probatio-idx-{pid}-{seq}.idx"));
-        let _ = fs::remove_file(&path);
-        TempIndex { path }
+        let dir = std::env::temp_dir().join(format!("probatio-git-{pid}-{seq}"));
+        let _ = fs::remove_dir_all(&dir);
+        let objects = dir.join("objects");
+        fs::create_dir_all(&objects).ok()?;
+        let index = dir.join("index");
+        Some(TempGit {
+            dir,
+            index,
+            objects,
+        })
     }
 }
 
-impl Drop for TempIndex {
+impl Drop for TempGit {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        let _ = fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -204,13 +233,16 @@ mod tests {
         assert_eq!(clean.git_tree.as_deref(), Some(head_tree.as_str()));
         assert!(clean.timestamp > 0);
 
-        // Make an uncommitted edit and verify real .git/index stays staged-empty while git_tree changes.
+        // Make an uncommitted edit and an untracked file, and verify real .git/index AND
+        // .git/objects stay completely untouched (Finding 12) while git_tree changes.
         let index_before = fs::read(dir.join(".git/index")).unwrap();
+        let objects_before = list_files_recursive(&dir.join(".git/objects"));
         fs::write(
             dir.join("src/a.rs"),
             "pub fn ok(n: i32) -> bool { n >= 1 }\n",
         )
         .unwrap();
+        fs::write(dir.join("src/new_file.rs"), "pub fn extra() -> i32 { 7 }\n").unwrap();
         let dirty = compute_provenance(&dir, None);
         assert_eq!(dirty.git_commit.as_deref(), Some(head.as_str()));
         assert_ne!(dirty.git_tree.as_deref(), Some(head_tree.as_str()));
@@ -219,6 +251,11 @@ mod tests {
             index_before,
             "real .git/index must not be modified"
         );
+        assert_eq!(
+            list_files_recursive(&dir.join(".git/objects")),
+            objects_before,
+            "real .git/objects must not receive unreachable blobs or trees"
+        );
         // Once committed, HEAD^{tree} equals the dirty git_tree captured before commit!
         git_ok(&dir, &["add", "."]);
         git_ok(&dir, &["commit", "-q", "-m", "edit"]);
@@ -226,7 +263,47 @@ mod tests {
             .trim()
             .to_string();
         assert_eq!(dirty.git_tree.as_deref(), Some(new_tree.as_str()));
+
+        // Linked worktree: shared .git/objects must also stay untouched.
+        let wt_dir = crate::testdir::TempDir::new("provenance-wt");
+        let _ = fs::remove_dir_all(&wt_dir);
+        git_ok(
+            &dir,
+            &["worktree", "add", "-q", "-b", "lane", wt_dir.to_str().unwrap()],
+        );
+        let objects_before_wt = list_files_recursive(&dir.join(".git/objects"));
+        fs::write(
+            wt_dir.join("src/a.rs"),
+            "pub fn ok(n: i32) -> bool { n > 2 }\n",
+        )
+        .unwrap();
+        let wt_dirty = compute_provenance(&wt_dir, None);
+        assert_ne!(wt_dirty.git_tree.as_deref(), Some(new_tree.as_str()));
+        assert_eq!(
+            list_files_recursive(&dir.join(".git/objects")),
+            objects_before_wt,
+            "linked worktree provenance must not write into shared .git/objects"
+        );
+        let _ = git_output(&dir, &["worktree", "remove", "--force", wt_dir.to_str().unwrap()]);
+        let _ = fs::remove_dir_all(&wt_dir);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn list_files_recursive(root: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let Ok(entries) = fs::read_dir(root) else {
+            return out;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                out.extend(list_files_recursive(&path));
+            } else {
+                out.push(path);
+            }
+        }
+        out.sort();
+        out
     }
 
     #[test]
