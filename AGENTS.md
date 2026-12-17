@@ -2,7 +2,7 @@
 
 Probatio is the single-owner **mutation testing & seeded-fault verification** tool in the IronAdamant suite. It answers whether a project's existing test suite would actually fail if changed lines were subtly wrong, and emits commit/tree provenance (`run/run.json`, `receipt.json`) and `tool_ledger` records consumed by [Adsertio](https://github.com/IronAdamant/Adsertio) and fronted by [Mem-Harness](https://github.com/IronAdamant/Mem-Harness).
 
-The shipped program is the Rust binary (`cargo build --locked` writes it; `cargo test --locked` runs its suite). The TypeScript CLI was replaced by this rewrite; changelog entries through 0.3.0 and notes in `docs/` other than `docs/releasing.md` describe the legacy TypeScript program and must not be treated as the current contract. The crate version is 0.13.0, and the MCP server reports it. Read any command's exact schema from `schemas/` or `probatio schema <command>`. A changed `schemaVersion` (currently `2`) means a field moved.
+The shipped program is the Rust binary (`cargo build --locked` writes it; `cargo test --locked` runs its suite). The TypeScript CLI was replaced by this rewrite; changelog entries through 0.3.0 and notes in `docs/` other than `docs/releasing.md` describe the legacy TypeScript program and must not be treated as the current contract. The crate version is 0.14.0, and the MCP server reports it. Read any command's exact schema from `schemas/` or `probatio schema <command>`. A changed `schemaVersion` (currently `2`) means a field moved.
 
 Probatio scores a test suite. It does not replace the suite, write the missing test, fetch a toolchain, or prove a change is safe. A kill is an assertion the suite already had.
 

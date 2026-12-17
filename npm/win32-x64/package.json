@@ -1,6 +1,6 @@
 {
   "name": "@iron_adamant/probatio-win32-x64",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "description": "Probatio binary for Windows x64.",
   "license": "MIT",
   "repository": {
@@ -8,9 +8,15 @@
     "url": "git+https://github.com/IronAdamant/Probatio.git",
     "directory": "npm/win32-x64"
   },
-  "os": ["win32"],
-  "cpu": ["x64"],
-  "files": ["bin"],
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "bin"
+  ],
   "preferUnplugged": true,
   "publishConfig": {
     "access": "public"

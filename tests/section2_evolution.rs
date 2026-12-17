@@ -60,7 +60,7 @@ fn version_is_0_13_0_and_cargo_lock_has_zero_external_deps() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let (code, value) = run_probatio(&["--version"], root);
     assert_eq!(code, 0);
-    assert_eq!(value.get("summary").and_then(Value::as_str), Some("0.13.0"));
+    assert_eq!(value.get("summary").and_then(Value::as_str), Some("0.14.0"));
     let lock = fs::read_to_string(root.join("Cargo.lock")).unwrap();
     let pkg_count = lock
         .lines()
@@ -962,7 +962,7 @@ fn mcp_server_reports_0_13_0_and_preserves_all_tools_within_budget() {
             .and_then(|r| r.get("serverInfo"))
             .and_then(|s| s.get("version"))
             .and_then(Value::as_str),
-        Some("0.13.0")
+        Some("0.14.0")
     );
 
     let mut list_line = String::new();

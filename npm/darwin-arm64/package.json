@@ -1,6 +1,6 @@
 {
   "name": "probatio-darwin-arm64",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "description": "Probatio binary for macOS Apple silicon.",
   "license": "MIT",
   "repository": {
@@ -8,9 +8,15 @@
     "url": "git+https://github.com/IronAdamant/Probatio.git",
     "directory": "npm/darwin-arm64"
   },
-  "os": ["darwin"],
-  "cpu": ["arm64"],
-  "files": ["bin"],
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "files": [
+    "bin"
+  ],
   "preferUnplugged": true,
   "publishConfig": {
     "access": "public"

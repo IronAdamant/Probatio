@@ -6,7 +6,7 @@ Versions on npm, newest first. `0.4.0` was the crate version in git and was not 
 
 The version in git moved `0.1.0` at `922a301`, back to `0.0.5` at `c786540`, then `0.1.0` again at `4e0bd47`. npm never published the in-between `0.1.0` at `922a301`.
 
-## Unreleased
+## 0.14.0 (2026-12-18)
 
 From field reports and code review: lane reviewers now have a dedicated `seed_faults` tool that runs seeded faults on a scratch copy without editing the lane's tree, `ready --json` advertises reviewer tools and annotations so hosts expose them, baselines with skipped or ignored tests are mutated with skips reported instead of refused, polyglot `body-to-default` and MC/DC avoid false positives, and working-tree provenance writes nothing to `.git/objects`. `schemaVersion` stays 2.
 
