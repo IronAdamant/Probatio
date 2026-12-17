@@ -296,10 +296,14 @@ def main():
         if load_failure(trace):
             item["staticLoad"] = True
         failed.append(item)
+    skipped = [case.id() for case, _ in getattr(result, "skipped", [])]
+    executed = max(0, len(names) - len(skipped))
     report = {
-        "tests": len(names),
-        "pass": len(names) - len(failed),
+        "tests": executed,
+        "pass": max(0, executed - len(failed)),
         "fail": len(failed),
+        "skipped": len(skipped),
+        "skipped_tests": skipped,
         "failed": failed,
         "names": names,
     }

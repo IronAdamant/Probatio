@@ -15,6 +15,7 @@ pub struct Report {
     pub tests: i64,
     pub fail: i64,
     pub skipped: i64,
+    pub skipped_tests: Vec<String>,
     pub failures: Vec<Failure>,
 }
 
@@ -65,16 +66,29 @@ fn parse_line(line: &str) -> Option<Report> {
         .and_then(Value::as_int)
         .unwrap_or(failures.len() as i64);
     let skipped = value.get("skipped").and_then(Value::as_int).unwrap_or(0);
+    let skipped_tests = match value.get("skipped_tests") {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    };
     Some(Report {
         tests,
         fail,
         skipped,
+        skipped_tests,
         failures,
     })
 }
 
 pub fn judge_baseline(report: &Report) -> Baseline {
-    if report.skipped > 0 {
+    judge_baseline_strict(report, false)
+}
+
+pub fn judge_baseline_strict(report: &Report, strict_skips: bool) -> Baseline {
+    if strict_skips && report.skipped > 0 {
         Baseline::UnexpectedSkips
     } else if report.tests > 0 && !failing(report) {
         Baseline::Green

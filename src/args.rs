@@ -185,6 +185,7 @@ pub fn command_flags(command: &str) -> Option<&'static [(&'static str, bool)]> {
             ("worktree-root", false),
             ("target-dir", false),
             ("check-suppressions", false),
+            ("strict-skips", false),
         ]),
         "mutate.patch" => Some(&[
             ("package", false),
@@ -200,6 +201,7 @@ pub fn command_flags(command: &str) -> Option<&'static [(&'static str, bool)]> {
             ("low-priority", false),
             ("worktree-root", false),
             ("target-dir", false),
+            ("strict-skips", false),
         ]),
         "mutate.generate" => Some(&[
             ("package", false),
@@ -252,6 +254,7 @@ pub fn command_flags(command: &str) -> Option<&'static [(&'static str, bool)]> {
             ("low-priority", false),
             ("worktree-root", false),
             ("target-dir", false),
+            ("strict-skips", false),
         ]),
         "mutate.sealed" => Some(&[
             ("hide", false),

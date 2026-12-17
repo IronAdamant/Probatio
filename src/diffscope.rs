@@ -547,6 +547,9 @@ pub fn diff(flags: &Flags) -> Envelope {
     if flags.bool("low-priority", false) {
         argv.push("--low-priority".into());
     }
+    if flags.bool("strict-skips", false) {
+        argv.push("--strict-skips".into());
+    }
     if !flags.bool("confirm", true) {
         argv.push("--no-confirm".into());
     }
@@ -1196,6 +1199,7 @@ fn continue_argv(flags: &Flags, package: &Path, out: &Path) -> Vec<String> {
         "low-priority",
         "serial",
         "check-suppressions",
+        "strict-skips",
     ] {
         if flags.bool(key, false) {
             argv.push(format!("--{key}"));

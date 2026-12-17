@@ -20,6 +20,7 @@ class Collector:
     def __init__(self):
         self.names = []
         self.failed = []
+        self.skipped = []
 
     def pytest_collectreport(self, report):
         if not report.failed:
@@ -29,9 +30,13 @@ class Collector:
     def pytest_runtest_logreport(self, report):
         if report.when not in ("setup", "call"):
             return
+        name = report.nodeid
+        if report.skipped:
+            if name and name not in self.skipped:
+                self.skipped.append(name)
+            return
         if report.when == "setup" and not report.failed:
             return
-        name = report.nodeid
         if report.when == "call" and name not in self.names:
             self.names.append(name)
         if report.failed:
@@ -163,6 +168,8 @@ def main():
         "tests": len(names),
         "pass": len(names) - len(failed),
         "fail": len(failed),
+        "skipped": len(collector.skipped),
+        "skipped_tests": collector.skipped,
         "failed": failed,
         "names": names,
     }

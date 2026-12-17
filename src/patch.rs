@@ -106,6 +106,7 @@ pub fn patch(flags: &Flags) -> Envelope {
         reverse: flags.bool("reverse", false),
         confirm: flags.bool("confirm", true),
         seed: flags.get("target-dir").map(Path::new),
+        strict_skips: flags.bool("strict-skips", false),
     };
     let scored = crate::runner::score_patch(&call);
     if written {
@@ -202,6 +203,7 @@ pub fn patch(flags: &Flags) -> Envelope {
         envelope = envelope.with_extra("targetDir", value);
     }
     envelope.next = next;
+    let envelope = crate::decide::attach_skips(envelope, scored.skipped, &scored.skipped_tests);
     envelope
         .with_extra("outcome", Value::String(outcome.into()))
         .with_extra(
@@ -669,6 +671,7 @@ mod tests {
             faults: &faults,
             seed: None,
             deadline: Some(deadline),
+            strict_skips: false,
         };
         let started = Instant::now();
         let mut baselines = 0;

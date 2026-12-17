@@ -80,6 +80,8 @@ struct Scored {
     cause: String,
     /// The last lines of a run that errored or did not build, so a refusal can show why.
     output: String,
+    /// Parsed runner stats when the suite exited cleanly (used to report baseline skips).
+    baseline_stats: Option<decide::BaselineStats>,
 }
 
 impl Scored {
@@ -95,6 +97,7 @@ impl Scored {
             agent: String::new(),
             cause: String::new(),
             output: String::new(),
+            baseline_stats: None,
         }
     }
 }
@@ -117,10 +120,14 @@ struct BaselineRun {
     tail: String,
     /// How long the baseline waited on another cargo's build lock, and who may hold it.
     lock_note: Option<String>,
-    /// Concise single-line denominator evidence for Contract 1 `tool_ledger`.
+    /// Concise single-line denominator evidence for `tool_ledger`.
     evidence: Option<String>,
     /// Cached `tool_ledger` entries persisted in `baseline.json` for resumed runs.
     ledger: Vec<LedgerEntry>,
+    /// Skipped or ignored test count from the baseline run (shared shape 1).
+    skipped: u64,
+    /// Up to ten skipped or ignored test names from the baseline output, in output order.
+    skipped_tests: Vec<String>,
 }
 
 /// "Waited 95 s for a cargo build lock (not counted against the clock): ..." naming the holder
@@ -483,6 +490,7 @@ pub fn run(flags: &Flags) -> Envelope {
             );
         }
     }
+    let strict_skips = flags.bool("strict-skips", false);
     let mut coverage_note: Option<String> = None;
     let mut baseline = if let Some(parsed) = &python {
         let python_suite = PythonSuite {
@@ -503,6 +511,7 @@ pub fn run(flags: &Flags) -> Envelope {
             &baseline_tests,
             caller_line_map.is_none(),
             &suite_env,
+            strict_skips,
         ) {
             Ok(value) => value,
             Err(envelope) => return attach_suite(*envelope, &suite),
@@ -516,6 +525,7 @@ pub fn run(flags: &Flags) -> Envelope {
             baseline_clock,
             &run_env,
             &unset_here,
+            strict_skips,
         )
     };
     let mut tool_ledger: Vec<LedgerEntry> = Vec::new();
@@ -656,9 +666,10 @@ pub fn run(flags: &Flags) -> Envelope {
             summary.push(' ');
             summary.push_str(lock);
         }
-        return attach_suite(Envelope::new(false, command, summary, next), &suite)
+        let envelope = attach_suite(Envelope::new(false, command, summary, next), &suite)
             .with_extra("clock", clock.value())
             .with_extra("tool_ledger", tool_ledger::to_json_array(&tool_ledger));
+        return decide::attach_skips(envelope, baseline.skipped, &baseline.skipped_tests);
     }
 
     let pending: Vec<&LoadedMutant> = mutants
@@ -1185,6 +1196,7 @@ pub fn run(flags: &Flags) -> Envelope {
     }
     let _ = write_history_file(&out, options.agent.as_deref());
     let _ = write_run_json(&out, flags, &suite, &provenance, &tool_ledger);
+    let envelope = decide::attach_skips(envelope, baseline.skipped, &baseline.skipped_tests);
     envelope.with_extra("tool_ledger", tool_ledger::to_json_array(&tool_ledger))
 }
 
@@ -1397,6 +1409,9 @@ pub(crate) fn forward_run_flags(argv: &mut Vec<String>, flags: &Flags) {
     }
     if flags.bool("low-priority", false) {
         argv.push("--low-priority".into());
+    }
+    if flags.bool("strict-skips", false) {
+        argv.push("--strict-skips".into());
     }
     if !flags.bool("confirm", true) {
         argv.push("--no-confirm".into());
@@ -1659,6 +1674,7 @@ fn read_test_list(path: &Path) -> Option<Vec<String>> {
     Some(names)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepared_baseline(
     package: &Path,
     out: &Path,
@@ -1667,10 +1683,14 @@ fn prepared_baseline(
     timeout: Duration,
     env: &[(String, String)],
     unset: &[String],
+    strict_skips: bool,
 ) -> BaselineRun {
     let path = out.join("baseline.json");
-    if let Some(saved) = read_baseline(&path) {
+    if let Some(mut saved) = read_baseline(&path) {
         if saved.kind == Baseline::Green && saved.template.as_deref() == Some(template) {
+            if strict_skips && saved.skipped > 0 {
+                saved.kind = Baseline::UnexpectedSkips;
+            }
             return saved;
         }
     }
@@ -1687,10 +1707,12 @@ fn prepared_baseline(
         &pairs,
         &unset_ref,
     );
-    let mut run = baseline_from(&timed);
+    let mut run = baseline_from(&timed, strict_skips);
     if timed.spawned && !timed.timed_out {
         if let Some(kind) = shell_baseline(&timed, package) {
-            run.kind = kind;
+            if !(kind == Baseline::Green && run.kind == Baseline::UnexpectedSkips) {
+                run.kind = kind;
+            }
         }
         if store_python_stub(&timed.stderr) {
             run.kind = Baseline::MissingTool;
@@ -1700,16 +1722,24 @@ fn prepared_baseline(
     run
 }
 
-fn baseline_from(timed: &TimedRun) -> BaselineRun {
+fn baseline_from(timed: &TimedRun, strict_skips: bool) -> BaselineRun {
     let stats = decide::parse_baseline_stats(&timed.stdout, &timed.stderr);
     let evidence = stats.evidence_summary();
+    let skipped = stats.skipped.unwrap_or(0);
+    let skipped_tests = stats
+        .skipped_tests
+        .iter()
+        .take(decide::MAX_SKIPPED_NAMES)
+        .cloned()
+        .collect();
     BaselineRun {
-        kind: decide::judge_baseline(
+        kind: decide::judge_baseline_strict(
             timed.spawned,
             timed.timed_out,
             timed.status,
             &timed.stdout,
             &timed.stderr,
+            strict_skips,
         ),
         // The suite's own time: a wait on another cargo's lock is not part of it.
         duration_ms: Some(duration_ms(timed.duration.saturating_sub(timed.lock_wait))),
@@ -1718,7 +1748,7 @@ fn baseline_from(timed: &TimedRun) -> BaselineRun {
         lock_note: lock_note(timed.lock_wait),
         tail: if stats.ran_no_tests && stats.runner == Some("tap") {
             "# tests 0".into()
-        } else if stats.ran_no_tests || stats.skipped.unwrap_or(0) > 0 {
+        } else if stats.ran_no_tests || (strict_skips && skipped > 0) {
             evidence
                 .clone()
                 .unwrap_or_else(|| output_tail(&timed.stdout, &timed.stderr))
@@ -1727,6 +1757,8 @@ fn baseline_from(timed: &TimedRun) -> BaselineRun {
         },
         evidence,
         ledger: Vec::new(),
+        skipped,
+        skipped_tests,
     }
 }
 
@@ -1803,6 +1835,23 @@ fn write_baseline(out: &Path, baseline: &BaselineRun) -> Result<(), String> {
     if !baseline.ledger.is_empty() {
         entries.push(("tool_ledger", tool_ledger::to_json_array(&baseline.ledger)));
     }
+    if baseline.skipped > 0 {
+        entries.push(("skipped", Value::Int(baseline.skipped as i64)));
+        if !baseline.skipped_tests.is_empty() {
+            entries.push((
+                "skipped_tests",
+                Value::Array(
+                    baseline
+                        .skipped_tests
+                        .iter()
+                        .take(decide::MAX_SKIPPED_NAMES)
+                        .cloned()
+                        .map(Value::String)
+                        .collect(),
+                ),
+            ));
+        }
+    }
     let value = Value::object(entries);
     fs::write(out.join("baseline.json"), json::stringify(&value)).map_err(|error| error.to_string())
 }
@@ -1840,6 +1889,20 @@ fn read_baseline(path: &Path) -> Option<BaselineRun> {
         .get("tool_ledger")
         .map(tool_ledger::from_json_array)
         .unwrap_or_default();
+    let skipped = value
+        .get("skipped")
+        .and_then(Value::as_int)
+        .map(|n| n.max(0) as u64)
+        .unwrap_or(0);
+    let skipped_tests = match value.get("skipped_tests") {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .take(decide::MAX_SKIPPED_NAMES)
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    };
     Some(BaselineRun {
         kind,
         duration_ms,
@@ -1849,6 +1912,8 @@ fn read_baseline(path: &Path) -> Option<BaselineRun> {
         lock_note: None,
         evidence,
         ledger,
+        skipped,
+        skipped_tests,
     })
 }
 
@@ -2172,6 +2237,14 @@ fn run_jobs(
 /// target directory can take far longer than the baseline did in your warm one. A tree where the
 /// suite fails or does not build would score every mutant wrong, so that stops the run.
 fn check_tree(job: &ScoreJob, slot: &mut crate::slots::Slot, place: &Place) -> Result<(), String> {
+    check_tree_stats(job, slot, place).map(|_| ())
+}
+
+fn check_tree_stats(
+    job: &ScoreJob,
+    slot: &mut crate::slots::Slot,
+    place: &Place,
+) -> Result<Option<decide::BaselineStats>, String> {
     let mut job = job.clone();
     // An empty edit at the start of the file: the same text, in either direction.
     job.mutant.start = 0;
@@ -2196,7 +2269,7 @@ fn check_tree(job: &ScoreJob, slot: &mut crate::slots::Slot, place: &Place) -> R
             "The suite passes in your package but fails in the mutant tree, with no mutant applied, so no mutant can be scored.{} The tree holds your tracked files and the untracked files git does not ignore. If a test needs an ignored file or folder, list it in .probatio.json as \"copy\": [\"path\"] (from the package), then make the same call. If the same call passes, the test is flaky.",
             if scored.killed_by.is_empty() { String::new() } else { format!(" Failing: {}.", scored.killed_by.join(", ")) }
         )),
-        _ => Ok(()),
+        _ => Ok(scored.baseline_stats),
     }
 }
 
@@ -2366,6 +2439,8 @@ pub(crate) struct PatchCall<'a> {
     pub confirm: bool,
     /// `--target-dir`: the build folder starts as a copy of it.
     pub seed: Option<&'a Path>,
+    /// `--strict-skips`: fail the baseline if any test is skipped or ignored.
+    pub strict_skips: bool,
 }
 
 pub(crate) struct PatchScore {
@@ -2377,6 +2452,8 @@ pub(crate) struct PatchScore {
     /// Files the patch changed, from the top of the tree.
     pub files: Vec<String>,
     pub tree: TreeInfo,
+    pub skipped: u64,
+    pub skipped_tests: Vec<String>,
 }
 
 /// Make a tree, run the suite once with no change (it must pass), apply the diff there with
@@ -2449,12 +2526,22 @@ pub(crate) fn score_patch(call: &PatchCall) -> Result<PatchScore, String> {
     let mut slots = ready_slot(&place, snapshot)?;
     let slot = &mut slots[0];
     let tree = TreeInfo::of(slot);
-    check_tree(&job, slot, &place).map_err(|message| {
+    let base_stats = check_tree_stats(&job, slot, &place).map_err(|message| {
         message.replace(
             "no mutant applied, so no mutant can be scored",
             "the diff not applied yet, so the diff cannot be scored",
         )
     })?;
+    let (skipped, skipped_tests) = match base_stats {
+        Some(stats) => {
+            let count = stats.skipped.unwrap_or(0);
+            if call.strict_skips && count > 0 {
+                return Err("The baseline suite skipped or ignored tests (--strict-skips). Nothing was scored. Remove --strict-skips (strict_skips) to score with skips reported, or unskip the tests.".into());
+            }
+            (count, stats.skipped_tests)
+        }
+        None => (0, Vec::new()),
+    };
     for rel in &files {
         slot.mark_dirty(rel);
     }
@@ -2496,6 +2583,8 @@ pub(crate) fn score_patch(call: &PatchCall) -> Result<PatchScore, String> {
         output: scored.output,
         files,
         tree,
+        skipped,
+        skipped_tests,
     })
 }
 
@@ -2526,6 +2615,8 @@ pub(crate) struct FaultCall<'a> {
     /// `--max-minutes`: no run (the baseline included) goes past this; a fault whose turn comes
     /// after it is not run.
     pub deadline: Option<Instant>,
+    /// `--strict-skips`: fail the baseline if any test is skipped or ignored.
+    pub strict_skips: bool,
 }
 
 /// How a list of faults ended: the tree, the baseline's time, and whether the overall limit
@@ -2534,6 +2625,8 @@ pub(crate) struct FaultsDone {
     pub tree: TreeInfo,
     pub baseline_ms: u64,
     pub cut: bool,
+    pub skipped: u64,
+    pub skipped_tests: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -2630,6 +2723,16 @@ pub(crate) fn score_faults(
             ))
         }
     }
+    let (skipped, skipped_tests) = match base.baseline_stats {
+        Some(stats) => {
+            let count = stats.skipped.unwrap_or(0);
+            if call.strict_skips && count > 0 {
+                return Err("The tests skipped or ignored tests with no fault seeded (--strict-skips). Nothing was scored. Remove --strict-skips (strict_skips) to score with skips reported, or unskip the tests.".into());
+            }
+            (count, stats.skipped_tests)
+        }
+        None => (0, Vec::new()),
+    };
     baseline_done(baseline_ms);
     let mut cut = false;
     for (index, fault) in call.faults.iter().enumerate() {
@@ -2676,6 +2779,8 @@ pub(crate) fn score_faults(
         tree,
         baseline_ms,
         cut,
+        skipped,
+        skipped_tests,
     })
 }
 
@@ -2970,6 +3075,12 @@ fn apply_and_run(job: &ScoreJob, root: &Path, package: &Path, timeout: Duration)
             // (cargo's "failed to find a workspace root") is the tree, and it is not a score.
             scored.kind = Verdict::Error;
             scored.cause = "build".into();
+        }
+    }
+    if scored.kind == Verdict::Survived && !timed.timed_out && timed.status == Some(0) {
+        let stats = decide::parse_baseline_stats(&timed.stdout, &timed.stderr);
+        if stats.runner.is_some() {
+            scored.baseline_stats = Some(stats);
         }
     }
     if matches!(scored.kind, Verdict::Error | Verdict::Unviable) {
@@ -3887,6 +3998,7 @@ struct PythonSuite<'a> {
     files: &'a [String],
 }
 
+#[allow(clippy::too_many_arguments)]
 fn python_baseline(
     package: &Path,
     out: &Path,
@@ -3895,12 +4007,16 @@ fn python_baseline(
     baseline_tests: &[String],
     collect: bool,
     suite: &SuiteEnv,
+    strict_skips: bool,
 ) -> Result<BaselineRun, Box<Envelope>> {
     let parsed = python.parsed;
     let path = out.join("baseline.json");
-    if let Some(saved) = read_baseline(&path) {
+    if let Some(mut saved) = read_baseline(&path) {
         let same = saved.kind == Baseline::Green && saved.template.as_deref() == Some(template);
         if same && (!collect || saved.line_map.is_some()) {
+            if strict_skips && saved.skipped > 0 {
+                saved.kind = Baseline::UnexpectedSkips;
+            }
             return Ok(saved);
         }
     }
@@ -3933,16 +4049,55 @@ fn python_baseline(
         kind: parsed.kind,
     };
     let timed = launch_python(package, package, &launch, None, coverage, suite);
-    let kind = judge_python_baseline(&timed);
-    let evidence = report::parse(&timed.stdout)
+    let kind = judge_python_baseline(&timed, strict_skips);
+    let parsed_report = report::parse(&timed.stdout);
+    let text_stats = decide::parse_baseline_stats(&timed.stdout, &timed.stderr);
+    let (skipped, skipped_tests) = if let Some(rep) = &parsed_report {
+        let rep_skips = rep.skipped.max(0) as u64;
+        if rep_skips > 0 {
+            let names = if !rep.skipped_tests.is_empty() {
+                rep.skipped_tests
+                    .iter()
+                    .take(decide::MAX_SKIPPED_NAMES)
+                    .cloned()
+                    .collect()
+            } else {
+                text_stats
+                    .skipped_tests
+                    .iter()
+                    .take(decide::MAX_SKIPPED_NAMES)
+                    .cloned()
+                    .collect()
+            };
+            (rep_skips, names)
+        } else {
+            (
+                text_stats.skipped.unwrap_or(0),
+                text_stats
+                    .skipped_tests
+                    .iter()
+                    .take(decide::MAX_SKIPPED_NAMES)
+                    .cloned()
+                    .collect(),
+            )
+        }
+    } else {
+        (
+            text_stats.skipped.unwrap_or(0),
+            text_stats
+                .skipped_tests
+                .iter()
+                .take(decide::MAX_SKIPPED_NAMES)
+                .cloned()
+                .collect(),
+        )
+    };
+    let evidence = parsed_report
         .map(|rep| {
             let passed = rep.tests.saturating_sub(rep.fail);
-            format!(
-                "{passed} passed, {} failed, {} skipped",
-                rep.fail, rep.skipped
-            )
+            format!("{passed} passed, {} failed, {skipped} skipped", rep.fail)
         })
-        .or_else(|| decide::parse_baseline_stats(&timed.stdout, &timed.stderr).evidence_summary());
+        .or_else(|| text_stats.evidence_summary());
     Ok(BaselineRun {
         kind,
         duration_ms: Some(duration_ms(timed.duration)),
@@ -3952,10 +4107,12 @@ fn python_baseline(
         lock_note: None,
         evidence,
         ledger: Vec::new(),
+        skipped,
+        skipped_tests,
     })
 }
 
-fn judge_python_baseline(timed: &TimedRun) -> Baseline {
+fn judge_python_baseline(timed: &TimedRun, strict_skips: bool) -> Baseline {
     if !timed.spawned {
         return Baseline::MissingTool;
     }
@@ -3970,8 +4127,9 @@ fn judge_python_baseline(timed: &TimedRun) -> Baseline {
     }
     match report::parse(&timed.stdout) {
         Some(report) => {
-            let judged = report::judge_baseline(&report);
-            if judged == Baseline::Green
+            let judged = report::judge_baseline_strict(&report, strict_skips);
+            if strict_skips
+                && judged == Baseline::Green
                 && decide::has_unexpected_skips(&timed.stdout, &timed.stderr)
             {
                 Baseline::UnexpectedSkips
@@ -6258,7 +6416,7 @@ mod tests {
             stderr: "Python was not found; run without arguments to install from the Microsoft Store, or disable this shortcut from Settings > Apps > Advanced app settings > App execution aliases.\n".into(),
             lock_wait: Duration::ZERO,
         };
-        assert!(judge_python_baseline(&stub) == Baseline::MissingTool);
+        assert!(judge_python_baseline(&stub, false) == Baseline::MissingTool);
         let package = temp("red-tail");
         write_source(&package, one_and());
         let patches = generate_into(&package);

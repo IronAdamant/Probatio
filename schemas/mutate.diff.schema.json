@@ -93,6 +93,10 @@
     {
       "name": "check-suppressions",
       "required": false
+    },
+    {
+      "name": "strict-skips",
+      "required": false
     }
   ],
   "title": "probatio mutate.diff",

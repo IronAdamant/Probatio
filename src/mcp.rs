@@ -61,13 +61,13 @@ const GROUPS: &[&str] = &["core", "diagnostics", "cli"];
 const WAIT_HELP: &str = "Leave out to answer when the run ends. Seconds: answer early with job_id; the run goes on.";
 /// Tools that change nothing outside Probatio's own rebuildable files (C4).
 const READ_ONLY: &[&str] = &["mutate_tally", "job_status", "schema"];
-const CLOCK_HELP: &str = "Clock per suite run, ms. Default: 3 times the last baseline, at least 120000.";
+const CLOCK_HELP: &str = "Per-run limit, ms. Default: 3x last baseline, min 120000.";
 const PACKAGE_HELP: &str = "Project directory. Default: the git root of the working directory.";
 const LOW_PRIORITY_HELP: &str = "Run below normal priority. Default false.";
-const WORKTREE_HELP: &str = "A lane's git worktree, when the server runs elsewhere: package, relative paths and diff are read from it; the baseline runs in the mutant tree.";
-const WORKTREE_READ_HELP: &str =
-    "A lane's git worktree: the default package and relative paths are read from it.";
-const TARGET_DIR_HELP: &str = "The lane's cargo target folder: each mutant tree's build starts from a copy of it; never written. Refused if another checkout built it.";
+const WORKTREE_HELP: &str = "Lane git worktree: package, relative paths and diff read from it; baseline runs in the mutant tree.";
+const WORKTREE_READ_HELP: &str = "Lane git worktree: default package and relative paths read from it.";
+const TARGET_DIR_HELP: &str = "Lane cargo target folder: copied per mutant tree, never written. Refused if another checkout built it.";
+const STRICT_SKIPS_HELP: &str = "Fail if baseline skips tests. Default false.";
 
 const TOOLS: &[ToolSpec] = &[
     ToolSpec {
@@ -96,6 +96,7 @@ const TOOLS: &[ToolSpec] = &[
             Prop { key: "targetDir", kind: Kind::Str, help: TARGET_DIR_HELP },
             Prop { key: "operators", kind: Kind::Str, help: "core, wide, or mcdc." },
             Prop { key: "check_suppressions", kind: Kind::Bool, help: "Refuse diff if touched tests add skips or drop assertions." },
+            Prop { key: "strict_skips", kind: Kind::Bool, help: STRICT_SKIPS_HELP },
             Prop { key: "waitSeconds", kind: Kind::Int, help: WAIT_HELP },
         ],
         required: &[],
@@ -114,6 +115,7 @@ const TOOLS: &[ToolSpec] = &[
             Prop { key: "package", kind: Kind::Str, help: PACKAGE_HELP },
             Prop { key: "suiteCommand", kind: Kind::Str, help: "Test command. Default: found from the package." },
             Prop { key: "confirm", kind: Kind::Bool, help: "Rerun a kill twice to confirm it. Default true." },
+            Prop { key: "strict_skips", kind: Kind::Bool, help: STRICT_SKIPS_HELP },
             Prop { key: "waitSeconds", kind: Kind::Int, help: WAIT_HELP },
         ],
         required: &["faults"],
@@ -134,6 +136,7 @@ const TOOLS: &[ToolSpec] = &[
             Prop { key: "lowPriority", kind: Kind::Bool, help: LOW_PRIORITY_HELP },
             Prop { key: "worktree_root", kind: Kind::Str, help: WORKTREE_HELP },
             Prop { key: "targetDir", kind: Kind::Str, help: TARGET_DIR_HELP },
+            Prop { key: "strict_skips", kind: Kind::Bool, help: STRICT_SKIPS_HELP },
             Prop { key: "waitSeconds", kind: Kind::Int, help: WAIT_HELP },
         ],
         required: &[],
@@ -164,15 +167,16 @@ const TOOLS: &[ToolSpec] = &[
             Prop { key: "suiteCommand", kind: Kind::Str, help: "Test command. Default: .probatio.json, else found from the package." },
             Prop { key: "timeoutMs", kind: Kind::Int, help: CLOCK_HELP },
             Prop { key: "workers", kind: Kind::Int, help: "Mutants scored at once, each in its own tree. Default 1." },
-            Prop { key: "confirm", kind: Kind::Bool, help: "Rerun the killing test twice before counting a kill. Default true. false is faster." },
-            Prop { key: "serial", kind: Kind::Bool, help: "Allow more than 30 mutants without a line map." },
-            Prop { key: "lineMap", kind: Kind::Str, help: "Line map file. A files object names the tests for each line." },
-            Prop { key: "tests", kind: Kind::Str, help: "File of test names, one per line, for {tests} in suiteCommand." },
-            Prop { key: "maxSelected", kind: Kind::Int, help: "Most test names recorded per mutant. Default 30." },
-            Prop { key: "confirmCount", kind: Kind::Int, help: "Run only if this equals the number of mutants still waiting." },
+            Prop { key: "confirm", kind: Kind::Bool, help: "Rerun a kill twice to confirm it. Default true." },
+            Prop { key: "serial", kind: Kind::Bool, help: "Allow >30 mutants without a line map." },
+            Prop { key: "lineMap", kind: Kind::Str, help: "Line map file mapping lines to tests." },
+            Prop { key: "tests", kind: Kind::Str, help: "Test names file (one per line) for {tests}." },
+            Prop { key: "maxSelected", kind: Kind::Int, help: "Max test names per mutant. Default 30." },
+            Prop { key: "confirmCount", kind: Kind::Int, help: "Run only if matching remaining mutant count." },
             Prop { key: "lowPriority", kind: Kind::Bool, help: LOW_PRIORITY_HELP },
             Prop { key: "worktree_root", kind: Kind::Str, help: WORKTREE_HELP },
             Prop { key: "targetDir", kind: Kind::Str, help: TARGET_DIR_HELP },
+            Prop { key: "strict_skips", kind: Kind::Bool, help: STRICT_SKIPS_HELP },
             Prop { key: "waitSeconds", kind: Kind::Int, help: WAIT_HELP },
         ],
         required: &["patches", "out"],
@@ -1408,6 +1412,11 @@ fn build_argv(
                     argv.push("--check-suppressions".into());
                 }
             }
+            ("strict_skips", Arg::Bool(flag)) => {
+                if *flag {
+                    argv.push("--strict-skips".into());
+                }
+            }
             // A diff starts with `---` or `diff --git`, which would read as a flag of its own.
             ("patch", Arg::Str(value)) => argv.push(format!("--patch={value}")),
             ("faults", Arg::Str(value)) => argv.push(format!("--faults={value}")),
@@ -2557,6 +2566,7 @@ mod tests {
                     "paths" => "path".to_string(),
                     "worktree_root" => "worktree-root".to_string(),
                     "check_suppressions" => "check-suppressions".to_string(),
+                    "strict_skips" => "strict-skips".to_string(),
                     other => kebab(other),
                 };
                 assert!(

@@ -15,7 +15,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use probatio::decide::{judge_baseline, Baseline};
+use probatio::decide::{judge_baseline, judge_baseline_strict, Baseline};
 use probatio::git_util;
 use probatio::json::{self, Value};
 use probatio::operators::{self, OperatorSet, BODY_DEFAULT};
@@ -73,7 +73,7 @@ fn version_is_0_13_0_and_cargo_lock_has_zero_external_deps() {
 }
 
 #[test]
-fn baseline_honesty_rejects_zero_tests_and_unexpected_skips_across_runners() {
+fn baseline_honesty_rejects_zero_tests_and_reports_skips_unless_strict() {
     assert_eq!(
         judge_baseline(
             true,
@@ -84,28 +84,27 @@ fn baseline_honesty_rejects_zero_tests_and_unexpected_skips_across_runners() {
         ),
         Baseline::NoReport
     );
+    // Passing suite with ignored/skipped tests is Green by default and UnexpectedSkips when strict.
+    let cargo_skip = "running 2 tests\ntest ok_one ... ok\ntest slow_one ... ignored\ntest result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n";
     assert_eq!(
-        judge_baseline(
-            true,
-            false,
-            Some(0),
-            "running 2 tests\ntest result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n",
-            ""
-        ),
+        judge_baseline(true, false, Some(0), cargo_skip, ""),
+        Baseline::Green
+    );
+    assert_eq!(
+        judge_baseline_strict(true, false, Some(0), cargo_skip, "", true),
         Baseline::UnexpectedSkips
     );
     assert_eq!(
         judge_baseline(true, false, Some(0), "?\texample/p\t[no test files]\n", ""),
         Baseline::NoReport
     );
+    let go_skip = "=== RUN   TestOk\n--- PASS: TestOk (0.00s)\n=== RUN   TestGuard\n--- SKIP: TestGuard (0.00s)\nPASS\nok  \texample/p\t0.01s\n";
     assert_eq!(
-        judge_baseline(
-            true,
-            false,
-            Some(0),
-            "=== RUN   TestGuard\n--- SKIP: TestGuard (0.00s)\nPASS\nok  \texample/p\t0.01s\n",
-            ""
-        ),
+        judge_baseline(true, false, Some(0), go_skip, ""),
+        Baseline::Green
+    );
+    assert_eq!(
+        judge_baseline_strict(true, false, Some(0), go_skip, "", true),
         Baseline::UnexpectedSkips
     );
     assert_eq!(
@@ -114,6 +113,10 @@ fn baseline_honesty_rejects_zero_tests_and_unexpected_skips_across_runners() {
     );
     assert_eq!(
         judge_baseline(true, false, Some(0), "2 passed, 1 skipped in 0.05s\n", ""),
+        Baseline::Green
+    );
+    assert_eq!(
+        judge_baseline_strict(true, false, Some(0), "2 passed, 1 skipped in 0.05s\n", "", true),
         Baseline::UnexpectedSkips
     );
     assert_eq!(
@@ -123,6 +126,17 @@ fn baseline_honesty_rejects_zero_tests_and_unexpected_skips_across_runners() {
             Some(0),
             "",
             "Tests:       1 skipped, 3 passed, 4 total\n"
+        ),
+        Baseline::Green
+    );
+    assert_eq!(
+        judge_baseline_strict(
+            true,
+            false,
+            Some(0),
+            "",
+            "Tests:       1 skipped, 3 passed, 4 total\n",
+            true
         ),
         Baseline::UnexpectedSkips
     );
@@ -136,6 +150,80 @@ fn baseline_honesty_rejects_zero_tests_and_unexpected_skips_across_runners() {
         ),
         Baseline::NoReport
     );
+}
+
+#[test]
+fn baseline_with_ignored_tests_is_mutated_by_default_and_refused_under_strict_skips() {
+    let dir = init_repo("s2-skips-e2e");
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("src/a.rs"),
+        "pub fn ok(n: i32) -> bool {\n    n > 0\n}\n",
+    )
+    .unwrap();
+    git_ok(&dir, &["add", "."]);
+    git_ok(&dir, &["commit", "-q", "-m", "base"]);
+    fs::write(
+        dir.join("src/a.rs"),
+        "pub fn ok(n: i32) -> bool {\n    n >= 1\n}\n",
+    )
+    .unwrap();
+
+    // Fake cargo-like suite that passes 2 tests, ignores 1, and fails when mutated.
+    let suite = "grep -q 'n >= 1' src/a.rs && { echo 'running 3 tests'; echo 'test fast_one ... ok'; echo 'test slow::ignored_case ... ignored'; echo 'test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out'; } || { echo 'test fast_one ... FAILED'; echo 'test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out'; exit 1; }";
+    let out = dir.join(".probatio/skips-default");
+    let (code, env) = run_probatio(
+        &[
+            "mutate",
+            "diff",
+            "--package",
+            dir.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+            "--suite-command",
+            suite,
+            "--no-confirm",
+        ],
+        &dir,
+    );
+    assert_eq!(code, 0, "{env:?}");
+    assert_eq!(env.get("ok").and_then(Value::as_bool), Some(true));
+    assert_eq!(env.get("skipped").and_then(Value::as_int), Some(1));
+    assert_eq!(
+        env.get("skipped_tests")
+            .map(json::stringify_compact)
+            .as_deref(),
+        Some(r#"["slow::ignored_case"]"#)
+    );
+    assert!(env.get("skipped_more").is_none());
+    assert!(env.get("killed").and_then(Value::as_int).unwrap_or(0) > 0);
+
+    // Same suite under --strict-skips refuses before mutating, and still reports skipped details.
+    let out_strict = dir.join(".probatio/skips-strict");
+    let (code_strict, env_strict) = run_probatio(
+        &[
+            "mutate",
+            "diff",
+            "--package",
+            dir.to_str().unwrap(),
+            "--out",
+            out_strict.to_str().unwrap(),
+            "--suite-command",
+            suite,
+            "--strict-skips",
+            "--no-confirm",
+        ],
+        &dir,
+    );
+    assert_ne!(code_strict, 0, "{env_strict:?}");
+    assert_eq!(env_strict.get("ok").and_then(Value::as_bool), Some(false));
+    assert_eq!(env_strict.get("skipped").and_then(Value::as_int), Some(1));
+    let summary = env_strict
+        .get("summary")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(summary.contains("Nothing was mutated"), "{summary}");
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

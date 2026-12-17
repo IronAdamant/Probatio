@@ -253,6 +253,7 @@ pub fn run(
         faults: &specs,
         seed: flags.get("target-dir").map(Path::new),
         deadline,
+        strict_skips: flags.bool("strict-skips", false),
     };
     let mut scores: Vec<Option<FaultScore>> = (0..specs.len()).map(|_| None).collect();
     let mut on_baseline = |ms: u64| {
@@ -276,6 +277,8 @@ pub fn run(
         tree,
         baseline_ms,
         cut,
+        skipped,
+        skipped_tests,
     } = match finished {
         Ok(done) => done,
         Err(message) => {
@@ -450,6 +453,7 @@ pub fn run(
     if let Some((value, _)) = tree.seed_parts() {
         envelope = envelope.with_extra("targetDir", value);
     }
+    envelope = crate::decide::attach_skips(envelope, skipped, &skipped_tests);
     envelope
         .with_extra("faults", all)
         .with_extra("survived", Value::Int(survived as i64))

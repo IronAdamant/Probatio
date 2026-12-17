@@ -4,6 +4,7 @@ use crate::json::{self, Value};
 
 pub const LARGE_BATCH: usize = 30;
 pub const DEFAULT_MAX_SELECTED: usize = 30;
+pub const MAX_SKIPPED_NAMES: usize = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -44,7 +45,7 @@ pub enum Baseline {
     MissingTool,
 }
 
-/// Parsed baseline denominator counts across supported test runners (TAP, Cargo/libtest, Go,
+/// Parsed baseline test counts across supported test runners (TAP, Cargo/libtest, Go,
 /// pytest, Jest/Vitest). `None` fields mean the suite output did not match a known runner format.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BaselineStats {
@@ -53,7 +54,36 @@ pub struct BaselineStats {
     pub passed: Option<u64>,
     pub failed: Option<u64>,
     pub skipped: Option<u64>,
+    pub skipped_tests: Vec<String>,
     pub ran_no_tests: bool,
+}
+
+/// Attach shared skipped-test fields (`skipped`, `skipped_tests`, `skipped_more`) to an envelope
+/// when `skipped > 0`. Up to `MAX_SKIPPED_NAMES` (10) names are included in output order;
+/// `skipped_tests` is omitted when the runner printed no names.
+pub fn attach_skips(
+    mut envelope: crate::envelope::Envelope,
+    skipped: u64,
+    names: &[String],
+) -> crate::envelope::Envelope {
+    if skipped == 0 {
+        return envelope;
+    }
+    envelope = envelope.with_extra("skipped", Value::Int(skipped as i64));
+    if !names.is_empty() {
+        let shown: Vec<Value> = names
+            .iter()
+            .take(MAX_SKIPPED_NAMES)
+            .cloned()
+            .map(Value::String)
+            .collect();
+        let shown_len = shown.len() as u64;
+        envelope = envelope.with_extra("skipped_tests", Value::Array(shown));
+        if skipped > shown_len {
+            envelope = envelope.with_extra("skipped_more", Value::Int((skipped - shown_len) as i64));
+        }
+    }
+    envelope
 }
 
 impl BaselineStats {
@@ -115,6 +145,17 @@ pub fn judge_baseline(
     stdout: &str,
     stderr: &str,
 ) -> Baseline {
+    judge_baseline_strict(spawned, timed_out, code, stdout, stderr, false)
+}
+
+pub fn judge_baseline_strict(
+    spawned: bool,
+    timed_out: bool,
+    code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+    strict_skips: bool,
+) -> Baseline {
     if !spawned {
         return Baseline::MissingTool;
     }
@@ -129,7 +170,7 @@ pub fn judge_baseline(
     }
     if code == Some(0) {
         let stats = parse_baseline_stats(stdout, stderr);
-        if stats.skipped.unwrap_or(0) > 0 {
+        if strict_skips && stats.skipped.unwrap_or(0) > 0 {
             return Baseline::UnexpectedSkips;
         }
         if stats.ran_no_tests {
@@ -153,8 +194,8 @@ pub fn baseline_refusal(kind: Baseline) -> Option<(&'static str, &'static str)> 
             "A run with no test report is not a kill count.",
         ),
         Baseline::UnexpectedSkips => (
-            "The baseline suite skipped or ignored tests. Nothing was mutated.",
-            "Skipped tests weaken mutation coverage. Unskip or remove the ignore attribute, then run again.",
+            "The baseline suite skipped or ignored tests (--strict-skips). Nothing was mutated.",
+            "Remove --strict-skips (strict_skips) to mutate with skips reported, or unskip the tests and run again.",
         ),
         Baseline::TimedOut => (
             "The baseline timed out. Nothing was mutated.",
@@ -207,6 +248,13 @@ pub fn parse_baseline_stats(stdout: &str, stderr: &str) -> BaselineStats {
     BaselineStats::default()
 }
 
+fn push_unique_name(list: &mut Vec<String>, name: &str) {
+    let trimmed = name.trim();
+    if !trimmed.is_empty() && !list.iter().any(|item| item == trimmed) {
+        list.push(trimmed.to_string());
+    }
+}
+
 fn parse_tap_stats(text: &str) -> Option<BaselineStats> {
     let mut tests_total = 0u64;
     let mut saw_tests = false;
@@ -215,6 +263,7 @@ fn parse_tap_stats(text: &str) -> Option<BaselineStats> {
     let mut failed = 0u64;
     let mut saw_fail = false;
     let mut skipped = 0u64;
+    let mut skipped_tests = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("# tests ") {
@@ -239,19 +288,43 @@ fn parse_tap_stats(text: &str) -> Option<BaselineStats> {
             if let Ok(n) = rest.trim().parse::<u64>() {
                 skipped += n;
             }
+        } else if let Some(name) = tap_skipped_name(trimmed) {
+            push_unique_name(&mut skipped_tests, name);
         }
     }
     if !saw_tests && skipped == 0 {
         return None;
     }
+    let executed = if saw_pass || saw_fail {
+        Some(passed + failed)
+    } else {
+        saw_tests.then_some(tests_total.saturating_sub(skipped))
+    };
+    let ran_no_tests = executed == Some(0) || (saw_tests && tests_total == 0);
     Some(BaselineStats {
         runner: Some("tap"),
-        executed: saw_tests.then_some(tests_total),
+        executed,
         passed: saw_pass.then_some(passed),
         failed: saw_fail.then_some(failed),
         skipped: Some(skipped),
-        ran_no_tests: saw_tests && tests_total == 0,
+        skipped_tests,
+        ran_no_tests,
     })
+}
+
+fn tap_skipped_name(trimmed: &str) -> Option<&str> {
+    let rest = trimmed.strip_prefix("ok ")?;
+    let (before_hash, directive) = rest.split_once('#')?;
+    let directive = directive.trim_start().to_ascii_lowercase();
+    if !directive.starts_with("skip") {
+        return None;
+    }
+    let after_num = before_hash
+        .trim_start()
+        .trim_start_matches(|ch: char| ch.is_ascii_digit())
+        .trim_start();
+    let name = after_num.strip_prefix('-').unwrap_or(after_num).trim();
+    (!name.is_empty()).then_some(name)
 }
 
 fn parse_cargo_stats(text: &str) -> Option<BaselineStats> {
@@ -261,8 +334,20 @@ fn parse_cargo_stats(text: &str) -> Option<BaselineStats> {
     let mut passed = 0u64;
     let mut failed = 0u64;
     let mut ignored = 0u64;
+    let mut skipped_tests = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("test ") {
+            if let Some((name, status)) = rest.split_once(" ... ") {
+                let status = status.trim();
+                if status == "ignored"
+                    || status.starts_with("ignored,")
+                    || status.starts_with("ignored ")
+                {
+                    push_unique_name(&mut skipped_tests, name);
+                }
+            }
+        }
         if let Some(rest) = trimmed.strip_prefix("running ") {
             let mut parts = rest.split_whitespace();
             if let (Some(num), Some(unit)) = (parts.next(), parts.next()) {
@@ -301,6 +386,7 @@ fn parse_cargo_stats(text: &str) -> Option<BaselineStats> {
         passed: saw_result.then_some(passed),
         failed: saw_result.then_some(failed),
         skipped: Some(ignored),
+        skipped_tests,
         ran_no_tests: executed == 0,
     })
 }
@@ -312,6 +398,7 @@ fn parse_go_stats(text: &str) -> Option<BaselineStats> {
     let mut pass_tests = 0u64;
     let mut fail_tests = 0u64;
     let mut skip_tests = 0u64;
+    let mut skipped_tests = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.contains("[no test files]") || trimmed.contains("[no tests to run]") {
@@ -326,10 +413,12 @@ fn parse_go_stats(text: &str) -> Option<BaselineStats> {
             pass_tests += 1;
         } else if trimmed.starts_with("--- FAIL:") {
             fail_tests += 1;
-        } else if trimmed.starts_with("--- SKIP:")
-            || trimmed.starts_with("SKIP\t")
-            || trimmed.starts_with("SKIP  ")
-        {
+        } else if let Some(rest) = trimmed.strip_prefix("--- SKIP:") {
+            skip_tests += 1;
+            if let Some(name) = rest.split_whitespace().next() {
+                push_unique_name(&mut skipped_tests, name);
+            }
+        } else if trimmed.starts_with("SKIP\t") || trimmed.starts_with("SKIP  ") {
             skip_tests += 1;
         } else if is_go_ok_pkg_line(trimmed) {
             ok_pkgs += 1;
@@ -345,7 +434,8 @@ fn parse_go_stats(text: &str) -> Option<BaselineStats> {
         return None;
     }
     let ran_no_tests = (no_test_pkgs > 0 && ok_pkgs == 0 && pass_tests == 0 && fail_tests == 0)
-        || (warn_no_tests > 0 && pass_tests == 0 && fail_tests == 0 && ok_pkgs <= warn_no_tests);
+        || (warn_no_tests > 0 && pass_tests == 0 && fail_tests == 0 && ok_pkgs <= warn_no_tests)
+        || (skip_tests > 0 && pass_tests == 0 && fail_tests == 0);
     let executed = if ran_no_tests {
         Some(0)
     } else if pass_tests > 0 || fail_tests > 0 {
@@ -359,6 +449,7 @@ fn parse_go_stats(text: &str) -> Option<BaselineStats> {
         passed: (pass_tests > 0 || fail_tests > 0).then_some(pass_tests),
         failed: (pass_tests > 0 || fail_tests > 0).then_some(fail_tests),
         skipped: Some(skip_tests),
+        skipped_tests,
         ran_no_tests,
     })
 }
@@ -391,11 +482,20 @@ fn parse_jest_stats(text: &str) -> Option<BaselineStats> {
     let mut failed = 0u64;
     let mut skipped = 0u64;
     let mut total: Option<u64> = None;
+    let mut skipped_tests = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim();
         let lower = trimmed.to_ascii_lowercase();
         if lower.contains("no tests found") {
             saw_no_tests = true;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("○ skipped ")
+            .or_else(|| trimmed.strip_prefix("↓ "))
+            .or_else(|| trimmed.strip_prefix("SKIPPED "))
+        {
+            let name = rest.split(" (").next().unwrap_or(rest).trim();
+            push_unique_name(&mut skipped_tests, name);
         }
         let body = trimmed
             .strip_prefix("Tests:")
@@ -433,13 +533,14 @@ fn parse_jest_stats(text: &str) -> Option<BaselineStats> {
     };
     let ran_no_tests = saw_no_tests
         || total == Some(0)
-        || (saw_summary && passed == 0 && failed == 0 && skipped == 0);
+        || (saw_summary && passed == 0 && failed == 0);
     Some(BaselineStats {
         runner: Some("jest"),
         executed,
         passed: saw_summary.then_some(passed),
         failed: saw_summary.then_some(failed),
         skipped: Some(skipped),
+        skipped_tests,
         ran_no_tests,
     })
 }
@@ -452,9 +553,31 @@ fn parse_pytest_stats(text: &str) -> Option<BaselineStats> {
     let mut failed = 0u64;
     let mut skipped = 0u64;
     let mut deselected = 0u64;
+    let mut skipped_tests = Vec::new();
+    let mut short_skips = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim();
         let lower = trimmed.to_ascii_lowercase();
+        if let Some((node, _)) = trimmed.split_once(" SKIPPED") {
+            let node = node.trim();
+            if node.contains("::") && !node.contains(' ') {
+                push_unique_name(&mut skipped_tests, node);
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("SKIPPED ") {
+            let after_count = rest
+                .strip_prefix('[')
+                .and_then(|s| s.split_once("] "))
+                .map(|(_, tail)| tail)
+                .unwrap_or(rest);
+            let target = after_count
+                .split_once(": ")
+                .map(|(head, _)| head)
+                .unwrap_or(after_count)
+                .trim();
+            if !target.is_empty() && !target.contains(' ') {
+                push_unique_name(&mut short_skips, target);
+            }
+        }
         if lower.contains("no tests ran") {
             saw_pytest = true;
             saw_no_tests = true;
@@ -482,15 +605,18 @@ fn parse_pytest_stats(text: &str) -> Option<BaselineStats> {
     if !saw_pytest {
         return None;
     }
+    if skipped_tests.is_empty() {
+        skipped_tests = short_skips;
+    }
     let executed = passed + failed;
-    let ran_no_tests =
-        saw_no_tests || (executed == 0 && (collected_zero || deselected > 0 || skipped == 0));
+    let ran_no_tests = saw_no_tests || executed == 0 || (collected_zero && executed == 0) || (deselected > 0 && executed == 0);
     Some(BaselineStats {
         runner: Some("pytest"),
         executed: Some(executed),
         passed: Some(passed),
         failed: Some(failed),
         skipped: Some(skipped),
+        skipped_tests,
         ran_no_tests,
     })
 }
@@ -1158,7 +1284,7 @@ mod tests {
     }
 
     #[test]
-    fn cargo_go_pytest_jest_and_tap_reject_zero_tests_and_unexpected_skips() {
+    fn cargo_go_pytest_jest_and_tap_reject_zero_tests_and_report_skips_unless_strict() {
         // Cargo: 0 tests across binaries fails closed.
         let cargo_zero = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
         assert_eq!(
@@ -1174,14 +1300,32 @@ mod tests {
             Baseline::Green
         );
 
-        // Cargo: ignored > 0 fails closed with UnexpectedSkips.
-        let cargo_ignored = "running 4 tests\ntest result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n";
+        // Cargo: passing suite with ignored tests is Green by default (skips reported),
+        // and refuses with UnexpectedSkips only under strict_skips.
+        let cargo_ignored = "running 4 tests\ntest a ... ok\ntest slow::parity ... ignored\ntest result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n";
         assert_eq!(
             judge_baseline(true, false, Some(0), cargo_ignored, ""),
+            Baseline::Green
+        );
+        assert_eq!(
+            judge_baseline_strict(true, false, Some(0), cargo_ignored, "", true),
+            Baseline::UnexpectedSkips
+        );
+        let cargo_stats = parse_baseline_stats(cargo_ignored, "");
+        assert_eq!(cargo_stats.skipped, Some(1));
+        assert_eq!(cargo_stats.skipped_tests, vec!["slow::parity"]);
+        // All tests ignored (0 executed): still NoReport when not strict.
+        let cargo_all_ignored = "running 1 test\ntest only ... ignored\ntest result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n";
+        assert_eq!(
+            judge_baseline(true, false, Some(0), cargo_all_ignored, ""),
+            Baseline::NoReport
+        );
+        assert_eq!(
+            judge_baseline_strict(true, false, Some(0), cargo_all_ignored, "", true),
             Baseline::UnexpectedSkips
         );
 
-        // Go: [no test files] and warning: no tests to run fail closed; --- SKIP: fails closed.
+        // Go: [no test files] and warning: no tests to run fail closed; passing + skip is Green unless strict.
         assert_eq!(
             judge_baseline(
                 true,
@@ -1202,14 +1346,24 @@ mod tests {
             ),
             Baseline::NoReport
         );
+        let go_mixed = "=== RUN   TestOk\n--- PASS: TestOk (0.00s)\n=== RUN   TestAuth\n--- SKIP: TestAuth (0.00s)\nPASS\nok  \texample.com/pkg\t0.002s\n";
         assert_eq!(
-            judge_baseline(
-                true,
-                false,
-                Some(0),
-                "=== RUN   TestAuth\n--- SKIP: TestAuth (0.00s)\nPASS\nok  \texample.com/pkg\t0.002s\n",
-                ""
-            ),
+            judge_baseline(true, false, Some(0), go_mixed, ""),
+            Baseline::Green
+        );
+        assert_eq!(
+            judge_baseline_strict(true, false, Some(0), go_mixed, "", true),
+            Baseline::UnexpectedSkips
+        );
+        assert_eq!(parse_baseline_stats(go_mixed, "").skipped_tests, vec!["TestAuth"]);
+        // Go where the only test skipped (0 passed): NoReport when non-strict, UnexpectedSkips when strict.
+        let go_only_skip = "=== RUN   TestAuth\n--- SKIP: TestAuth (0.00s)\nPASS\nok  \texample.com/pkg\t0.002s\n";
+        assert_eq!(
+            judge_baseline(true, false, Some(0), go_only_skip, ""),
+            Baseline::NoReport
+        );
+        assert_eq!(
+            judge_baseline_strict(true, false, Some(0), go_only_skip, "", true),
             Baseline::UnexpectedSkips
         );
         assert_eq!(
@@ -1223,7 +1377,7 @@ mod tests {
             Baseline::Green
         );
 
-        // pytest: no tests ran, collected 0 items, and skipped fail closed.
+        // pytest: no tests ran / collected 0 items fail closed; passing + skipped is Green unless strict.
         assert_eq!(
             judge_baseline(true, false, Some(0), "=== no tests ran in 0.01s ===\n", ""),
             Baseline::NoReport
@@ -1232,16 +1386,29 @@ mod tests {
             judge_baseline(true, false, Some(0), "collected 0 items\n", ""),
             Baseline::NoReport
         );
+        let py_skip = "tests/test_a.py::test_plat SKIPPED (linux only)\n3 passed, 1 skipped in 0.14s\n";
         assert_eq!(
-            judge_baseline(true, false, Some(0), "3 passed, 1 skipped in 0.14s\n", ""),
+            judge_baseline(true, false, Some(0), py_skip, ""),
+            Baseline::Green
+        );
+        assert_eq!(
+            judge_baseline_strict(true, false, Some(0), py_skip, "", true),
             Baseline::UnexpectedSkips
+        );
+        assert_eq!(
+            parse_baseline_stats(py_skip, "").skipped_tests,
+            vec!["tests/test_a.py::test_plat"]
+        );
+        assert_eq!(
+            judge_baseline(true, false, Some(0), "1 skipped in 0.05s\n", ""),
+            Baseline::NoReport
         );
         assert_eq!(
             judge_baseline(true, false, Some(0), "4 passed in 0.09s\n", ""),
             Baseline::Green
         );
 
-        // Jest/Vitest: 0 total, No tests found (often on stderr), and skipped fail closed.
+        // Jest/Vitest: 0 total / No tests found fail closed; passing + skipped is Green unless strict.
         assert_eq!(
             judge_baseline(
                 true,
@@ -1256,31 +1423,64 @@ mod tests {
             judge_baseline(true, false, Some(0), "", "Tests:       0 total\n"),
             Baseline::NoReport
         );
+        let jest_skip = "○ skipped handles win32\nTests:       1 skipped, 2 passed, 3 total\n";
         assert_eq!(
-            judge_baseline(
-                true,
-                false,
-                Some(0),
-                "",
-                "Tests:       1 skipped, 2 passed, 3 total\n"
-            ),
+            judge_baseline(true, false, Some(0), "", jest_skip),
+            Baseline::Green
+        );
+        assert_eq!(
+            judge_baseline_strict(true, false, Some(0), "", jest_skip, true),
             Baseline::UnexpectedSkips
+        );
+        assert_eq!(
+            parse_baseline_stats("", jest_skip).skipped_tests,
+            vec!["handles win32"]
         );
         assert_eq!(
             judge_baseline(true, false, Some(0), "", "Tests:       3 passed, 3 total\n"),
             Baseline::Green
         );
 
-        // TAP: skipped > 0 fails closed.
+        // TAP: passing + skipped is Green unless strict; 0 passed + skipped is NoReport.
+        let tap_skip = "ok 1 - passes\nok 2 - slow one # SKIP linux only\n# tests 3\n# pass 2\n# fail 0\n# skipped 1\n";
         assert_eq!(
-            judge_baseline(
-                true,
-                false,
-                Some(0),
-                "# tests 3\n# pass 2\n# fail 0\n# skipped 1\n",
-                ""
-            ),
+            judge_baseline(true, false, Some(0), tap_skip, ""),
+            Baseline::Green
+        );
+        assert_eq!(
+            judge_baseline_strict(true, false, Some(0), tap_skip, "", true),
             Baseline::UnexpectedSkips
         );
+        assert_eq!(
+            parse_baseline_stats(tap_skip, "").skipped_tests,
+            vec!["slow one"]
+        );
+
+        // Shared shape 1: up to 10 names in skipped_tests + skipped_more when > 10.
+        let names: Vec<String> = (1..=12).map(|n| format!("t::skip_{n}")).collect();
+        let env = attach_skips(
+            crate::envelope::Envelope::new(true, "mutate.run", "ok", "next"),
+            12,
+            &names,
+        );
+        let json = env.to_value("");
+        assert_eq!(json.get("skipped").and_then(Value::as_int), Some(12));
+        let Some(Value::Array(listed)) = json.get("skipped_tests") else {
+            panic!("expected skipped_tests");
+        };
+        assert_eq!(listed.len(), 10);
+        assert_eq!(listed[0].as_str(), Some("t::skip_1"));
+        assert_eq!(listed[9].as_str(), Some("t::skip_10"));
+        assert_eq!(json.get("skipped_more").and_then(Value::as_int), Some(2));
+        // No names printed: skipped_tests and skipped_more omitted.
+        let no_names = attach_skips(
+            crate::envelope::Envelope::new(true, "mutate.run", "ok", "next"),
+            3,
+            &[],
+        )
+        .to_value("");
+        assert_eq!(no_names.get("skipped").and_then(Value::as_int), Some(3));
+        assert!(no_names.get("skipped_tests").is_none());
+        assert!(no_names.get("skipped_more").is_none());
     }
 }
