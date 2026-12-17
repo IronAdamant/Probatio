@@ -1322,6 +1322,38 @@ pub fn ready(cwd: &Path) -> Value {
         ("state", Value::String("ready".into())),
         ("summary", Value::String(summary)),
         ("fix", Value::Null),
+        ("reviewer_tools", reviewer_tools()),
+    ])
+}
+
+/// The tools a lane reviewer needs that are not read-only, each with what it writes and what a
+/// call needs, for a harness that builds a reviewer's allowed list from what the backend says
+/// (none of them edits the lane: faults and mutants exist only in Probatio's scratch trees).
+pub fn reviewer_tools() -> Value {
+    let entry = |tool: &str, writes: &str, needs: &str| {
+        Value::object(vec![
+            ("tool", Value::String(tool.into())),
+            ("writes", Value::String(writes.into())),
+            ("needs", Value::String(needs.into())),
+        ])
+    };
+    Value::Array(vec![
+        entry(
+            "seed_faults",
+            "scratch copies of the tree in Probatio's cache, and <worktree>/.probatio/faults/; the worktree's files are never edited",
+            "faults [{file, line, replacement, tests?}]; worktree_root (or absolute file paths in the lane); targetDir for cargo; maxMinutes",
+        ),
+        entry(
+            "mutate_diff",
+            "scratch copies of the tree in Probatio's cache, and <worktree>/.probatio/diff/; with worktree_root or targetDir nothing runs in the worktree",
+            "worktree_root, since \"<base>...HEAD\", targetDir for cargo; estimate: true first",
+        ),
+        entry(
+            "mutate_patch",
+            "scratch copies of the tree in Probatio's cache; with faults also <worktree>/.probatio/faults/",
+            "patch (the fix undone) or faults; worktree_root",
+        ),
+        entry("cancel_job", "nothing: it stops a Probatio job", "job_id"),
     ])
 }
 

@@ -56,6 +56,31 @@ fn ready_json_is_one_line_and_always_ready() {
         !summary.is_empty() && summary.chars().count() < 160 && summary.contains("running"),
         "{summary}"
     );
+    // Field report 2026-12-17: the harness showed no seeded-fault tool for reviewers. The
+    // backend says which of its tools a reviewer needs, what each writes and what a call needs.
+    let Some(json::Value::Array(reviewer)) = value.get("reviewer_tools") else {
+        panic!("no reviewer_tools: {stdout}");
+    };
+    let names: Vec<&str> = reviewer
+        .iter()
+        .map(|entry| entry.get("tool").and_then(json::Value::as_str).unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        ["seed_faults", "mutate_diff", "mutate_patch", "cancel_job"]
+    );
+    for entry in reviewer {
+        for key in ["writes", "needs"] {
+            assert!(
+                !entry
+                    .get(key)
+                    .and_then(json::Value::as_str)
+                    .unwrap_or("")
+                    .is_empty(),
+                "{key}: {stdout}"
+            );
+        }
+    }
     let (code, text) = launch(&["ready"]);
     assert_eq!(code, 0);
     // Other tests start jobs meanwhile, so the counts may differ; the shape may not.

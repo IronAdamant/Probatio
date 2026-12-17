@@ -2480,6 +2480,15 @@ mod tests {
             json::stringify_compact(tool.get("inputSchema").unwrap().get("required").unwrap()),
             r#"["faults"]"#
         );
+        // `ready --json` names the reviewer's tools: each is a tool here, and none is read-only.
+        let Value::Array(reviewer) = crate::diffscope::reviewer_tools() else {
+            panic!("reviewer_tools is not a list");
+        };
+        for entry in &reviewer {
+            let name = entry.get("tool").and_then(Value::as_str).unwrap();
+            assert!(spec(name).is_some(), "{name} is not a tool");
+            assert!(!READ_ONLY.contains(&name), "{name}");
+        }
     }
 
     /// The words agents write (report P3) are in the descriptions, read-only tools are marked
