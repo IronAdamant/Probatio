@@ -41,12 +41,48 @@ pub fn git_output(dir: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
-/// Exact commit/tree provenance stamped into `run/run.json` (Contract 3).
+/// Exact commit/tree provenance stamped into `run/run.json` and `receipt.json`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Provenance {
     pub git_commit: Option<String>,
     pub git_tree: Option<String>,
     pub timestamp: u64,
+}
+
+/// Write a compact single-file run receipt to `<out>/receipt.json` so downstream tools can verify
+/// which git tree was tested, whether the baseline passed, whether the run completed, and how many
+/// mutants or faults were killed.
+pub fn write_receipt(
+    out: &Path,
+    provenance: &Provenance,
+    complete: bool,
+    baseline_passed: bool,
+    killed: usize,
+    survived: usize,
+    skipped: u64,
+) -> Result<(), String> {
+    let mut entries = Vec::new();
+    if let Some(commit) = &provenance.git_commit {
+        entries.push(("git_commit", crate::json::Value::String(commit.clone())));
+    }
+    if let Some(tree) = &provenance.git_tree {
+        entries.push(("git_tree", crate::json::Value::String(tree.clone())));
+    }
+    entries.push(("complete", crate::json::Value::Bool(complete)));
+    entries.push(("baseline_passed", crate::json::Value::Bool(baseline_passed)));
+    entries.push(("killed", crate::json::Value::Int(killed as i64)));
+    entries.push(("survived", crate::json::Value::Int(survived as i64)));
+    entries.push(("skipped", crate::json::Value::Int(skipped as i64)));
+    entries.push((
+        "timestamp",
+        crate::json::Value::Int(provenance.timestamp as i64),
+    ));
+    let _ = fs::create_dir_all(out);
+    fs::write(
+        out.join("receipt.json"),
+        crate::json::stringify(&crate::json::Value::object(entries)),
+    )
+    .map_err(|error| error.to_string())
 }
 
 /// Current Unix epoch seconds.
@@ -269,7 +305,14 @@ mod tests {
         let _ = fs::remove_dir_all(&wt_dir);
         git_ok(
             &dir,
-            &["worktree", "add", "-q", "-b", "lane", wt_dir.to_str().unwrap()],
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "lane",
+                wt_dir.to_str().unwrap(),
+            ],
         );
         let objects_before_wt = list_files_recursive(&dir.join(".git/objects"));
         fs::write(
@@ -284,7 +327,10 @@ mod tests {
             objects_before_wt,
             "linked worktree provenance must not write into shared .git/objects"
         );
-        let _ = git_output(&dir, &["worktree", "remove", "--force", wt_dir.to_str().unwrap()]);
+        let _ = git_output(
+            &dir,
+            &["worktree", "remove", "--force", wt_dir.to_str().unwrap()],
+        );
         let _ = fs::remove_dir_all(&wt_dir);
         let _ = fs::remove_dir_all(&dir);
     }

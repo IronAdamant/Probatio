@@ -21,9 +21,9 @@ Single std-only Rust crate (`src/` + `schemas/` + `embed/` + `tests/`):
 | `src/body_defaults.rs` | Polyglot whole-function `body-to-default` (`testsCannotFail`) across Rust, Python, TS/JS, Go, Java, C# |
 | `src/mcdc.rs` | MC/DC compound-boolean sub-clause isolation (`mcdc-clause-true`, `mcdc-clause-false`) |
 | `src/suppressions.rs` | Optional pre-mutation diff suppression guard (`--check-suppressions` / `check_suppressions`) |
-| `src/decide.rs`, `src/tool_ledger.rs` | Outcome verdicts, multi-runner baseline denominator honesty (0-test & skip refusal), Contract 1 5-state `tool_ledger` |
+| `src/decide.rs`, `src/tool_ledger.rs` | Outcome verdicts, multi-runner baseline checks (0-test refusal, skip reporting + `--strict-skips`), 5-state `tool_ledger` |
 | `src/runner.rs`, `src/run_options.rs`, `src/coverage.rs`, `src/script_line.rs` | Suite discovery, baseline execution, line-map coverage collection, mutant scoring & confirmation reruns |
-| `src/git_util.rs`, `src/worktree.rs`, `src/slots.rs` | Universal `--no-optional-locks` git helpers, Contract 3 `run.json` provenance via private temp `GIT_INDEX_FILE`, cached worktree slots & `targetDir` copying |
+| `src/git_util.rs`, `src/worktree.rs`, `src/slots.rs` | Universal `--no-optional-locks` git helpers, `run.json`/`receipt.json` provenance via private temp `GIT_INDEX_FILE` + `GIT_OBJECT_DIRECTORY`, cached worktree slots & `targetDir` copying |
 | `src/patch.rs`, `src/faults.rs`, `src/table.rs`, `src/tally.rs`, `src/report.rs` | `mutate_patch` diffs and seeded `faults`, paste-ready markdown `table`, tallying |
 | `src/memory.rs`, `src/equivalent.rs`, `src/ledger.rs`, `src/golden.rs`, `src/sealed.rs`, `src/matrix_cmd.rs`, `src/queue.rs`, `src/verify.rs` | 3-way survivor triage (`findings add`), equivalence matching, ledger/golden/sealed/queue/verify commands |
 | `tests/` | `cli.rs`, `jobs.rs`, `lanes.rs`, `no_legacy.rs`, `registry_listing.rs`, `section2_evolution.rs` |
@@ -35,7 +35,7 @@ Single std-only Rust crate (`src/` + `schemas/` + `embed/` + `tests/`):
 1. **Zero external crates:** `Cargo.toml` has empty `[dependencies]`, `[dev-dependencies]`, and `[build-dependencies]`; `Cargo.lock` contains strictly **1 package** (`probatio`). Std-only Rust (edition 2021).
 2. **Rust-only shipping code:** Do not add shell/Python/JS runtime scripts outside the existing embedded test-runner reporters (`src/reporters/`, `embed/node/`) and npm package launchers.
 3. **Universal `--no-optional-locks`:** Every production `git` subprocess MUST go through `git_util::git_cmd` (`--no-optional-locks`, `GIT_OPTIONAL_LOCKS=0`, `GIT_TERMINAL_PROMPT=0`) so concurrent readers never contend on `.git/index.lock`.
-4. **Private temporary index for provenance:** Computing working-tree `git_tree` MUST use a private temporary `GIT_INDEX_FILE` (`git_util::worktree_tree`), never mutating `.git/index`.
+4. **Isolated temporary index and objects for provenance:** Computing working-tree `git_tree` MUST use a private temporary `GIT_INDEX_FILE` and `GIT_OBJECT_DIRECTORY` with `GIT_ALTERNATE_OBJECT_DIRECTORIES` pointing read-only at the repository's objects (`git_util::worktree_tree`), never mutating `.git/index` or writing unreachable objects into `.git/objects`.
 5. **MCP surface budget & doc-parity tests:**
    - `tools/list` MUST remain strictly under `14_000` bytes (`src/mcp.rs`).
    - `src/mcp.rs` (`a_nested_agent_tools_example_switches_nothing`) parses both `README.md` and `AGENTS.md` and asserts `Surface::resolve` equals `Surface::all()` — **never put an unnested `agent-tools` fenced code block in `README.md` or `AGENTS.md`**.
@@ -52,9 +52,9 @@ Single std-only Rust crate (`src/` + `schemas/` + `embed/` + `tests/`):
 
 ## Section 2 Features & Schemas (`v0.13.0`)
 
-- **Baseline denominator honesty (`src/decide.rs`):** `judge_baseline` refuses green exit codes when 0 tests ran (`NoReport`) or tests were skipped/ignored (`UnexpectedSkips`) across Cargo/libtest, Go, pytest, Jest/Vitest, and TAP.
-- **Contract 3 provenance in `run/run.json` (`src/git_util.rs`):** Stamped fields: `git_commit` (40-char hex or `null`), `git_tree` (40-char hex working-tree OID or `null`), and `timestamp` (Unix epoch seconds).
-- **Contract 1 5-state `tool_ledger` (`src/tool_ledger.rs`):** Array of `{"tool": "<=120 chars", "status": "PASS|FAIL|NOT_INSTALLED|UNSUPPORTED_ENV|NOT_RUN", "evidence": "<=300 chars single-line>"}` emitted in `run/run.json` and `mutate_run`/`mutate_diff` envelopes for the baseline runner and coverage collector (`cargo-llvm-cov`, `coverage.py`, `unittest-trace`, `jacoco`, `node:test`, `go-cover`).
+- **Baseline test checks & skipped tests (`src/decide.rs`):** `judge_baseline` refuses zero-test baselines (`NoReport`) across Cargo/libtest, Go, pytest, Jest/Vitest, and TAP. Passing baselines with skipped or ignored tests proceed to mutation and report `skipped`, `skipped_tests` (up to 10 names), and `skipped_more`; `--strict-skips` / `strict_skips: true` refuses skips (`UnexpectedSkips`).
+- **Provenance in `run/run.json` and `<out>/receipt.json` (`src/git_util.rs`):** `run.json` stamps `git_commit`, `git_tree`, and `timestamp`; `<out>/receipt.json` adds `complete`, `baseline_passed`, `killed`, `survived`, and `skipped`.
+- **5-state `tool_ledger` (`src/tool_ledger.rs`):** Array of `{"tool": "<=120 chars", "status": "PASS|FAIL|NOT_INSTALLED|UNSUPPORTED_ENV|NOT_RUN", "evidence": "<=300 chars single-line>"}` emitted in `run/run.json` and `mutate_run`/`mutate_diff` envelopes for the baseline runner and coverage collector (`cargo-llvm-cov`, `coverage.py`, `unittest-trace`, `jacoco`, `node:test`, `go-cover`).
 - **3-way survivor triage (`findings add` in `src/memory.rs`):**
   - `--status`: `missing_test` | `redundant_code` | `proven_equivalent` (also accepts `open`, `fixed`, and `equivalent`).
   - Marking `proven_equivalent` or `equivalent` requires `--invariant` or `--domain-proof` with a substantive explanation (`>= 12` chars, `>= 2` words, not a generic placeholder).
@@ -83,7 +83,7 @@ Key targeted suites:
 
 ## How to Run It
 
-Prefer the `probatio` MCP server when it is connected. The tools are `mutate_diff`, `mutate_patch`, `mutate_generate`, `mutate_run`, `mutate_tally`, `job_status`, and `cancel_job` (group `core`), `schema` (group `diagnostics`), and `probatio`, which runs any CLI command by argv (group `cli`). Argument names are camelCase (except `worktree_root` and `check_suppressions`). An unknown argument, a missing required one, or a wrong type is refused in one line naming the argument, what is expected, and the fix; fix the call rather than retrying it. An array sent as JSON text (`"[\"a\"]"`) and an integer sent as text (`"590"`) are parsed cleanly. The server is `probatio mcp` on stdin (`src/main.rs` handles it before dispatch).
+Prefer the `probatio` MCP server when it is connected. The tools are `mutate_diff`, `seed_faults`, `mutate_patch`, `mutate_generate`, `mutate_run`, `mutate_tally`, `job_status`, and `cancel_job` (group `core`), `schema` (group `diagnostics`), and `probatio`, which runs any CLI command by argv (group `cli`). Argument names are camelCase (except `worktree_root`, `check_suppressions`, and `strict_skips`). Every tool carries `annotations` (`readOnlyHint`, and `destructiveHint: false` on non-read-only tools), and `probatio ready --json` lists `reviewer_tools` (`seed_faults`, `mutate_diff`, `mutate_patch`, `cancel_job`). An unknown argument, a missing required one, or a wrong type is refused in one line naming the argument, what is expected, and the fix; fix the call rather than retrying it. An array sent as JSON text (`"[\"a\"]"`) and an integer sent as text (`"590"`) are parsed cleanly. The server is `probatio mcp` on stdin (`src/main.rs` handles it before dispatch).
 
 If the server is not connected, build once in this checkout and call the binary:
 
@@ -111,10 +111,10 @@ Call `mutate_diff` when you have changed code and want to know whether the chang
 
 ---
 
-## Checking Fixes & Hand-Written Faults (`mutate_patch`)
+## Checking Fixes & Hand-Written Faults (`seed_faults`, `mutate_patch`)
 
-- **Diff mode:** Pass `patch` (unified diff text or file path), optional `reverse: true` (to undo a fix), and `tests`. Runs in a mutant tree without and with the diff. `outcome` is `killed`, `survived`, or `flaky`; `unviable`/`timeout`/`error` set `ok: false`.
-- **Seeded faults mode:** Pass `faults: [{file, line, replacement, tests?, expect?}]` (exactly one of `patch` or `faults`). `expect` guards against stale line numbers. One refused fault never blocks the rest. Writes `<out>/survivors.json` and emits `evidence` (`probatio:<out>/run#survivors`).
+- **Seeded faults (`seed_faults` or `mutate_patch` with `faults`):** Pass `faults: [{file, line, replacement, tests?, expect?}]`, optional `worktree_root` (or absolute file paths in one lane worktree), `targetDir`, `timeoutMs` (per fault), and `maxMinutes` (overall limit; faults left past it are `"not run"`). Each fault runs alone on a scratch copy—never editing the lane—and plain `cargo test` scopes to the fault's workspace member. `expect` guards against stale line numbers. One refused fault never blocks the rest. Writes `<out>/survivors.json` and `<out>/receipt.json`, names caught faults with the killing test in the summary/table, and emits `evidence` (`probatio:<out>/run#survivors`).
+- **Diff mode (`mutate_patch`):** Pass `patch` (unified diff text or file path), optional `reverse: true` (to undo a fix), and `tests`. Runs in a mutant tree without and with the diff. `outcome` is `killed`, `survived`, or `flaky`; `unviable`/`timeout`/`error` set `ok: false`.
 
 ---
 

@@ -689,11 +689,9 @@ mod tests {
             "the run went past the limit: {:?}",
             started.elapsed()
         );
-        let error = crate::runner::score_faults(
-            &call(Instant::now()),
-            &mut |_| {},
-            &mut |_, _| panic!("scored past the limit"),
-        )
+        let error = crate::runner::score_faults(&call(Instant::now()), &mut |_| {}, &mut |_, _| {
+            panic!("scored past the limit")
+        })
         .err()
         .expect("a baseline past the limit is not a pass");
         assert!(error.contains("overall limit (maxMinutes"), "{error}");

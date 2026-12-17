@@ -356,6 +356,23 @@ pub fn run(
             ("faults", all.clone()),
         ])),
     );
+    let provenance = match crate::worktree::toplevel(package) {
+        Some(top) => crate::git_util::compute_provenance(&top, None),
+        None => crate::git_util::Provenance {
+            git_commit: None,
+            git_tree: None,
+            timestamp: crate::git_util::unix_timestamp(),
+        },
+    };
+    let _ = crate::git_util::write_receipt(
+        &out,
+        &provenance,
+        !cut && count("not run") == 0,
+        true,
+        killed,
+        survived,
+        skipped,
+    );
     let mut summary = format!("{survived} of {} seeded faults survived", rows.len());
     let caught: Vec<String> = rows
         .iter()
@@ -854,7 +871,10 @@ mod tests {
             member_of(&dir, "crates/alpha/src/deep/a.rs", "cargo test").as_deref(),
             Some("alpha-core")
         );
-        assert_eq!(member_of(&dir, "crates/alpha/src/a.rs", "cargo test -p x"), None);
+        assert_eq!(
+            member_of(&dir, "crates/alpha/src/a.rs", "cargo test -p x"),
+            None
+        );
         assert_eq!(member_of(&dir, "build.rs", "cargo test"), None);
         assert_eq!(
             scoped("cargo test", &["alpha-core", "beta"]),

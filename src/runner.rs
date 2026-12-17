@@ -666,6 +666,16 @@ pub fn run(flags: &Flags) -> Envelope {
             summary.push(' ');
             summary.push_str(lock);
         }
+        let provenance = if git {
+            git_util::compute_provenance(&repo, pinned.as_deref())
+        } else {
+            Provenance {
+                git_commit: None,
+                git_tree: None,
+                timestamp: git_util::unix_timestamp(),
+            }
+        };
+        let _ = git_util::write_receipt(&out, &provenance, false, false, 0, 0, baseline.skipped);
         let envelope = attach_suite(Envelope::new(false, command, summary, next), &suite)
             .with_extra("clock", clock.value())
             .with_extra("tool_ledger", tool_ledger::to_json_array(&tool_ledger));
@@ -1196,6 +1206,15 @@ pub fn run(flags: &Flags) -> Envelope {
     }
     let _ = write_history_file(&out, options.agent.as_deref());
     let _ = write_run_json(&out, flags, &suite, &provenance, &tool_ledger);
+    let _ = git_util::write_receipt(
+        &out,
+        &provenance,
+        still.is_empty(),
+        true,
+        counts.killed,
+        counts.survived,
+        baseline.skipped,
+    );
     let envelope = decide::attach_skips(envelope, baseline.skipped, &baseline.skipped_tests);
     envelope.with_extra("tool_ledger", tool_ledger::to_json_array(&tool_ledger))
 }

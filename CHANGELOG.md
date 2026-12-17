@@ -6,6 +6,28 @@ Versions on npm, newest first. `0.4.0` was the crate version in git and was not 
 
 The version in git moved `0.1.0` at `922a301`, back to `0.0.5` at `c786540`, then `0.1.0` again at `4e0bd47`. npm never published the in-between `0.1.0` at `922a301`.
 
+## Unreleased
+
+From field reports and code review: lane reviewers now have a dedicated `seed_faults` tool that runs seeded faults on a scratch copy without editing the lane's tree, `ready --json` advertises reviewer tools and annotations so hosts expose them, baselines with skipped or ignored tests are mutated with skips reported instead of refused, polyglot `body-to-default` and MC/DC avoid false positives, and working-tree provenance writes nothing to `.git/objects`. `schemaVersion` stays 2.
+
+Added:
+
+- `seed_faults` MCP tool (group `core`): reviewer-facing entry point for `mutate patch --faults`, seeding each fault alone on a scratch copy of a lane's worktree (auto-detecting the lane when given absolute file paths in one other worktree, scoping plain `cargo test` to the fault's workspace member), with per-fault `timeoutMs` and overall `maxMinutes` limits (`--max-minutes`), and a summary/table naming each caught fault and the test that caught it.
+- `ready --json` `reviewer_tools` array (`tool`, `writes`, `needs` for `seed_faults`, `mutate_diff`, `mutate_patch`, `cancel_job`) and `annotations` (`readOnlyHint` on all tools, `destructiveHint: false` on non-read-only tools).
+- `--strict-skips` / MCP `strict_skips` opt-in on `mutate diff`, `mutate run`, `mutate patch`, and `seed_faults`, plus top-level `skipped`, `skipped_tests` (up to 10 names in output order), and `skipped_more` fields when a passing baseline skips or ignores tests.
+- `<out>/receipt.json` (`git_commit`, `git_tree`, `complete`, `baseline_passed`, `killed`, `survived`, `skipped`, `timestamp`) written alongside `run.json` / `survivors.json` for `mutate run`, `mutate diff`, and `seed_faults`.
+
+Changed:
+
+- Baselines that pass with skipped or ignored tests (at least one test executed) now proceed to mutation by default and report `skipped` / `skipped_tests` / `skipped_more` rather than refusing; passing `--strict-skips` (`strict_skips: true`) restores strict skip refusal. Zero-test baselines (`0 passed, 0 failed`) still refuse.
+
+Fixed:
+
+- TypeScript whole-function `body-to-default` (`src/body_defaults.rs`): skips object return-type literals (`: { name: string }`, unions/intersections, and function return types) so the function body is mutated instead of the type annotation, eliminating false `"These tests cannot fail"` findings under type-stripping runners.
+- Java and C# whole-function `body-to-default` (`src/body_defaults.rs`): validates return types and `throws`/`where` signature tails and skips over matched method bodies so control-flow calls such as `if (a > limit()) { ... }` are never misread as method declarations.
+- Working-tree provenance (`src/git_util.rs`): runs `git add -A` and `git write-tree` against a temporary `GIT_OBJECT_DIRECTORY` with the repository's real objects passed read-only via `GIT_ALTERNATE_OBJECT_DIRECTORIES`, writing nothing into the user's `.git/objects`.
+- MC/DC and boolean operator splitting (`src/mcdc.rs`, `src/operators.rs`): stops right-hand clauses before Rust match-arm fat arrows (`=>`) and skips C++ rvalue/forwarding references (`T&&`, `auto&&`, `const T&&`, move constructors, lambdas, range-for loops, ref-qualified methods).
+
 ## 0.13.0 (2026-12-14)
 
 Section 2 evolution: baseline denominator honesty across runners, commit/tree provenance in `run.json`, uniform 5-state `tool_ledger`, universal `--no-optional-locks` on git subprocesses, structured 3-way survivor triage, polyglot `body-to-default`, MC/DC sub-clause isolation operators, and optional pre-mutation diff suppression guard. `schemaVersion` stays 2.

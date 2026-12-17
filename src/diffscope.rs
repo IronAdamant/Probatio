@@ -684,6 +684,7 @@ pub fn diff(flags: &Flags) -> Envelope {
             ("unbuildable", Value::Array(unbuildable_list.clone())),
         ])),
     );
+    write_diff_receipt(&out, &run_out, not_run == 0);
     if survivors_left > 0 || unbuildable_left > 0 {
         let mut left = Vec::new();
         if survivors_left > 0 {
@@ -827,6 +828,25 @@ fn attach_suppression_pass(mut envelope: Envelope) -> Envelope {
         envelope = envelope.with_extra("tool_ledger", Value::Array(vec![pass_entry]));
     }
     envelope.with_extra("suppressions", Value::Array(Vec::new()))
+}
+
+/// Mirror `<run_out>/receipt.json` to `<out>/receipt.json` with the diff scope's `complete` flag.
+fn write_diff_receipt(out: &Path, run_out: &Path, complete: bool) {
+    let Ok(text) = fs::read_to_string(run_out.join("receipt.json")) else {
+        return;
+    };
+    let Ok(Value::Object(mut fields)) = json::parse(&text) else {
+        return;
+    };
+    for (key, value) in &mut fields {
+        if key == "complete" {
+            *value = Value::Bool(complete);
+        }
+    }
+    let _ = fs::write(
+        out.join("receipt.json"),
+        json::stringify(&Value::Object(fields)),
+    );
 }
 
 /// A `--path` value as written: forward slashes, no leading `./`, no trailing `/`.

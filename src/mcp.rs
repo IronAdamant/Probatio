@@ -58,14 +58,16 @@ struct ToolSpec {
 const CORE: &str = "core";
 const GROUPS: &[&str] = &["core", "diagnostics", "cli"];
 
-const WAIT_HELP: &str = "Leave out to answer when the run ends. Seconds: answer early with job_id; the run goes on.";
+const WAIT_HELP: &str =
+    "Leave out to answer when the run ends. Seconds: answer early with job_id; the run goes on.";
 /// Tools that change nothing outside Probatio's own rebuildable files (C4).
 const READ_ONLY: &[&str] = &["mutate_tally", "job_status", "schema"];
 const CLOCK_HELP: &str = "Per-run limit, ms. Default: 3x last baseline, min 120000.";
 const PACKAGE_HELP: &str = "Project directory. Default: the git root of the working directory.";
 const LOW_PRIORITY_HELP: &str = "Run below normal priority. Default false.";
 const WORKTREE_HELP: &str = "Lane git worktree: package, relative paths and diff read from it; baseline runs in the mutant tree.";
-const WORKTREE_READ_HELP: &str = "Lane git worktree: default package and relative paths read from it.";
+const WORKTREE_READ_HELP: &str =
+    "Lane git worktree: default package and relative paths read from it.";
 const TARGET_DIR_HELP: &str = "Lane cargo target folder: copied per mutant tree, never written. Refused if another checkout built it.";
 const STRICT_SKIPS_HELP: &str = "Fail if baseline skips tests. Default false.";
 
@@ -2461,13 +2463,16 @@ mod tests {
         assert_eq!(flags.get("max-minutes"), Some("5"));
         assert_eq!(flags.texts("tests"), ["t::a"]);
         assert!(flags.get("worktree-root").is_some() && flags.get("target-dir").is_some());
-        assert!(flags.get("out").is_some(), "progress is read from out: {argv:?}");
+        assert!(
+            flags.get("out").is_some(),
+            "progress is read from out: {argv:?}"
+        );
         assert!(crate::args::command_flags("mutate.patch")
             .unwrap()
             .iter()
             .any(|(name, _)| *name == "max-minutes"));
-        let missing = argv_of_call(Some(&call("seed_faults", r#"{"package":"p"}"#)), &all)
-            .unwrap_err();
+        let missing =
+            argv_of_call(Some(&call("seed_faults", r#"{"package":"p"}"#)), &all).unwrap_err();
         assert!(missing.contains("\"faults\""), "{missing}");
         let diff = argv_of_call(
             Some(&call("seed_faults", r#"{"patch":"x.diff","faults":[]}"#)),
@@ -2534,7 +2539,11 @@ mod tests {
             let read_only = ["mutate_tally", "job_status", "schema"].contains(&name);
             assert_eq!(note("readOnlyHint"), Some(read_only), "{name}");
             // A host that admits a tool by its hints learns that none destroys work.
-            assert_eq!(note("destructiveHint"), (!read_only).then_some(false), "{name}");
+            assert_eq!(
+                note("destructiveHint"),
+                (!read_only).then_some(false),
+                "{name}"
+            );
         }
         assert!(
             text.len() < 14_000,

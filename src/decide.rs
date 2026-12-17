@@ -80,7 +80,8 @@ pub fn attach_skips(
         let shown_len = shown.len() as u64;
         envelope = envelope.with_extra("skipped_tests", Value::Array(shown));
         if skipped > shown_len {
-            envelope = envelope.with_extra("skipped_more", Value::Int((skipped - shown_len) as i64));
+            envelope =
+                envelope.with_extra("skipped_more", Value::Int((skipped - shown_len) as i64));
         }
     }
     envelope
@@ -531,9 +532,8 @@ fn parse_jest_stats(text: &str) -> Option<BaselineStats> {
     } else {
         Some(0)
     };
-    let ran_no_tests = saw_no_tests
-        || total == Some(0)
-        || (saw_summary && passed == 0 && failed == 0);
+    let ran_no_tests =
+        saw_no_tests || total == Some(0) || (saw_summary && passed == 0 && failed == 0);
     Some(BaselineStats {
         runner: Some("jest"),
         executed,
@@ -609,7 +609,10 @@ fn parse_pytest_stats(text: &str) -> Option<BaselineStats> {
         skipped_tests = short_skips;
     }
     let executed = passed + failed;
-    let ran_no_tests = saw_no_tests || executed == 0 || (collected_zero && executed == 0) || (deselected > 0 && executed == 0);
+    let ran_no_tests = saw_no_tests
+        || executed == 0
+        || (collected_zero && executed == 0)
+        || (deselected > 0 && executed == 0);
     Some(BaselineStats {
         runner: Some("pytest"),
         executed: Some(executed),
@@ -1355,9 +1358,13 @@ mod tests {
             judge_baseline_strict(true, false, Some(0), go_mixed, "", true),
             Baseline::UnexpectedSkips
         );
-        assert_eq!(parse_baseline_stats(go_mixed, "").skipped_tests, vec!["TestAuth"]);
+        assert_eq!(
+            parse_baseline_stats(go_mixed, "").skipped_tests,
+            vec!["TestAuth"]
+        );
         // Go where the only test skipped (0 passed): NoReport when non-strict, UnexpectedSkips when strict.
-        let go_only_skip = "=== RUN   TestAuth\n--- SKIP: TestAuth (0.00s)\nPASS\nok  \texample.com/pkg\t0.002s\n";
+        let go_only_skip =
+            "=== RUN   TestAuth\n--- SKIP: TestAuth (0.00s)\nPASS\nok  \texample.com/pkg\t0.002s\n";
         assert_eq!(
             judge_baseline(true, false, Some(0), go_only_skip, ""),
             Baseline::NoReport
@@ -1386,7 +1393,8 @@ mod tests {
             judge_baseline(true, false, Some(0), "collected 0 items\n", ""),
             Baseline::NoReport
         );
-        let py_skip = "tests/test_a.py::test_plat SKIPPED (linux only)\n3 passed, 1 skipped in 0.14s\n";
+        let py_skip =
+            "tests/test_a.py::test_plat SKIPPED (linux only)\n3 passed, 1 skipped in 0.14s\n";
         assert_eq!(
             judge_baseline(true, false, Some(0), py_skip, ""),
             Baseline::Green

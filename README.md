@@ -18,8 +18,8 @@ Probatio acts like a fire drill for your test suite:
 
 - **Catching boundary bugs before customers do:** An AI edits a billing check from `balance < limit` to `balance <= limit`. Code coverage says the line was executed, so standard tools report 100%. Probatio flips `<` to `<=`, runs your tests, and flags the exact line if every test still passes.
 - **Exposing "rubber-stamp" tests:** Sometimes a test calls a function and passes even if the entire function body is replaced with an empty default. Probatio checks for that first across Rust, Python, TypeScript/JavaScript, Go, Java, and C#, immediately flagging `"These tests cannot fail"`.
-- **Stopping silent test-suite shortcuts:** If a change sneaks in a skipped test (`#[ignore]`, `.skip()`, `@pytest.mark.skip`), deletes assertions, or runs zero tests while reporting success, Probatio catches it and refuses to treat it as a pass.
-- **Verifying a bug fix actually has a regression test:** Hand Probatio a fix (or a list of hand-written faults) and it temporarily undoes the fix in a sandbox copy to prove that the new test actually fails without the fix.
+- **Keeping skipped tests visible without blocking green suites:** A passing baseline that has ignored or skipped tests (such as platform-gated tests) still runs mutation testing and reports `skipped` and up to ten `skipped_tests` names; pass `--strict-skips` (`strict_skips: true`) to refuse any skip, or `--check-suppressions` to block diffs that add new skips or delete assertions. Zero-test baselines still refuse.
+- **Verifying a bug fix or running hand-written seeded faults (`seed_faults`):** Hand Probatio a fix (or a list of `{file, line, replacement, tests?}` faults on a lane's worktree) and it applies each fault alone on a scratch copy within per-fault and overall `maxMinutes` limits—never editing your checkout—and reports which test caught each fault and which survived.
 
 ### Key benefits — and honest boundaries
 
@@ -46,9 +46,9 @@ Probatio (`v0.13.0`, envelope `schemaVersion: 2`) is a single std-only Rust crat
 
 ### What's New in Section 2 (`v0.13.0`)
 
-1. **Multi-runner baseline denominator honesty (`decide::judge_baseline`):** Fails closed (`NoReport` / `UnexpectedSkips`) when a baseline executes 0 tests or has unexpected skips/ignores across Cargo/libtest (`running 0 tests`, `ignored`), Go (`[no test files]`, `testing: warning: no tests to run`, `--- SKIP:`), pytest (`no tests ran`, `collected 0 items`, `skipped`), Jest/Vitest (`No tests found`, `0 total`, `skipped`), and TAP.
-2. **`run/run.json` commit & tree provenance (`git_util::compute_provenance`):** Every run stamps `git_commit`, `git_tree`, and `timestamp` into `run/run.json`. For dirty working trees, `git_tree` is hashed via a private temporary `GIT_INDEX_FILE` + `--no-optional-locks` (`git add -A` + `write-tree`) so exact uncommitted edits are recorded without touching `.git/index`. Downstream verifiers such as [Adsertio](https://github.com/IronAdamant/Adsertio) read this provenance to enforce freshness.
-3. **Uniform 5-state `tool_ledger` (Contract 1):** Emits `[{"tool", "status", "evidence"}]` with exact statuses `PASS | FAIL | NOT_INSTALLED | UNSUPPORTED_ENV | NOT_RUN` in `run/run.json` and `mutate_run` / `mutate_diff` envelopes across baseline runners and coverage collectors (`cargo-llvm-cov`, `coverage.py`, `unittest-trace`, `jacoco`, `node:test`, `go-cover`).
+1. **Multi-runner baseline test checks (`decide::judge_baseline`):** Refuses zero-test baselines (`NoReport`) across Cargo/libtest, Go, pytest, Jest/Vitest, and TAP. Passing suites with skipped or ignored tests are mutated and report `skipped`, `skipped_tests` (up to 10 names), and `skipped_more`; pass `--strict-skips` (`strict_skips: true`) to refuse skips.
+2. **Working-tree provenance (`git_util::compute_provenance`):** Every run stamps `git_commit`, `git_tree`, and `timestamp` into `run/run.json` and writes `<out>/receipt.json` (`git_tree`, `complete`, `baseline_passed`, `killed`, `survived`, `skipped`). For dirty working trees, `git_tree` is hashed via a private temporary `GIT_INDEX_FILE` and `GIT_OBJECT_DIRECTORY` (reading the repo's real objects via `GIT_ALTERNATE_OBJECT_DIRECTORIES`) so nothing is written to `.git/index` or `.git/objects`.
+3. **Uniform 5-state `tool_ledger`:** Emits `[{"tool", "status", "evidence"}]` with exact statuses `PASS | FAIL | NOT_INSTALLED | UNSUPPORTED_ENV | NOT_RUN` in `run/run.json` and `mutate_run` / `mutate_diff` envelopes across baseline runners and coverage collectors (`cargo-llvm-cov`, `coverage.py`, `unittest-trace`, `jacoco`, `node:test`, `go-cover`).
 4. **Structured 3-way survivor triage (`findings add`):** Supports `--status missing_test | redundant_code | proven_equivalent` (in addition to `open`, `fixed`, and backwards-compatible legacy `equivalent`). Marking a survivor `proven_equivalent` (or `equivalent`) requires a substantive `--invariant` or `--domain-proof` rationale (at least 12 characters and 2 words; generic hand-waving like `"equivalent"`, `"n/a"`, `"same behaviour"`, `"wont-fix"` is refused).
 5. **Polyglot whole-function `body-to-default` (`testsCannotFail`):** Ported from Rust to **Python, TypeScript/JavaScript, Go, Java, and C#** (`src/body_defaults.rs`). Changed functions get a type-valid default body mutant scored first; when no test fails, the reply opens with `"These tests cannot fail"` and lists them in `testsCannotFail`.
 6. **MC/DC compound-boolean sub-clause isolation (`--operators mcdc`):** Adds `mcdc-clause-true` and `mcdc-clause-false` (`src/mcdc.rs`) for `A && B` / `A || B` (and Python `and` / `or`), isolating each individual sub-clause to `true`/`false` (`True`/`False`) for high-risk R2 auth and lock guards.
@@ -104,18 +104,18 @@ mutate_diff {"package": "/work/relatum"}
 - `worktree_root` (`--worktree-root`) + `targetDir` (`--target-dir`) enable lane reviewers to score a git worktree from a server running in the main checkout while reusing the lane's warm Cargo build artifacts read-only (copied into the mutant slot's build folder; never written back to the lane).
 - Every scored answer starts with a paste-ready markdown table (`| file:line | change | outcome |`) as the first MCP text block, followed by the JSON envelope.
 
-#### 2. Verify a fix or seed hand-written faults (`mutate_patch`)
+#### 2. Seed hand-written faults or verify a fix (`seed_faults`, `mutate_patch`)
+
+```text
+seed_faults {"worktree_root": "/work/lane", "targetDir": "/work/lane/target", "maxMinutes": 10, "faults": [
+  {"file": "src/fuel.rs", "line": 25, "replacement": "    if level <= limit {", "expect": "level < limit"},
+  {"file": "src/fuel.rs", "line": 40, "replacement": "    Ok(0)", "tests": ["fuel::refill"]}]}
+  -> "1 of 2 seeded faults survived: src/fuel.rs:25. Caught: src/fuel.rs:40 by fuel::refill. 1 killed."
+```
 
 ```text
 mutate_patch {"package": "/work/game/crates/engine", "patch": "<git diff HEAD~1 HEAD>", "reverse": true, "tests": ["library::lock_is_released"]}
   -> "Killed: library::lock_is_released failed with the diff applied and passed without it."
-```
-
-```text
-mutate_patch {"package": "/work/game/crates/engine", "tests": ["fuel::burn"], "faults": [
-  {"file": "src/fuel.rs", "line": 25, "replacement": "    if level <= limit {", "expect": "level < limit"},
-  {"file": "src/fuel.rs", "line": 40, "replacement": "    Ok(0)", "tests": ["fuel::refill"]}]}
-  -> "1 of 2 seeded faults survived: src/fuel.rs:25. 1 killed."
 ```
 
 #### 3. Whole-package campaign & CLI commands
@@ -146,7 +146,7 @@ Long test-running MCP calls (`mutate_diff`, `mutate_patch`, `mutate_run`, `proba
 
 | Group | Tools | Overlaps with |
 | --- | --- | --- |
-| `core` (always on) | `mutate_diff`, `mutate_patch`, `mutate_generate`, `mutate_run`, `mutate_tally`, `job_status`, `cancel_job` | none |
+| `core` (always on) | `mutate_diff`, `seed_faults`, `mutate_patch`, `mutate_generate`, `mutate_run`, `mutate_tally`, `job_status`, `cancel_job` | none |
 | `diagnostics` | `schema` | none |
 | `cli` | `probatio` (any CLI command by argv: ledger, golden, matrix, queue, check-kill, verify-change, findings, ...) | none |
 

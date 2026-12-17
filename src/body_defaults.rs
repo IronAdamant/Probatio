@@ -1182,7 +1182,11 @@ fn java_cs_signature_tail_ok(tail: &str, tail_code: &[bool], csharp: bool) -> bo
         !rest.contains([';', '='])
     } else {
         rest.chars().all(|ch| {
-            ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '$' | ',' | '<' | '>' | ' ' | '\t' | '\r' | '\n')
+            ch.is_ascii_alphanumeric()
+                || matches!(
+                    ch,
+                    '_' | '.' | '$' | ',' | '<' | '>' | ' ' | '\t' | '\r' | '\n'
+                )
         })
     }
 }
@@ -1362,7 +1366,10 @@ fn is_valid_java_cs_return_type(ret: &str, csharp: bool) -> bool {
     let bytes = trimmed.as_bytes();
     for (idx, ch) in trimmed.char_indices() {
         let allowed = ch.is_ascii_alphanumeric()
-            || matches!(ch, '_' | '.' | '$' | '<' | '>' | '[' | ']' | ',' | '?' | ' ')
+            || matches!(
+                ch,
+                '_' | '.' | '$' | '<' | '>' | '[' | ']' | ',' | '?' | ' '
+            )
             || (csharp && matches!(ch, ':' | '(' | ')'));
         if !allowed {
             return false;
@@ -1413,8 +1420,8 @@ fn is_valid_java_cs_return_type(ret: &str, csharp: bool) -> bool {
                 }
             }
             ':' => {
-                let double = (idx > 0 && bytes[idx - 1] == b':')
-                    || bytes.get(idx + 1) == Some(&b':');
+                let double =
+                    (idx > 0 && bytes[idx - 1] == b':') || bytes.get(idx + 1) == Some(&b':');
                 if !double {
                     return false;
                 }

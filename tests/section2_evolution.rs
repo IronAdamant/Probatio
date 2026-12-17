@@ -116,7 +116,14 @@ fn baseline_honesty_rejects_zero_tests_and_reports_skips_unless_strict() {
         Baseline::Green
     );
     assert_eq!(
-        judge_baseline_strict(true, false, Some(0), "2 passed, 1 skipped in 0.05s\n", "", true),
+        judge_baseline_strict(
+            true,
+            false,
+            Some(0),
+            "2 passed, 1 skipped in 0.05s\n",
+            "",
+            true
+        ),
         Baseline::UnexpectedSkips
     );
     assert_eq!(
@@ -324,6 +331,17 @@ fn run_json_stamps_git_provenance_and_contract1_tool_ledger_end_to_end() {
         envelope.get("tool_ledger").is_some(),
         "mutate_diff envelope must carry tool_ledger"
     );
+
+    let receipt_path = out.join("receipt.json");
+    assert!(receipt_path.is_file(), "out/receipt.json must exist");
+    let receipt = json::parse(&fs::read_to_string(&receipt_path).unwrap()).unwrap();
+    assert_eq!(receipt.get("git_tree").and_then(Value::as_str), Some(tree));
+    assert_eq!(receipt.get("complete").and_then(Value::as_bool), Some(true));
+    assert_eq!(
+        receipt.get("baseline_passed").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert!(receipt.get("killed").and_then(Value::as_int).unwrap_or(0) > 0);
 
     // Committing the exact working-tree change yields HEAD^{tree} == recorded git_tree.
     git_ok(&dir, &["add", "pkg/guard.py"]);

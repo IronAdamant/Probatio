@@ -293,10 +293,7 @@ fn worktree_of_faults(
 
 /// The one git worktree every fault's absolute `file` is in, when it is not the checkout `cwd`
 /// is in. None when any path is relative or missing, or the paths name more than one checkout.
-pub(crate) fn lane_of_faults(
-    faults: &str,
-    cwd: &std::path::Path,
-) -> Option<std::path::PathBuf> {
+pub(crate) fn lane_of_faults(faults: &str, cwd: &std::path::Path) -> Option<std::path::PathBuf> {
     let items = crate::faults::read_list(faults).ok()?;
     let mut found: Option<std::path::PathBuf> = None;
     for item in &items {

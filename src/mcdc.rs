@@ -70,12 +70,7 @@ pub fn mcdc_mutants(file: &str, text: &str) -> Vec<Mutant> {
     found
 }
 
-fn find_bool_ops(
-    text: &str,
-    code: &[bool],
-    is_python: bool,
-    is_cpp: bool,
-) -> Vec<(usize, usize)> {
+fn find_bool_ops(text: &str, code: &[bool], is_python: bool, is_cpp: bool) -> Vec<(usize, usize)> {
     let mut ops = Vec::new();
     let mut i = 0;
     'scan: while i < text.len() {
@@ -112,13 +107,7 @@ fn find_bool_ops(
     ops
 }
 
-fn is_blocked_clike_op(
-    text: &str,
-    code: &[bool],
-    index: usize,
-    op: &str,
-    is_cpp: bool,
-) -> bool {
+fn is_blocked_clike_op(text: &str, code: &[bool], index: usize, op: &str, is_cpp: bool) -> bool {
     let prev = text[..index].chars().next_back().unwrap_or(' ');
     let next = text[index + 2..].chars().next().unwrap_or(' ');
     if op == "&&" && (prev == '&' || next == '&') {
@@ -220,10 +209,7 @@ pub(crate) fn is_cpp_rvalue_ref(text: &str, code: &[bool], index: usize) -> bool
         }
         let post = skip_ws_code(bytes, code, word_end);
         // `T&& x = ...` (single `=`, not `==`): boolean `&&` result is a prvalue and cannot be assigned.
-        if post < bytes.len()
-            && bytes[post] == b'='
-            && bytes.get(post + 1) != Some(&b'=')
-        {
+        if post < bytes.len() && bytes[post] == b'=' && bytes.get(post + 1) != Some(&b'=') {
             return true;
         }
         // Check enclosing `(...)` for parameter lists, lambdas, and range-for loops.
@@ -263,7 +249,12 @@ pub(crate) fn is_cpp_rvalue_ref(text: &str, code: &[bool], index: usize) -> bool
                         if let Some((kw, _)) = first_ident(text, after_close) {
                             if matches!(
                                 kw,
-                                "const" | "volatile" | "noexcept" | "override" | "final" | "requires"
+                                "const"
+                                    | "volatile"
+                                    | "noexcept"
+                                    | "override"
+                                    | "final"
+                                    | "requires"
                             ) {
                                 return true;
                             }
