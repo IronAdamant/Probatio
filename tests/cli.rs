@@ -304,6 +304,7 @@ fn mcp_lists_tools_and_a_serial_run_starts() {
         names,
         [
             "mutate_diff",
+            "seed_faults",
             "mutate_patch",
             "mutate_generate",
             "mutate_run",
@@ -1813,7 +1814,7 @@ fn mcp_sends_list_changed_when_agents_md_changes_the_groups() {
         &mut stdout,
         r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
     );
-    assert_eq!(count(&first), 9);
+    assert_eq!(count(&first), 10);
     std::fs::write(
         dir.join("AGENTS.md"),
         "```agent-tools\nprobatio: disable cli, diagnostics\n```\n",
@@ -1832,7 +1833,7 @@ fn mcp_sends_list_changed_when_agents_md_changes_the_groups() {
     let mut line = String::new();
     stdout.read_line(&mut line).unwrap();
     let second = json::parse(line.trim()).unwrap();
-    assert_eq!(count(&second), 7);
+    assert_eq!(count(&second), 8);
     let refused = mcp_call(
         &mut stdin,
         &mut stdout,

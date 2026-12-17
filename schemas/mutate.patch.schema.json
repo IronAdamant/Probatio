@@ -31,6 +31,10 @@
       "required": false
     },
     {
+      "name": "max-minutes",
+      "required": false
+    },
+    {
       "name": "reverse",
       "required": false
     },
@@ -52,7 +56,7 @@
     }
   ],
   "title": "probatio mutate.patch",
-  "description": "Scores one change given as a unified diff, the way a mutant is scored (the usual use is to undo a fix and check that a named test fails), or a list of seeded faults, each alone. Exactly one of --patch or --faults is required. --package defaults to the git root of the working directory; outside a git checkout it must be passed. --patch is the diff text (pass it as --patch=<text>) or the path of a file that holds it; paths in it are from the top of the checkout or from the package. --reverse applies it in reverse (pass the fix's own diff to undo the fix). --tests names a test to run (repeat it); the names go at {tests} or {tests,} in the suite command, after -- for cargo test, or at the end for pytest; with no names the whole suite runs. The diff is applied with git apply in a mutant tree, never in your tree. The suite runs there once without it (it must pass) and once with it. outcome killed means a test failed with the diff applied; survived means nothing noticed it. unviable, timeout, and error are not scores (ok false). A kill is rerun twice unless --no-confirm. --faults is a JSON array of {file, line, replacement, tests?, expect?} (pass it as --faults=<JSON>, or the path of a file that holds it): file from the top of the checkout or from the package; line 1-based as the file stands now; replacement the line's new text; tests replaces --tests for that fault; expect is text the line must hold, else that fault is refused. The named tests (every fault's) run once with no fault and must pass; then each fault alone. faults has one row per fault, survivors first; a fault that cannot be seeded is refused on its own. --out (default <project root>/.probatio/faults/<package path>) holds survivors.json (resultFile) and run/results/<id>.json. ok is false only when no fault was scored. Every command prints one JSON object. schemaVersion changes when a field is renamed, removed, or changes meaning. A new field does not change it.",
+  "description": "Scores one change given as a unified diff, the way a mutant is scored (the usual use is to undo a fix and check that a named test fails), or a list of seeded faults, each alone. Exactly one of --patch or --faults is required. --package defaults to the git root of the working directory; outside a git checkout it must be passed. --patch is the diff text (pass it as --patch=<text>) or the path of a file that holds it; paths in it are from the top of the checkout or from the package. --reverse applies it in reverse (pass the fix's own diff to undo the fix). --tests names a test to run (repeat it); the names go at {tests} or {tests,} in the suite command, after -- for cargo test, or at the end for pytest; with no names the whole suite runs. The diff is applied with git apply in a mutant tree, never in your tree. The suite runs there once without it (it must pass) and once with it. outcome killed means a test failed with the diff applied; survived means nothing noticed it. unviable, timeout, and error are not scores (ok false). A kill is rerun twice unless --no-confirm. --faults is a JSON array of {file, line, replacement, tests?, expect?} (pass it as --faults=<JSON>, or the path of a file that holds it): file from the top of the checkout or from the package; line 1-based as the file stands now; replacement the line's new text; tests replaces --tests for that fault; expect is text the line must hold, else that fault is refused. With no --worktree-root and no --package, faults whose files are absolute paths in one other git worktree (a lane's) run on that worktree. With no tests named and the plain cargo test of a workspace, a fault in a member runs that member's tests (cargo test -p <member>). The named tests (every fault's) run once with no fault and must pass; then each fault alone, in a scratch copy of the tree, never in your tree, so a stopped run leaves no fault applied there. --max-minutes is the overall limit: no run (the baseline included) goes past it, and a fault not finished by then is not run. faults has one row per fault, survivors first; a fault that cannot be seeded is refused on its own. The summary names each caught fault with the test that caught it. --out (default <project root>/.probatio/faults/<package path>) holds survivors.json (resultFile) and run/results/<id>.json. ok is false only when no fault was scored. Every command prints one JSON object. schemaVersion changes when a field is renamed, removed, or changes meaning. A new field does not change it.",
   "type": "object",
   "required": [
     "schemaVersion",
@@ -173,7 +177,8 @@
               "unviable",
               "timeout",
               "error",
-              "refused"
+              "refused",
+              "not run"
             ]
           },
           "killedBy": {
