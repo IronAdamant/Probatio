@@ -28,6 +28,7 @@ Fixed:
 - Java and C# whole-function `body-to-default` (`src/body_defaults.rs`): validates return types and `throws`/`where` signature tails and skips over matched method bodies so control-flow calls such as `if (a > limit()) { ... }` are never misread as method declarations.
 - Working-tree provenance (`src/git_util.rs`): runs `git add -A` and `git write-tree` against a temporary `GIT_OBJECT_DIRECTORY` with the repository's real objects passed read-only via `GIT_ALTERNATE_OBJECT_DIRECTORIES`, writing nothing into the user's `.git/objects`.
 - MC/DC and boolean operator splitting (`src/mcdc.rs`, `src/operators.rs`): stops right-hand clauses before Rust match-arm fat arrows (`=>`) and skips C++ rvalue/forwarding references (`T&&`, `auto&&`, `const T&&`, move constructors, lambdas, range-for loops, ref-qualified methods).
+- Windows restricted-token / sandbox suite execution (`src/process.rs`, `src/decide.rs`, `src/runner.rs`): probes Git `sh.exe` once (`sh -c true`) before using it, falling back to direct argv / `cmd /D /S /C` with Windows-safe quoting (never POSIX `'...'` around test filter names) when `sh.exe` cannot initialize, and classifies Windows loader crashes (`0xC0000142` etc.) as `Verdict::Error` rather than test failures.
 
 ## 0.13.0 (2026-12-14)
 

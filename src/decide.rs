@@ -685,6 +685,9 @@ pub fn classify(timed_out: bool, code: Option<i32>, stderr: &str) -> Verdict {
     if code == Some(0) {
         return Verdict::Survived;
     }
+    if is_windows_loader_crash(code) {
+        return Verdict::Error;
+    }
     if shell_reports_missing_command(code, stderr) {
         return Verdict::Error;
     }
@@ -695,6 +698,36 @@ pub fn classify(timed_out: bool, code: Option<i32>, stderr: &str) -> Verdict {
         return Verdict::Error;
     }
     Verdict::Killed
+}
+
+/// Windows NTSTATUS loader/init crash exit codes (e.g. `0xC0000142` / `-1073741502`
+/// `STATUS_DLL_INIT_FAILED` when MSYS2 `sh.exe` fails to initialize under a restricted token).
+pub fn is_windows_loader_crash(code: Option<i32>) -> bool {
+    let Some(raw) = code else {
+        return false;
+    };
+    matches!(
+        raw as u32,
+        0xC000_0142 // STATUS_DLL_INIT_FAILED
+            | 0xC000_0135 // STATUS_DLL_NOT_FOUND
+            | 0xC000_0139 // STATUS_ENTRYPOINT_NOT_FOUND
+            | 0xC000_0022 // STATUS_ACCESS_DENIED
+            | 0xC000_007B // STATUS_INVALID_IMAGE_FORMAT
+            | 0xC000_0143 // STATUS_MISSING_SYSTEMFILE
+    )
+}
+
+/// True when a suite process ended with a Windows loader/runtime crash or an NTSTATUS `0xCxxxxxxx`
+/// exit code with no test output — never a test assertion failure.
+pub fn is_abnormal_crash(code: Option<i32>, stdout: &str, stderr: &str) -> bool {
+    let Some(raw) = code else {
+        return true;
+    };
+    if is_windows_loader_crash(Some(raw)) {
+        return true;
+    }
+    let u = raw as u32;
+    (u & 0xF000_0000) == 0xC000_0000 && stdout.trim().is_empty() && stderr.trim().is_empty()
 }
 
 /// `/bin/sh` exits 127 when the suite command is not on `PATH`.
@@ -880,14 +913,43 @@ pub fn render_suite(command: &str, tests: &[String]) -> Result<(String, bool), S
         rendered = rendered.replace("{tests,}", &tests.join(","));
     }
     if space {
+        let posix = uses_posix_shell();
         let quoted = tests
             .iter()
-            .map(|name| format!("'{name}'"))
+            .map(|name| quote_test_arg(name, posix))
             .collect::<Vec<_>>()
             .join(" ");
         rendered = rendered.replace("{tests}", &quoted);
     }
     Ok((rendered, false))
+}
+
+pub(crate) fn uses_posix_shell() -> bool {
+    #[cfg(windows)]
+    {
+        crate::process::windows_sh().is_some()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+/// Quote a validated test filter name for either a POSIX shell (`'name'`) or Windows `cmd.exe` /
+/// direct argv (unquoted when safe, `"name"` if spaces or cmd metacharacters appear — never `'...'`).
+pub fn quote_test_arg(name: &str, posix: bool) -> String {
+    if posix {
+        return format!("'{name}'");
+    }
+    let needs_quotes = name.is_empty()
+        || name.chars().any(|ch| {
+            ch.is_whitespace() || matches!(ch, '&' | '|' | '<' | '>' | '^' | '(' | ')' | '%' | '"')
+        });
+    if needs_quotes {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    } else {
+        name.to_string()
+    }
 }
 
 fn unsafe_test_name(name: &str) -> bool {
@@ -1157,6 +1219,12 @@ mod tests {
         let dash_words_on_a_failure = classify(false, Some(1), "assertion failed: : not found");
         assert!(dash_words_on_a_failure.is_kill());
         assert!(classify(false, Some(127), "assertion failed").is_kill());
+        // Windows loader/init crashes (e.g. MSYS2 sh.exe 0xC0000142 under sandbox) are Error, never Killed.
+        assert_eq!(classify(false, Some(-1073741502), ""), Verdict::Error);
+        assert!(is_windows_loader_crash(Some(-1073741502)));
+        assert!(is_abnormal_crash(Some(-1073741502), "", ""));
+        assert!(is_abnormal_crash(Some(-1073741819), "", ""));
+        assert!(!is_abnormal_crash(Some(1), "", ""));
         let counts = counts_of(&[unviable, timed, killed, Verdict::Survived]);
         assert_eq!(counts.killed, 1);
         assert_eq!(counts.unviable, 1);
@@ -1214,7 +1282,23 @@ mod tests {
         assert_eq!(fill_place("cargo test", Some("src/a.rs")), "cargo test");
         let (spaced, whole) = render_suite("echo {tests}", &names).unwrap();
         assert!(!whole);
-        assert_eq!(spaced, "echo 'Foo' 'Bar'");
+        assert_eq!(
+            spaced,
+            if uses_posix_shell() {
+                "echo 'Foo' 'Bar'"
+            } else {
+                "echo Foo Bar"
+            }
+        );
+        assert_eq!(
+            quote_test_arg("double_positive_handles_sign", true),
+            "'double_positive_handles_sign'"
+        );
+        assert_eq!(
+            quote_test_arg("double_positive_handles_sign", false),
+            "double_positive_handles_sign"
+        );
+        assert_eq!(quote_test_arg("with space", false), "\"with space\"");
         let (comma, _) = render_suite("mvn -B test -Dtest={tests,}", &names).unwrap();
         assert_eq!(comma, "mvn -B test -Dtest=Foo,Bar");
         let (_, whole) = render_suite("echo ok", &names).unwrap();

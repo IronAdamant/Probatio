@@ -337,17 +337,19 @@ mod tests {
     #[test]
     fn named_tests_go_where_the_runner_takes_them() {
         let names = vec!["a::b".to_string(), "c".to_string()];
+        let posix = crate::decide::uses_posix_shell();
+        let pair = if posix { "'a::b' 'c'" } else { "a::b c" };
         assert_eq!(
             suite_with_names("cargo test -p x", &names).unwrap(),
-            "cargo test -p x -- 'a::b' 'c'"
+            format!("cargo test -p x -- {pair}")
         );
         assert_eq!(
             suite_with_names("cargo test -- --test-threads 1", &names).unwrap(),
-            "cargo test -- --test-threads 1 'a::b' 'c'"
+            format!("cargo test -- --test-threads 1 {pair}")
         );
         assert_eq!(
             suite_with_names("python3 -m pytest -q", &names).unwrap(),
-            "python3 -m pytest -q 'a::b' 'c'"
+            format!("python3 -m pytest -q {pair}")
         );
         assert_eq!(
             suite_with_names("mvn -B test -Dtest={tests,}", &names).unwrap(),

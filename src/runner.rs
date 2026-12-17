@@ -2288,6 +2288,10 @@ fn check_tree_stats(
             "The suite passes in your package but fails in the mutant tree, with no mutant applied, so no mutant can be scored.{} The tree holds your tracked files and the untracked files git does not ignore. If a test needs an ignored file or folder, list it in .probatio.json as \"copy\": [\"path\"] (from the package), then make the same call. If the same call passes, the test is flaky.",
             if scored.killed_by.is_empty() { String::new() } else { format!(" Failing: {}.", scored.killed_by.join(", ")) }
         )),
+        Verdict::Error if scored.cause == "shell" => Err(format!(
+            "The suite runner crashed with no mutant applied, so no mutant can be scored. {}",
+            scored.output
+        )),
         _ => Ok(scored.baseline_stats),
     }
 }
@@ -3126,7 +3130,7 @@ fn apply_and_run(job: &ScoreJob, root: &Path, package: &Path, timeout: Duration)
             scored.baseline_stats = Some(stats);
         }
     }
-    if matches!(scored.kind, Verdict::Error | Verdict::Unviable) {
+    if matches!(scored.kind, Verdict::Error | Verdict::Unviable) && scored.output.is_empty() {
         scored.output = output_tail(&timed.stdout, &timed.stderr);
     }
     scored.direction = chosen.into();
@@ -4467,6 +4471,33 @@ fn score_timed(timed: &TimedRun, python: bool) -> Scored {
     let duration_ms = duration_ms(timed.duration);
     if timed.timed_out {
         return Scored::new(Verdict::Timeout, duration_ms, true);
+    }
+    if !timed.spawned {
+        let mut scored = Scored::new(Verdict::Error, duration_ms, false);
+        scored.cause = "shell".into();
+        scored.output = if timed.stderr.trim().is_empty() {
+            "Suite runner process failed to start.".into()
+        } else {
+            format!("Suite runner failed to start: {}", timed.stderr.trim())
+        };
+        return scored;
+    }
+    if decide::is_abnormal_crash(timed.status, &timed.stdout, &timed.stderr) {
+        let mut scored = Scored::new(Verdict::Error, duration_ms, false);
+        scored.cause = "shell".into();
+        let detail = output_tail(&timed.stdout, &timed.stderr);
+        scored.output = match timed.status {
+            Some(code) if detail.is_empty() => format!(
+                "Suite runner exited abnormally with code {code} (0x{:08X}); shell or runtime failed to initialize.",
+                code as u32
+            ),
+            Some(code) => format!(
+                "Suite runner exited abnormally with code {code} (0x{:08X}): {detail}",
+                code as u32
+            ),
+            None => format!("Suite runner terminated without an exit code. {detail}"),
+        };
+        return scored;
     }
     if python {
         if let Some(report) = report::parse(&timed.stdout) {

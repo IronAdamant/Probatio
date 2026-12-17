@@ -334,8 +334,24 @@ fn run_group_with_path(
     unset: &[&str],
 ) -> TimedRun {
     let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if program.eq_ignore_ascii_case("cmd")
+            && args.len() == 4
+            && args[0] == "/D"
+            && args[1] == "/S"
+            && args[2] == "/C"
+        {
+            command.args(["/D", "/S", "/C"]);
+            command.raw_arg(format!("\"{}\"", args[3]));
+        } else {
+            command.args(args);
+        }
+    }
+    #[cfg(not(windows))]
+    command.args(args);
     command
-        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -631,8 +647,10 @@ pub const SCRIPT_ENV: &str = "PROBATIO_SUITE_SCRIPT";
 const EVAL_SCRIPT: &str = "probatio_script=$PROBATIO_SUITE_SCRIPT; unset PROBATIO_SUITE_SCRIPT; eval \"$probatio_script\"";
 
 /// The POSIX shell, its arguments, and on Windows the script to pass in `SCRIPT_ENV`.
-/// Windows has no `sh` on the default `PATH`, so Git for Windows' shell is found from `git.exe`.
-/// With no Git shell at all, `cmd /C` runs the command as written.
+/// Windows has no `sh` on the default `PATH`, so Git for Windows' shell is found from `git.exe`
+/// and probed (`sh -c true`) once per process. When `sh` is absent or cannot initialize under a
+/// restricted/sandboxed token, simple commands run directly via argv and shell scripts fall back
+/// to `cmd /D /S /C` with POSIX single-quoted tokens converted to Windows-safe quoting.
 pub fn shell_argv(script: &str) -> (String, Vec<String>, Option<String>) {
     #[cfg(windows)]
     {
@@ -643,16 +661,204 @@ pub fn shell_argv(script: &str) -> (String, Vec<String>, Option<String>) {
                 Some(keep_windows_backslashes(script)),
             );
         }
-        (
-            "cmd".into(),
-            vec!["/D".into(), "/S".into(), "/C".into(), script.into()],
-            None,
-        )
+        windows_fallback_argv(script)
     }
     #[cfg(not(windows))]
     {
         ("sh".into(), vec!["-c".into(), script.into()], None)
     }
+}
+
+/// Windows fallback when POSIX `sh.exe` is unavailable or fails its launch probe: run simple
+/// `.exe` commands directly via argv (avoiding `cmd.exe` quoting and shell hop) and route
+/// everything else through `cmd /D /S /C` with POSIX single quotes normalized.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn windows_fallback_argv(script: &str) -> (String, Vec<String>, Option<String>) {
+    if let Some((program, args)) = parse_direct_argv(script) {
+        if is_direct_windows_exe(&program) {
+            return (program, args, None);
+        }
+    }
+    (
+        "cmd".into(),
+        vec![
+            "/D".into(),
+            "/S".into(),
+            "/C".into(),
+            windows_cmd_script(script),
+        ],
+        None,
+    )
+}
+
+/// Split a simple command with no shell operators into `(program, args)`, stripping POSIX
+/// single quotes `'...'` and double quotes `"..."`. Returns `None` if any shell operator or
+/// redirection appears outside quotes, or if quotes are unbalanced.
+pub fn parse_direct_argv(script: &str) -> Option<(String, Vec<String>)> {
+    let mut words: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut single = false;
+    let mut double = false;
+    let chars: Vec<char> = script.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if single {
+            if ch == '\'' {
+                single = false;
+            } else {
+                current.push(ch);
+            }
+            i += 1;
+            continue;
+        }
+        if double {
+            if ch == '"' {
+                double = false;
+            } else if ch == '\\' && chars.get(i + 1) == Some(&'"') {
+                current.push('"');
+                i += 2;
+                continue;
+            } else {
+                current.push(ch);
+            }
+            i += 1;
+            continue;
+        }
+        if ch.is_ascii_whitespace() {
+            if ch == '\n' || ch == '\r' {
+                return None;
+            }
+            if in_token {
+                words.push(std::mem::take(&mut current));
+                in_token = false;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(
+            ch,
+            '|' | '&' | ';' | '<' | '>' | '(' | ')' | '`' | '$' | '*' | '?' | '%' | '^' | '!'
+        ) {
+            return None;
+        }
+        if ch == '\'' {
+            single = true;
+            in_token = true;
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            double = true;
+            in_token = true;
+            i += 1;
+            continue;
+        }
+        current.push(ch);
+        in_token = true;
+        i += 1;
+    }
+    if single || double {
+        return None;
+    }
+    if in_token {
+        words.push(current);
+    }
+    let mut iter = words.into_iter();
+    let program = iter.next()?;
+    // Environment assignment prefix (`FOO=bar cmd`) needs a shell.
+    if program.contains('=') {
+        return None;
+    }
+    Some((program, iter.collect()))
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_direct_windows_exe(program: &str) -> bool {
+    let lower = program.to_ascii_lowercase();
+    const CMD_BUILTINS: &[&str] = &[
+        "assoc", "break", "call", "cd", "chdir", "cls", "color", "copy", "date", "del", "dir",
+        "echo", "endlocal", "erase", "exit", "for", "ftype", "goto", "if", "md", "mkdir", "mklink",
+        "move", "path", "pause", "popd", "prompt", "pushd", "rd", "rem", "ren", "rename", "rmdir",
+        "set", "setlocal", "shift", "start", "time", "title", "type", "ver", "verify", "vol",
+    ];
+    if CMD_BUILTINS.contains(&lower.as_str()) {
+        return false;
+    }
+    let path = Path::new(program);
+    if path.components().count() > 1 {
+        return path.is_file()
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+    }
+    if lower.ends_with(".bat") || lower.ends_with(".cmd") {
+        return false;
+    }
+    let exe_name = if lower.ends_with(".exe") {
+        program.to_string()
+    } else {
+        format!("{program}.exe")
+    };
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| dir.join(&exe_name).is_file())
+}
+
+/// Convert POSIX single-quoted spans `'...'` (outside double quotes) into Windows `cmd.exe`-safe
+/// tokens: plain unquoted when safe (`cargo test -- 'a::b'` -> `cargo test -- a::b`), or
+/// double-quoted `"..."` when containing whitespace or cmd metacharacters.
+pub fn windows_cmd_script(script: &str) -> String {
+    let chars: Vec<char> = script.chars().collect();
+    let mut out = String::with_capacity(script.len());
+    let mut double = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if double {
+            if ch == '"' {
+                double = false;
+            }
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            double = true;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '\'' {
+            let mut end = i + 1;
+            while end < chars.len() && chars[end] != '\'' {
+                end += 1;
+            }
+            if end < chars.len() {
+                let inner: String = chars[i + 1..end].iter().collect();
+                let needs_quotes = inner.is_empty()
+                    || inner.chars().any(|c| {
+                        c.is_whitespace()
+                            || matches!(c, '&' | '|' | '<' | '>' | '^' | '(' | ')' | '%' | '"')
+                    });
+                if needs_quotes {
+                    out.push('"');
+                    out.push_str(&inner.replace('"', "\"\""));
+                    out.push('"');
+                } else {
+                    out.push_str(&inner);
+                }
+                i = end + 1;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
 }
 
 /// A Windows path written without quotes in a suite command, such as `--target-dir C:\x\target`,
@@ -760,7 +966,9 @@ pub fn windows_sh() -> Option<PathBuf> {
     FOUND
         .get_or_init(|| {
             // Under Git Bash, `sh` is already on PATH with Git's tools beside it, and skips the wrapper.
-            if let Some(sh) = find_on_path("sh").filter(|path| !is_windows_system_dir(path)) {
+            if let Some(sh) = find_on_path("sh")
+                .filter(|path| !is_windows_system_dir(path) && probe_windows_sh(path))
+            {
                 return Some(sh);
             }
             let mut roots: Vec<PathBuf> = Vec::new();
@@ -781,7 +989,7 @@ pub fn windows_sh() -> Option<PathBuf> {
             for root in &roots {
                 for rel in ["bin/sh.exe", "usr/bin/sh.exe"] {
                     let candidate = root.join(rel);
-                    if candidate.is_file() {
+                    if candidate.is_file() && probe_windows_sh(&candidate) {
                         return Some(candidate);
                     }
                 }
@@ -789,6 +997,19 @@ pub fn windows_sh() -> Option<PathBuf> {
             None
         })
         .clone()
+}
+
+/// Probe `candidate` once before trusting it as the suite shell: under restricted Windows tokens
+/// (sandboxes), MSYS2 `sh.exe` exists on disk yet crashes with `0xC0000142` (`STATUS_DLL_INIT_FAILED`).
+#[cfg(windows)]
+fn probe_windows_sh(candidate: &Path) -> bool {
+    Command::new(candidate)
+        .args(["-c", "true"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 #[cfg(windows)]
@@ -1074,5 +1295,44 @@ mod tests {
         assert!(timed.spawned, "{}", timed.stderr);
         assert_eq!(timed.stdout, "--max-old-space-size=64|", "{}", timed.stderr);
         assert!(!timed.stdout.contains("child-lines"));
+    }
+
+    #[test]
+    fn windows_fallback_quotes_and_parses_direct_argv_without_posix_single_quotes() {
+        assert_eq!(
+            parse_direct_argv("cargo test -- 'double_positive_handles_sign'"),
+            Some((
+                "cargo".into(),
+                vec![
+                    "test".into(),
+                    "--".into(),
+                    "double_positive_handles_sign".into(),
+                ]
+            ))
+        );
+        assert_eq!(
+            parse_direct_argv(r#"cargo test --target-dir "D:\Coding Projects\t" -- 'a::b'"#),
+            Some((
+                "cargo".into(),
+                vec![
+                    "test".into(),
+                    "--target-dir".into(),
+                    r"D:\Coding Projects\t".into(),
+                    "--".into(),
+                    "a::b".into(),
+                ]
+            ))
+        );
+        assert!(parse_direct_argv("cargo test && echo ok").is_none());
+        assert!(parse_direct_argv("FOO=1 cargo test").is_none());
+        assert_eq!(
+            windows_cmd_script("cargo test -- 'double_positive_handles_sign' 'a::b'"),
+            "cargo test -- double_positive_handles_sign a::b"
+        );
+        assert_eq!(
+            windows_cmd_script("pytest 'pkg/my file.py' 'test_a'"),
+            "pytest \"pkg/my file.py\" test_a"
+        );
+        assert_eq!(windows_cmd_script("cmd /C exit 0"), "cmd /C exit 0");
     }
 }
