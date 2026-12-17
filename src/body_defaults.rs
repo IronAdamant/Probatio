@@ -27,7 +27,7 @@ fn detect_lang(file: &str) -> Option<Lang> {
     match ext {
         "rs" => Some(Lang::Rust),
         "py" => Some(Lang::Python),
-        "ts" | "tsx" | "js" | "mjs" | "cjs" | "jsx" => Some(Lang::TsJs),
+        "ts" | "tsx" | "mts" | "cts" | "js" | "mjs" | "cjs" | "jsx" => Some(Lang::TsJs),
         "go" => Some(Lang::Go),
         "java" => Some(Lang::Java),
         "cs" => Some(Lang::CSharp),
@@ -490,8 +490,11 @@ fn ts_js_body_defaults(file: &str, text: &str, changed: &[u32]) -> Vec<Mutant> {
     let code = backtick_clike_mask(text);
     let bytes = text.as_bytes();
     let is_code = |at: usize| code.get(at).copied().unwrap_or(false);
-    let is_ts =
-        file.to_ascii_lowercase().ends_with(".ts") || file.to_ascii_lowercase().ends_with(".tsx");
+    let lower = file.to_ascii_lowercase();
+    let is_ts = lower.ends_with(".ts")
+        || lower.ends_with(".tsx")
+        || lower.ends_with(".mts")
+        || lower.ends_with(".cts");
     let mut found = Vec::new();
 
     // 1. Named `function` declarations.
@@ -546,6 +549,9 @@ fn ts_js_body_defaults(file: &str, text: &str, changed: &[u32]) -> Vec<Mutant> {
         let Some(close_brace) = match_delim(bytes, &code, brace, b'{', b'}') else {
             continue;
         };
+        if text[close_brace + 1..].trim_start().starts_with("=>") {
+            continue;
+        }
         let before = text[..arrow].trim_end();
         let line_start = before.rfind('\n').map(|p| p + 1).unwrap_or(0);
         let head = before[line_start..].trim();
@@ -721,27 +727,94 @@ fn find_ts_signature_body<'a>(
     let close = match_delim(bytes, code, open, b'(', b')')?;
     let mut depth = 0i32;
     let mut brace = None;
-    for (pos, byte) in bytes.iter().enumerate().skip(close + 1) {
+    let mut pos = close + 1;
+    while pos < bytes.len() {
         if !code[pos] {
+            pos += 1;
             continue;
         }
-        match byte {
+        match bytes[pos] {
             b'(' | b'[' | b'<' => depth += 1,
-            b')' | b']' => depth -= 1,
-            b'>' if pos > 0 && bytes[pos - 1] != b'=' => depth -= 1,
-            b'{' if depth <= 0 => {
+            b')' | b']' => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+            }
+            b'>' if pos > 0 && bytes[pos - 1] != b'=' => {
+                if depth > 0 {
+                    depth -= 1;
+                }
+            }
+            b'{' if depth == 0 => {
+                if ts_brace_is_type_literal(text, bytes, code, close + 1, pos) {
+                    let obj_close = match_delim(bytes, code, pos, b'{', b'}')?;
+                    pos = obj_close + 1;
+                    continue;
+                }
                 brace = Some(pos);
                 break;
             }
-            b';' if depth <= 0 => return None,
+            b';' if depth == 0 => return None,
             _ => {}
         }
+        pos += 1;
     }
     let brace = brace?;
     let close_brace = match_delim(bytes, code, brace, b'{', b'}')?;
     let sig = text[close + 1..brace].trim();
     let ret = sig.strip_prefix(':').map(str::trim).unwrap_or("");
     Some((brace, close_brace + 1, ret))
+}
+
+/// True when `{` at `brace_pos` inside a TypeScript signature starts an object type literal
+/// (e.g. `: { name: string }`, `| { ok: boolean }`, `& { id: number }`, `=> { x: number }`)
+/// rather than the function body.
+fn ts_brace_is_type_literal(
+    text: &str,
+    bytes: &[u8],
+    code: &[bool],
+    sig_start: usize,
+    brace_pos: usize,
+) -> bool {
+    let mut back = brace_pos;
+    while back > sig_start {
+        back -= 1;
+        if !code[back] || bytes[back].is_ascii_whitespace() {
+            continue;
+        }
+        if matches!(bytes[back], b':' | b'|' | b'&') {
+            return true;
+        }
+        if bytes[back] == b'>' && back > sig_start && bytes[back - 1] == b'=' && code[back - 1] {
+            return true;
+        }
+        if bytes[back].is_ascii_alphanumeric() || bytes[back] == b'_' {
+            let mut word_start = back;
+            while word_start > sig_start
+                && code[word_start - 1]
+                && (bytes[word_start - 1].is_ascii_alphanumeric() || bytes[word_start - 1] == b'_')
+            {
+                word_start -= 1;
+            }
+            let word = &text[word_start..=back];
+            return matches!(
+                word,
+                "extends"
+                    | "is"
+                    | "asserts"
+                    | "readonly"
+                    | "keyof"
+                    | "typeof"
+                    | "infer"
+                    | "unique"
+                    | "new"
+                    | "abstract"
+            );
+        }
+        return false;
+    }
+    false
 }
 
 fn extract_arrow_return_type(rhs: &str) -> &str {
@@ -1033,13 +1106,23 @@ fn java_cs_body_defaults(file: &str, text: &str, changed: &[u32], csharp: bool) 
             }
             match byte {
                 b'(' | b'[' | b'<' => depth += 1,
-                b')' | b']' => depth -= 1,
-                b'>' if pos > 0 && bytes[pos - 1] != b'=' => depth -= 1,
-                b'{' if depth <= 0 => {
+                b')' | b']' => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                b'>' if pos > 0 && bytes[pos - 1] != b'=' => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                b'{' if depth == 0 => {
                     brace = Some(pos);
                     break;
                 }
-                b';' | b'=' if depth <= 0 => break,
+                b';' | b'=' if depth == 0 => break,
                 _ => {}
             }
         }
@@ -1047,6 +1130,10 @@ fn java_cs_body_defaults(file: &str, text: &str, changed: &[u32], csharp: bool) 
             i = close + 1;
             continue;
         };
+        if !java_cs_signature_tail_ok(&text[close + 1..brace], &code[close + 1..brace], csharp) {
+            i = close + 1;
+            continue;
+        }
         let Some(close_brace) = match_delim(bytes, &code, brace, b'{', b'}') else {
             i = brace + 1;
             continue;
@@ -1063,9 +1150,41 @@ fn java_cs_body_defaults(file: &str, text: &str, changed: &[u32], csharp: bool) 
             };
             push_body_mutant(&mut found, file, text, brace, end, replacement);
         }
-        i = brace + 1;
+        i = end;
     }
     found
+}
+
+/// Only whitespace/comments or `throws ...` (Java) / `where ...` (C#) may sit between a method's
+/// parameter list `)` and its body `{`. Anything else (such as `)` from `if (a > limit()) {`)
+/// means this is an expression, not a method declaration.
+fn java_cs_signature_tail_ok(tail: &str, tail_code: &[bool], csharp: bool) -> bool {
+    let mut visible = String::with_capacity(tail.len());
+    for (idx, byte) in tail.bytes().enumerate() {
+        if tail_code.get(idx).copied().unwrap_or(false) {
+            visible.push(byte as char);
+        } else if byte == b'\n' {
+            visible.push(' ');
+        }
+    }
+    let trimmed = visible.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let kw = if csharp { "where" } else { "throws" };
+    let Some(rest) = trimmed.strip_prefix(kw) else {
+        return false;
+    };
+    if !rest.starts_with(char::is_whitespace) {
+        return false;
+    }
+    if csharp {
+        !rest.contains([';', '='])
+    } else {
+        rest.chars().all(|ch| {
+            ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '$' | ',' | '<' | '>' | ' ' | '\t' | '\r' | '\n')
+        })
+    }
 }
 
 fn method_name_before_paren<'a>(
@@ -1219,13 +1338,149 @@ fn extract_java_cs_return_type(
         return None; // Constructor (only modifiers before name)
     }
     let ret = type_parts.join(" ");
-    if matches!(
-        ret.as_str(),
-        "return" | "throw" | "else" | "case" | "class" | "interface" | "enum" | "record" | "struct"
-    ) {
+    if !is_valid_java_cs_return_type(&ret, csharp) {
         return None;
     }
     Some((ret, is_async))
+}
+
+/// Reject control statements and expressions such as `if (a >` that can appear before a call
+/// inside a method body. A Java/C# return type is one balanced type expression with no statement
+/// keywords or binary operators.
+fn is_valid_java_cs_return_type(ret: &str, csharp: bool) -> bool {
+    let trimmed = ret.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let is_tuple = csharp && trimmed.starts_with('(') && trimmed.ends_with(')');
+    let mut angle = 0i32;
+    let mut bracket = 0i32;
+    let mut paren = 0i32;
+    let mut top_words = 0usize;
+    let mut in_word = false;
+    let mut word_start = 0usize;
+    let bytes = trimmed.as_bytes();
+    for (idx, ch) in trimmed.char_indices() {
+        let allowed = ch.is_ascii_alphanumeric()
+            || matches!(ch, '_' | '.' | '$' | '<' | '>' | '[' | ']' | ',' | '?' | ' ')
+            || (csharp && matches!(ch, ':' | '(' | ')'));
+        if !allowed {
+            return false;
+        }
+        if matches!(ch, '(' | ')') && !is_tuple {
+            return false;
+        }
+        let is_ident = ch.is_ascii_alphanumeric() || ch == '_' || ch == '$';
+        let at_top = angle == 0 && bracket == 0 && paren == 0;
+        if is_ident {
+            if !in_word {
+                in_word = true;
+                word_start = idx;
+                if at_top {
+                    let prev_sig = trimmed[..idx].trim_end().as_bytes().last().copied();
+                    if !matches!(prev_sig, Some(b'.' | b':')) {
+                        top_words += 1;
+                    }
+                }
+            }
+        } else if in_word {
+            let word = &trimmed[word_start..idx];
+            if at_top && is_forbidden_return_word(word) {
+                return false;
+            }
+            in_word = false;
+        }
+        match ch {
+            '<' => angle += 1,
+            '>' => {
+                angle -= 1;
+                if angle < 0 {
+                    return false;
+                }
+            }
+            '[' => bracket += 1,
+            ']' => {
+                bracket -= 1;
+                if bracket < 0 {
+                    return false;
+                }
+            }
+            '(' => paren += 1,
+            ')' => {
+                paren -= 1;
+                if paren < 0 {
+                    return false;
+                }
+            }
+            ':' => {
+                let double = (idx > 0 && bytes[idx - 1] == b':')
+                    || bytes.get(idx + 1) == Some(&b':');
+                if !double {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    if in_word && angle == 0 && bracket == 0 && paren == 0 {
+        let word = &trimmed[word_start..];
+        if is_forbidden_return_word(word) {
+            return false;
+        }
+    }
+    if angle != 0 || bracket != 0 || paren != 0 {
+        return false;
+    }
+    if !is_tuple && top_words != 1 {
+        return false;
+    }
+    true
+}
+
+fn is_forbidden_return_word(word: &str) -> bool {
+    matches!(
+        word,
+        "if" | "else"
+            | "for"
+            | "foreach"
+            | "while"
+            | "do"
+            | "switch"
+            | "case"
+            | "catch"
+            | "try"
+            | "finally"
+            | "return"
+            | "throw"
+            | "new"
+            | "yield"
+            | "await"
+            | "lock"
+            | "using"
+            | "fixed"
+            | "checked"
+            | "unchecked"
+            | "synchronized"
+            | "assert"
+            | "class"
+            | "interface"
+            | "enum"
+            | "record"
+            | "struct"
+            | "namespace"
+            | "package"
+            | "import"
+            | "extends"
+            | "implements"
+            | "throws"
+            | "where"
+            | "instanceof"
+            | "is"
+            | "as"
+            | "typeof"
+            | "sizeof"
+            | "nameof"
+    )
 }
 
 fn java_default_body(ret: &str) -> &'static str {
@@ -1477,6 +1732,100 @@ public class Auth {
                 "{ return default!; }",
                 "{}",
             ]
+        );
+    }
+
+    /// Finding 4 (2026-12-16): TypeScript object return-type literal `{ name: string; age: number }`
+    /// must be skipped so the function body is mutated instead of the type annotation.
+    #[test]
+    fn ts_object_return_type_literal_mutates_body_not_return_type() {
+        let ts = "\
+export function getUser(id: string): { name: string; age: number } {
+  return { name: id, age: 42 };
+}
+export function maybeUser(id: string): { name: string } | null {
+  return { name: id };
+}
+export function makeGetter(): () => { ok: boolean } {
+  return () => ({ ok: true });
+}
+export function declOnly(id: string): { name: string };
+class Repo {
+  load(id: string): { id: string } & { active: boolean } {
+    return { id, active: true };
+  }
+}
+export const arrowUser = (id: string): () => { name: string } => {
+  return () => ({ name: id });
+};
+";
+        let changed: Vec<u32> = (1..=18).collect();
+        let found = body_defaults("src/user.ts", ts, &changed);
+        assert_eq!(found.len(), 5, "{found:?}");
+        for m in &found {
+            assert!(
+                m.original.contains("return "),
+                "mutated non-body span: {}",
+                m.original
+            );
+            assert!(
+                !m.original.contains("name: string"),
+                "mutated return type instead of body: {}",
+                m.original
+            );
+        }
+        assert_eq!(found[0].replacement, "{ return undefined as never; }");
+        assert_eq!(found[1].replacement, "{ return null; }");
+    }
+
+    /// Finding 5 (2026-12-16): Java and C# `if (a > limit()) { ... }` inside a method or snippet
+    /// must never be mistaken for a method declaration.
+    #[test]
+    fn java_and_csharp_control_flow_calls_are_not_mistaken_for_methods() {
+        let java = "\
+class Billing {
+  public int charge(int a) throws IllegalStateException {
+    if (a > limit()) {
+      return a - 1;
+    }
+    while (ready()) {
+      a++;
+    }
+    return a;
+  }
+}
+";
+        // Only line 4 inside `if (a > limit()) {` changed: only `charge` is a method, never `if`/`limit`.
+        let jfound = body_defaults("src/Billing.java", java, &[4]);
+        assert_eq!(jfound.len(), 1, "{jfound:?}");
+        assert!(
+            jfound[0].original.contains("if (a > limit())"),
+            "expected whole charge() body, got {}",
+            jfound[0].original
+        );
+        assert_eq!(jfound[0].replacement, "{ return 0; }");
+
+        // Even a bare snippet with no enclosing method must produce 0 mutants.
+        let bare = "if (a > limit()) {\n  doWork();\n}\n";
+        assert!(body_defaults("src/Snippet.java", bare, &[1, 2]).is_empty());
+        assert!(body_defaults("src/Snippet.cs", bare, &[1, 2]).is_empty());
+
+        let cs = "\
+public class Billing {
+  public T Charge<T>(int a) where T : struct {
+    if (a > Limit()) {
+      return default;
+    }
+    return default;
+  }
+}
+";
+        let csfound = body_defaults("src/Billing.cs", cs, &[4]);
+        assert_eq!(csfound.len(), 1, "{csfound:?}");
+        assert!(
+            csfound[0].original.contains("if (a > Limit())"),
+            "expected whole Charge() body, got {}",
+            csfound[0].original
         );
     }
 }
