@@ -552,17 +552,9 @@ fn ts_js_body_defaults(file: &str, text: &str, changed: &[u32]) -> Vec<Mutant> {
         if ts_after_arrow_type_literal(text, bytes, &code, close_brace + 1) {
             continue;
         }
-        let before = text[..arrow].trim_end();
-        let line_start = before.rfind('\n').map(|p| p + 1).unwrap_or(0);
-        let head = before[line_start..].trim();
-        let is_named = head.starts_with("export const ")
-            || head.starts_with("export let ")
-            || head.starts_with("const ")
-            || head.starts_with("let ")
-            || head.starts_with("var ");
-        if !is_named || !head.contains('=') {
+        let Some(head) = find_named_arrow_head(text, bytes, &code, arrow) else {
             continue;
-        }
+        };
         let rhs = head.split_once('=').map(|(_, r)| r.trim()).unwrap_or("");
         let is_async = rhs.starts_with("async ");
         let ret = extract_arrow_return_type(rhs);
@@ -817,10 +809,82 @@ fn ts_brace_is_type_literal(
     false
 }
 
+/// Locate the declaration header (`[export] (const|let|var) name = ...`) before `=>`,
+/// walking backward across balanced `{}` / `()` / `[]` so multiline parameter lists and multiline
+/// object return types (`: {\n a: number;\n} => { ... }`) stay intact while semicolon-less
+/// preceding statements stop at their closing `}` or top-level newline.
+fn find_named_arrow_head<'a>(
+    text: &'a str,
+    bytes: &[u8],
+    code: &[bool],
+    arrow: usize,
+) -> Option<&'a str> {
+    let mut depth = 0i32;
+    let mut stmt_start = 0usize;
+    let mut i = arrow;
+    while i > 0 {
+        i -= 1;
+        if !code[i] {
+            continue;
+        }
+        match bytes[i] {
+            b'}' | b')' | b']' => depth += 1,
+            b'{' | b'(' | b'[' => {
+                if depth == 0 {
+                    stmt_start = i + 1;
+                    break;
+                }
+                depth -= 1;
+            }
+            b';' if depth == 0 => {
+                stmt_start = i + 1;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let slice = text[stmt_start..arrow].trim();
+    if is_named_arrow_decl(slice) && slice.contains('=') {
+        return Some(slice);
+    }
+    // Semicolon-less (ASI) preceding statement on an earlier line: try from each top-level line.
+    let mut rel_depth = 0i32;
+    let mut candidate_start = None;
+    for (idx, byte) in bytes[stmt_start..arrow].iter().enumerate() {
+        let abs = stmt_start + idx;
+        if !code[abs] {
+            continue;
+        }
+        match byte {
+            b'{' | b'(' | b'[' => rel_depth += 1,
+            b'}' | b')' | b']' => rel_depth = (rel_depth - 1).max(0),
+            b'\n' if rel_depth == 0 => {
+                let tail = text[abs + 1..arrow].trim_start();
+                if is_named_arrow_decl(tail) && tail.contains('=') {
+                    candidate_start = Some(abs + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    candidate_start.map(|pos| text[pos..arrow].trim())
+}
+
+fn is_named_arrow_decl(head: &str) -> bool {
+    head.starts_with("export const ")
+        || head.starts_with("export let ")
+        || head.starts_with("const ")
+        || head.starts_with("let ")
+        || head.starts_with("var ")
+}
+
 /// True when `close_brace + 1` after `=> { ... }` continues as a TypeScript return-type suffix
 /// leading into the outer arrow's `=>` (e.g. `(): () => { ok: boolean } | null => { ... }`,
-/// `(): () => { a: number }[] => { ... }`, `(): () => { a: number } & Extra => { ... }`).
+/// `(): (() => { ok: boolean }) | null =>`, `(): Promise<() => { ok: boolean }> =>`,
+/// `(): [() => { ok: boolean }] =>`). Rejects bare identifiers directly after `}` so ASI
+/// statements like `const a = () => { return 1; }\nx => { ... }` are never misread as types.
 fn ts_after_arrow_type_literal(text: &str, bytes: &[u8], code: &[bool], mut pos: usize) -> bool {
+    let mut need_sep = true;
     while pos < bytes.len() {
         while pos < bytes.len() && (!code[pos] || bytes[pos].is_ascii_whitespace()) {
             pos += 1;
@@ -835,35 +899,47 @@ fn ts_after_arrow_type_literal(text: &str, bytes: &[u8], code: &[bool], mut pos:
             return true;
         }
         match bytes[pos] {
-            b'|' | b'&' | b'?' | b':' => pos += 1,
+            b'|' | b'&' | b'?' | b':' | b',' => {
+                need_sep = false;
+                pos += 1;
+            }
+            b')' | b']' | b'>' => {
+                need_sep = true;
+                pos += 1;
+            }
             b'[' => {
                 let Some(close) = match_delim(bytes, code, pos, b'[', b']') else {
                     return false;
                 };
+                need_sep = true;
                 pos = close + 1;
             }
-            b'(' => {
+            b'(' if !need_sep => {
                 let Some(close) = match_delim(bytes, code, pos, b'(', b')') else {
                     return false;
                 };
+                need_sep = true;
                 pos = close + 1;
             }
-            b'{' => {
+            b'{' if !need_sep => {
                 let Some(close) = match_delim(bytes, code, pos, b'{', b'}') else {
                     return false;
                 };
+                need_sep = true;
                 pos = close + 1;
             }
             b'<' => {
                 let Some(close) = match_delim(bytes, code, pos, b'<', b'>') else {
                     return false;
                 };
+                need_sep = true;
                 pos = close + 1;
             }
-            byte if byte.is_ascii_alphanumeric()
-                || byte == b'_'
-                || byte == b'$'
-                || byte == b'.' =>
+            byte if !need_sep
+                && (byte.is_ascii_alphanumeric()
+                    || byte == b'_'
+                    || byte == b'$'
+                    || byte == b'.') =>
             {
                 let start = pos;
                 while pos < bytes.len()
@@ -879,6 +955,7 @@ fn ts_after_arrow_type_literal(text: &str, bytes: &[u8], code: &[bool], mut pos:
                 ) {
                     return false;
                 }
+                need_sep = true;
             }
             _ => return false,
         }
@@ -899,7 +976,7 @@ fn extract_arrow_return_type(rhs: &str) -> &str {
     while i < bytes.len() {
         match bytes[i] {
             b'<' => angle += 1,
-            b'>' if angle > 0 => angle -= 1,
+            b'>' if angle > 0 && (i == 0 || bytes[i - 1] != b'=') => angle -= 1,
             b'(' if angle == 0 => {
                 open = Some(i);
                 break;
@@ -1879,10 +1956,30 @@ export function getConditional<T>(x: T): T extends string ? { a: number } : { b:
 export const arrowFnUnion = (): () => { ok: boolean } | null => {
   return () => ({ ok: true });
 };
+export const parenFnArrow = (): (() => { ok: boolean }) | null => {
+  return () => ({ ok: true });
+};
+export const promiseFnArrow = (): Promise<() => { ok: boolean }> => {
+  return Promise.resolve(() => ({ ok: true }));
+};
+export const tupleFnArrow = (): [() => { ok: boolean }] => {
+  return [() => ({ ok: true })];
+};
+export const constrainedGeneric = <T extends (f: () => void) => (y: number) => void>(x: T): { v: T } => {
+  return { v: x };
+};
+export const multiArrow = (x: number): {
+  a: number;
+  b: string;
+} => {
+  return { a: x, b: String(x) };
+};
+export const noSemi = () => { return 1; }
+const nextArrow = (x: number) => { return x + 1; }
 ";
-        let changed: Vec<u32> = (1..=25).collect();
+        let changed: Vec<u32> = (1..=45).collect();
         let found = body_defaults("src/user.ts", ts, &changed);
-        assert_eq!(found.len(), 7, "{found:?}");
+        assert_eq!(found.len(), 14, "{found:?}");
         for m in &found {
             assert!(
                 m.original.contains("return "),
@@ -1892,14 +1989,28 @@ export const arrowFnUnion = (): () => { ok: boolean } | null => {
             assert!(
                 !m.original.contains("name: string")
                     && !m.original.contains("a: number")
-                    && !m.original.contains("ok: boolean"),
+                    && !m.original.contains("ok: boolean")
+                    && !m.original.contains("v: T"),
                 "mutated return type instead of body: {}",
                 m.original
             );
         }
         assert_eq!(found[0].replacement, "{ return undefined as never; }");
         assert_eq!(found[1].replacement, "{ return null; }");
-        assert_eq!(found[5].replacement, "{ return null; }");
+        // constrainedGeneric must use typed default, not untyped `{}`.
+        let cg = found
+            .iter()
+            .find(|m| m.original.contains("{ v: x }"))
+            .unwrap();
+        assert_eq!(cg.replacement, "{ return undefined as never; }");
+        // multiArrow must be detected and use typed default.
+        let ma = found
+            .iter()
+            .find(|m| m.original.contains("String(x)"))
+            .unwrap();
+        assert_eq!(ma.replacement, "{ return undefined as never; }");
+        // noSemi must still be mutated despite semicolon-less arrow on the next line.
+        assert!(found.iter().any(|m| m.original.contains("return 1;")));
     }
 
     /// Finding 5 (2026-12-16): Java and C# `if (a > limit()) { ... }` inside a method or snippet

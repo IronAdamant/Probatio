@@ -194,7 +194,6 @@ pub(crate) fn is_cpp_rvalue_ref(text: &str, code: &[bool], index: usize) -> bool
     if after_start >= bytes.len() {
         return true;
     }
-    let lhs_ident = last_ident(before).map(|(word, _)| word);
     let next_byte = bytes[after_start];
     if matches!(next_byte, b')' | b',' | b'>' | b';' | b'=' | b'{')
         || (next_byte == b'-' && bytes.get(after_start + 1) == Some(&b'>'))
@@ -236,7 +235,10 @@ pub(crate) fn is_cpp_rvalue_ref(text: &str, code: &[bool], index: usize) -> bool
                     let after_close = skip_ws_code(bytes, code, close + 1);
                     if after_close < bytes.len() {
                         let ch = bytes[after_close];
-                        if matches!(ch, b'{' | b':')
+                        let is_ctor = is_inside_class_ctor(text, bytes, code, callee_start, callee)
+                            || is_qualified_ctor(&text[..callee_start], callee);
+                        if ch == b'{'
+                            || (ch == b':' && is_ctor)
                             || (ch == b'-' && bytes.get(after_close + 1) == Some(&b'>'))
                         {
                             return true;
@@ -264,9 +266,7 @@ pub(crate) fn is_cpp_rvalue_ref(text: &str, code: &[bool], index: usize) -> bool
                             }
                         }
                         if ch == b';'
-                            && (has_decl_before_name(&text[..callee_start])
-                                || lhs_ident == Some(callee)
-                                || is_inside_class_ctor(text, bytes, code, callee_start, callee))
+                            && (has_decl_before_name(&text[..callee_start], callee) || is_ctor)
                         {
                             return true;
                         }
@@ -345,17 +345,36 @@ fn is_cpp_expr_paren(word: &str) -> bool {
     )
 }
 
-fn has_decl_before_name(prefix: &str) -> bool {
-    let trimmed = prefix.trim_end();
+fn has_decl_before_name(prefix: &str, callee: &str) -> bool {
+    let mut trimmed = prefix.trim_end();
+    // Strip `ns::Class::` qualifiers so `ns::verify(a && b);` checks what precedes `ns::`
+    // (a return type like `void ns::take(T&& x);`), while `Box::Box(...)` is handled as a ctor.
+    if is_qualified_ctor(trimmed, callee) {
+        return true;
+    }
+    while let Some(stripped) = trimmed.strip_suffix("::") {
+        let before_colons = stripped.trim_end();
+        match last_ident(before_colons) {
+            Some((_, start)) => trimmed = before_colons[..start].trim_end(),
+            None => {
+                trimmed = before_colons;
+                break;
+            }
+        }
+    }
     if trimmed.is_empty() {
         return false;
     }
+    if trimmed.ends_with("->") || trimmed.ends_with(">>") || trimmed.ends_with('.') {
+        return false;
+    }
     let last = trimmed.as_bytes()[trimmed.len() - 1];
-    if matches!(last, b'*' | b'&' | b'>' | b'~') {
+    if matches!(last, b'*' | b'&' | b'~') {
         return true;
     }
-    if trimmed.ends_with("::") {
-        return true;
+    if last == b'>' {
+        // Template return type like `std::vector<int> foo(T&& x);` (not `ptr->foo`).
+        return trimmed.contains('<');
     }
     let Some((word, _)) = last_ident(trimmed) else {
         return false;
@@ -375,6 +394,14 @@ fn has_decl_before_name(prefix: &str) -> bool {
             | "try"
             | "goto"
     )
+}
+
+/// True when `prefix` ends with `<callee>::` (out-of-line constructor `Box::Box(...)`).
+fn is_qualified_ctor(prefix: &str, callee: &str) -> bool {
+    let Some(before_colons) = prefix.trim_end().strip_suffix("::") else {
+        return false;
+    };
+    last_ident(before_colons).is_some_and(|(owner, _)| owner == callee)
 }
 
 /// True when `callee` at `callee_start` is a constructor declaration inside `class <callee>` or
@@ -954,36 +981,38 @@ struct Box {
     void run() const && noexcept {}
 };
 auto fn = [](Box&& b) { return &b; };
-bool check(bool a, bool b) {
+bool check(bool a, bool b, bool cond, Box* ptr) {
     if (a && b) {
         return true;
     } else sink_bool(a && b);
-    return a && b;
+    ptr->verify(a && b);
+    ns::verify(a && b);
+    ok(ok && b);
+    bool t = cond ? foo(a && b) : bar(a && b);
+    return t && a && b;
 }
 ";
         let cpp_mutants = mcdc_mutants("src/box.cpp", cpp);
-        let cpp_lines: Vec<(u32, &str)> = cpp_mutants
-            .iter()
-            .map(|m| (m.line, m.original.as_str()))
-            .collect();
-        // Only lines 25 (`if (a && b)`), 27 (`else sink_bool(a && b);`), and 28 (`return a && b;`) should yield MC/DC clauses.
-        assert_eq!(
-            cpp_lines,
-            vec![
-                (25, "a"),
-                (25, "a"),
-                (25, "b"),
-                (25, "b"),
-                (27, "a"),
-                (27, "a"),
-                (27, "b"),
-                (27, "b"),
-                (28, "a"),
-                (28, "a"),
-                (28, "b"),
-                (28, "b"),
-            ],
+        let cpp_lines: Vec<u32> = cpp_mutants.iter().map(|m| m.line).collect();
+        // Lines 25, 27, 28 (`ptr->verify`), 29 (`ns::verify`), 30 (`ok(ok && b)`),
+        // 31 (`cond ? foo(a && b) : bar(a && b)` — both sides!), and 32 (`return t && a && b;`).
+        for expected in [25u32, 27, 28, 29, 30, 31, 32] {
+            assert!(
+                cpp_lines.contains(&expected),
+                "missing MC/DC mutant on line {expected}: {cpp_lines:?}"
+            );
+        }
+        assert!(
+            cpp_lines
+                .iter()
+                .all(|line| matches!(*line, 25 | 27 | 28 | 29 | 30 | 31 | 32)),
             "unexpected C++ rvalue-ref mutants: {cpp_lines:?}"
+        );
+        // Line 31 has two `&&` calls (`foo(a && b)` and `bar(a && b)`): 4 clauses * 2 ops = 8 mutants.
+        assert_eq!(
+            cpp_lines.iter().filter(|l| **l == 31).count(),
+            8,
+            "ternary dropped one branch on line 31: {cpp_mutants:?}"
         );
         let cpp_core = crate::operators::scan("src/box.cpp", cpp, false);
         let core_and_lines: Vec<u32> = cpp_core
@@ -993,7 +1022,7 @@ bool check(bool a, bool b) {
             .collect();
         assert_eq!(
             core_and_lines,
-            vec![25, 27, 28],
+            vec![25, 27, 28, 29, 30, 31, 31, 32, 32],
             "core && operator mismatched C++ boolean vs rvalue ref: {cpp_core:?}"
         );
     }

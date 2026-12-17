@@ -349,6 +349,52 @@ fn baseline_with_ignored_tests_is_mutated_by_default_and_refused_under_strict_sk
     );
     assert_ne!(code_fs, 0, "{env_fs:?}");
     assert_eq!(env_fs.get("ok").and_then(Value::as_bool), Some(false));
+
+    // Per-fault 0-test filter when another fault in the same call runs a real test:
+    // fault-1 runs `fast_one` (killed), fault-2 runs `nonexistent_xyz_999` (0 tests executed) ->
+    // fault-2 MUST be `error` (not `survived`!).
+    let mixed_suite = "case \"{tests}\" in *fast_one*) grep -q 'n >= 1' src/a.rs && { echo 'running 1 test'; echo 'test fast_one ... ok'; echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'; } || { echo 'test fast_one ... FAILED'; echo 'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out'; exit 1; } ;; *) echo 'running 0 tests'; echo 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out' ;; esac";
+    let mixed_faults = r#"[{"file":"src/a.rs","line":2,"replacement":"    n > 999","tests":["fast_one"]},{"file":"src/a.rs","line":2,"replacement":"    n > 888","tests":["nonexistent_xyz_999"]}]"#;
+    let out_mixed = dir.join(".probatio/faults-mixed-zero");
+    let (code_mx, env_mx) = run_probatio(
+        &[
+            "mutate",
+            "patch",
+            "--package",
+            dir.to_str().unwrap(),
+            "--out",
+            out_mixed.to_str().unwrap(),
+            "--faults",
+            mixed_faults,
+            "--suite-command",
+            mixed_suite,
+            "--no-confirm",
+        ],
+        &dir,
+    );
+    assert_eq!(code_mx, 0, "{env_mx:?}");
+    assert_eq!(env_mx.get("survived").and_then(Value::as_int), Some(0));
+    assert_eq!(env_mx.get("killed").and_then(Value::as_int), Some(1));
+    assert_eq!(env_mx.get("notScored").and_then(Value::as_int), Some(1));
+    let Some(Value::Array(mx_rows)) = env_mx.get("faults") else {
+        panic!("missing faults array: {env_mx:?}");
+    };
+    let bad = mx_rows
+        .iter()
+        .find(|row| row.get("id").and_then(Value::as_str) == Some("fault-2"))
+        .expect("fault-2 row");
+    assert_eq!(
+        bad.get("outcome").and_then(Value::as_str),
+        Some("error"),
+        "0-test per-fault filter must not score as survived: {bad:?}"
+    );
+    assert!(
+        bad.get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .contains("ran 0 tests"),
+        "{bad:?}"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 

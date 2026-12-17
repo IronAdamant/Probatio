@@ -2589,11 +2589,19 @@ pub(crate) fn score_patch(call: &PatchCall) -> Result<PatchScore, String> {
     }
     let scored = score_in_slot(&job, slot, &place)?;
     let mut verdict = scored.kind;
+    let mut output = scored.output;
+    if verdict == Verdict::Survived
+        && scored
+            .baseline_stats
+            .as_ref()
+            .is_some_and(|stats| stats.ran_no_tests)
+    {
+        verdict = Verdict::Error;
+        output = "The suite ran 0 tests with the diff applied.".into();
+    }
     if verdict == Verdict::Error
         && scored.cause == "build"
-        && files
-            .iter()
-            .any(|file| names_the_file_text(&scored.output, file))
+        && files.iter().any(|file| names_the_file_text(&output, file))
     {
         verdict = Verdict::Unviable;
     }
@@ -2602,7 +2610,7 @@ pub(crate) fn score_patch(call: &PatchCall) -> Result<PatchScore, String> {
         verdict,
         killed_by: scored.killed_by,
         duration_ms: scored.duration_ms,
-        output: scored.output,
+        output,
         files,
         tree,
         skipped,
@@ -2778,14 +2786,24 @@ pub(crate) fn score_faults(
         job.mutant.replacement = fault.replacement.clone();
         let result = score_in_slot(&job, slot, &Place { timeout, ..place })?;
         let mut verdict = result.kind;
+        let mut output = result.output;
         if capped && verdict == Verdict::Timeout {
             // The overall limit ended it, not its own clock: not a score.
             cut = true;
             break;
         }
+        if verdict == Verdict::Survived
+            && result
+                .baseline_stats
+                .as_ref()
+                .is_some_and(|stats| stats.ran_no_tests)
+        {
+            verdict = Verdict::Error;
+            output = "The tests for this fault ran 0 tests (nothing executed to judge it). Check its tests filter.".into();
+        }
         if verdict == Verdict::Error
             && result.cause == "build"
-            && names_the_file_text(&result.output, &fault.file)
+            && names_the_file_text(&output, &fault.file)
         {
             verdict = Verdict::Unviable;
         }
@@ -2795,7 +2813,7 @@ pub(crate) fn score_faults(
                 verdict,
                 killed_by: result.killed_by,
                 duration_ms: result.duration_ms,
-                output: result.output,
+                output,
             },
         );
     }
