@@ -146,7 +146,17 @@ fn mutate(args: &[String]) -> Envelope {
     if let Some(envelope) = refused(command, &flags) {
         return envelope;
     }
-    let (rest, flags) = match in_worktree(command, &args[1..], flags) {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let mut given = args[1..].to_vec();
+    let flags = match worktree_of_faults(command, &flags, &cwd) {
+        Some(root) => {
+            given.push("--worktree-root".into());
+            given.push(root.display().to_string());
+            Flags::parse(&given)
+        }
+        None => flags,
+    };
+    let (rest, flags) = match in_worktree(command, &given, flags) {
         Ok(found) => found,
         Err(envelope) => return *envelope,
     };
@@ -262,6 +272,49 @@ fn in_worktree(
     }
     let flags = Flags::parse(&out);
     Ok((out, flags))
+}
+
+/// Seeded faults named by absolute paths in one other git worktree (a lane's), with neither
+/// `--worktree-root` nor `--package`: that worktree, so the faults are seeded on a copy of the
+/// lane and its tests run, not the main checkout's, which the server's folder would give.
+fn worktree_of_faults(
+    command: &str,
+    flags: &Flags,
+    cwd: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    if command != "mutate.patch"
+        || flags.get("worktree-root").is_some()
+        || flags.get("package").is_some()
+    {
+        return None;
+    }
+    lane_of_faults(flags.get("faults")?, cwd)
+}
+
+/// The one git worktree every fault's absolute `file` is in, when it is not the checkout `cwd`
+/// is in. None when any path is relative or missing, or the paths name more than one checkout.
+pub(crate) fn lane_of_faults(
+    faults: &str,
+    cwd: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    let items = crate::faults::read_list(faults).ok()?;
+    let mut found: Option<std::path::PathBuf> = None;
+    for item in &items {
+        let file = std::path::Path::new(item.get("file")?.as_str()?.trim());
+        if !file.is_absolute() || !file.is_file() {
+            return None;
+        }
+        let top = crate::worktree::toplevel(file.parent()?)?;
+        let top = crate::slots::resolved(&top);
+        match &found {
+            Some(seen) if *seen != top => return None,
+            Some(_) => {}
+            None => found = Some(top),
+        }
+    }
+    let found = found?;
+    let here = crate::worktree::toplevel(cwd).map(|top| crate::slots::resolved(&top));
+    (here.as_ref() != Some(&found)).then_some(found)
 }
 
 /// A package outside `--worktree-root` is the wrong checkout (usually the main one, passed by

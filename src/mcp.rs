@@ -17,7 +17,7 @@ use crate::json::{self, Value};
 const PROTOCOLS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
 const LINE_MAP_BODY: &str = "{\"lines\":[1]}\n";
 
-const INSTRUCTIONS: &str = "Probatio answers \"would a test fail if this line were wrong?\": it seeds faults (one small code change at a time, in a separate tree), runs the project's own tests, and names the changed lines no test holds, which grep and coverage cannot. The package (default: the git root of the working directory) is never edited. After editing code, call mutate_diff (estimate: true first gives the count, the time, and the number of builds). It tries whole-function defaults first, which finds tests that cannot fail. To check that a test holds a fix, mutate_patch with the fix undone. For seeded faults written by hand (a list of faults: file, line, replacement), mutate_patch with faults seeds each alone and says which test fails and which survived. For a whole package: mutate_generate, then mutate_run, then mutate_tally. A lane reviewer whose server runs in another checkout passes worktree_root (the lane's worktree) and, for cargo, targetDir (the lane's target folder, only copied from); a scored reply starts with the table of seeds and outcomes. Calls that run tests answer when the run ends (the host backgrounds a long call and tells you when it returns); waitSeconds gives an early answer with job_id, and job_status with that job_id waits for the end. Do not poll. Read status and summary in each reply; status failed means stop and show them.";
+const INSTRUCTIONS: &str = "Probatio answers \"would a test fail if this line were wrong?\": it seeds faults (one small code change at a time, in a separate tree), runs the project's own tests, and names the changed lines no test holds, which grep and coverage cannot. The package (default: the git root of the working directory) is never edited. After editing code, call mutate_diff (estimate: true first gives the count, the time, and the number of builds). It tries whole-function defaults first, which finds tests that cannot fail. To check that a test holds a fix, mutate_patch with the fix undone. For seeded faults written by hand (a list of faults: file, line, replacement), seed_faults seeds each alone on a scratch copy of the tree and says which test fails and which survived. For a whole package: mutate_generate, then mutate_run, then mutate_tally. A lane reviewer whose server runs in another checkout passes worktree_root (the lane's worktree) and, for cargo, targetDir (the lane's target folder, only copied from); a scored reply starts with the table of seeds and outcomes. Calls that run tests answer when the run ends (the host backgrounds a long call and tells you when it returns); waitSeconds gives an early answer with job_id, and job_status with that job_id waits for the end. Do not poll. Read status and summary in each reply; status failed means stop and show them.";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
@@ -58,38 +58,37 @@ struct ToolSpec {
 const CORE: &str = "core";
 const GROUPS: &[&str] = &["core", "diagnostics", "cli"];
 
-const WAIT_HELP: &str = "Leave out: the call answers when the run ends (the host backgrounds a long call and tells you when it returns). Pass seconds for an early answer with job_id; the run goes on.";
+const WAIT_HELP: &str = "Leave out to answer when the run ends. Seconds: answer early with job_id; the run goes on.";
 /// Tools that change nothing outside Probatio's own rebuildable files (C4).
 const READ_ONLY: &[&str] = &["mutate_tally", "job_status", "schema"];
-const CLOCK_HELP: &str = "Clock per suite run. Default: 3 times the last measured baseline, at least 120000; a cargo build-lock wait is not counted.";
+const CLOCK_HELP: &str = "Clock per suite run, ms. Default: 3 times the last baseline, at least 120000.";
 const PACKAGE_HELP: &str = "Project directory. Default: the git root of the working directory.";
-const LOW_PRIORITY_HELP: &str =
-    "Run the tests and builds below normal priority, beside other work. Default false.";
-const WORKTREE_HELP: &str = "A lane's git worktree, when the server runs elsewhere: the default package, relative paths and the diff are read from it, a package outside it is refused, and the baseline runs in the mutant tree.";
+const LOW_PRIORITY_HELP: &str = "Run below normal priority. Default false.";
+const WORKTREE_HELP: &str = "A lane's git worktree, when the server runs elsewhere: package, relative paths and diff are read from it; the baseline runs in the mutant tree.";
 const WORKTREE_READ_HELP: &str =
     "A lane's git worktree: the default package and relative paths are read from it.";
-const TARGET_DIR_HELP: &str = "The lane's cargo target folder. Each mutant tree's build starts from a copy of it (a full copy per tree on NTFS), so the first build reuses the lane's; the folder is copied from and never written. Waits while a cargo build holds it. Refused if built from another checkout.";
+const TARGET_DIR_HELP: &str = "The lane's cargo target folder: each mutant tree's build starts from a copy of it; never written. Refused if another checkout built it.";
 
 const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "mutate_diff",
         group: CORE,
-        description: "Would a test fail if a changed line were wrong? Seeds faults only in lines changed since `since` (a lane's diff: since main...HEAD, in its worktree), whole-function defaults first (tests that cannot fail), runs the tests per fault in a separate tree, returns survivors: file:line and what no test noticed. Skips tests and examples. estimate: true gives count/time/builds; maxMinutes budgets; continue: true resumes. Lane review: worktree_root, targetDir. Package not edited; table first.",
+        description: "Would a test fail if a changed line were wrong? Seeds faults in lines changed since `since` (a lane: main...HEAD), whole-function defaults first (tests that cannot fail), each in a separate tree; returns survivors (file:line, what no test noticed), table first. estimate: true gives count/time; continue: true resumes. Lane: worktree_root, targetDir. Package not edited.",
         props: &[
-            Prop { key: "package", kind: Kind::Str, help: "Project directory you edited, in a git checkout; a workspace member is fine. Default: the git root of the working directory." },
+            Prop { key: "package", kind: Kind::Str, help: PACKAGE_HELP },
             Prop { key: "since", kind: Kind::Str, help: "HEAD (default): uncommitted edits. main: this branch's changes, from its merge-base. Or A..HEAD, A...HEAD." },
-            Prop { key: "suiteCommand", kind: Kind::Str, help: "Test command. Default: .probatio.json suiteCommand, else found from the package root." },
+            Prop { key: "suiteCommand", kind: Kind::Str, help: "Test command. Default: .probatio.json, else found from the package." },
             Prop { key: "timeoutMs", kind: Kind::Int, help: CLOCK_HELP },
-            Prop { key: "maxMutants", kind: Kind::Int, help: "Most mutants scored in one call, spread across the changed files. Default: all of them when there is a line map (unittest writes one) or serial, else 30." },
+            Prop { key: "maxMutants", kind: Kind::Int, help: "Most mutants scored per call. Default: all with a line map or serial, else 30." },
             Prop { key: "first", kind: Kind::StrArray, help: "Score these first: files or file:line or file:start-end from the package, e.g. Chisel test_gaps lines." },
-            Prop { key: "continue", kind: Kind::Bool, help: "Keep the last call's results (same changed lines) and score the next maxMutants that have none. A capped reply's nextCall sets it." },
-            Prop { key: "estimate", kind: Kind::Bool, help: "Score nothing: return the mutant count and a time estimate (the last run's cost, else two timed suite runs in a mutant tree)." },
-            Prop { key: "maxMinutes", kind: Kind::Int, help: "Start no mutant after this many minutes from the call's start (baseline included). continue: true goes on." },
+            Prop { key: "continue", kind: Kind::Bool, help: "Keep the last call's results and score the next maxMutants." },
+            Prop { key: "estimate", kind: Kind::Bool, help: "Score nothing: return the mutant count and a time estimate." },
+            Prop { key: "maxMinutes", kind: Kind::Int, help: "Start no mutant after this many minutes. continue: true goes on." },
             Prop { key: "lowPriority", kind: Kind::Bool, help: LOW_PRIORITY_HELP },
             Prop { key: "workers", kind: Kind::Int, help: "Mutants scored at once, each in its own tree. Default 1." },
-            Prop { key: "confirm", kind: Kind::Bool, help: "Rerun the killing test twice before counting a kill. Default true." },
-            Prop { key: "includeTests", kind: Kind::Bool, help: "Also mutate test code and examples (tests/, benches/, examples/, test files, #[cfg(test)]). Default false." },
-            Prop { key: "paths", kind: Kind::StrArray, help: "Only changed files under these paths: prefixes or globs from the package, e.g. [\"src/storage\", \"src/**/*.py\"]. pathLinesSkipped counts the changed lines left out. Default: every changed file." },
+            Prop { key: "confirm", kind: Kind::Bool, help: "Rerun a kill twice to confirm it. Default true." },
+            Prop { key: "includeTests", kind: Kind::Bool, help: "Also mutate test code and examples. Default false." },
+            Prop { key: "paths", kind: Kind::StrArray, help: "Only changed files under these prefixes or globs, e.g. [\"src/**/*.py\"]. Default: all." },
             Prop { key: "serial", kind: Kind::Bool, help: "Allow more than 30 mutants without a line map; each runs the whole suite. Default false." },
             Prop { key: "lineMap", kind: Kind::Str, help: "Line map file. A files object names the tests for each line. A unittest baseline writes one itself." },
             Prop { key: "out", kind: Kind::Str, help: "Output directory. Default <project root>/.probatio/diff/<package path>." },
@@ -102,18 +101,36 @@ const TOOLS: &[ToolSpec] = &[
         required: &[],
     },
     ToolSpec {
+        name: "seed_faults",
+        group: CORE,
+        description: "Seeded faults: would a test fail if this line were wrong? Each fault is seeded alone on a scratch copy of the tree (a lane's: worktree_root), never in it. Its tests (else the crate's) must pass first. Answers with a table: caught by which test, survived, did not build. Writes: Probatio's cache, <root>/.probatio/faults/.",
+        props: &[
+            Prop { key: "faults", kind: Kind::Faults, help: "Each: file (from the checkout top; an absolute path in a lane picks that lane), line (1-based, as it stands now), replacement (new line text), tests (should catch it), expect (text the line holds, else refused)." },
+            Prop { key: "worktree_root", kind: Kind::Str, help: WORKTREE_HELP },
+            Prop { key: "targetDir", kind: Kind::Str, help: TARGET_DIR_HELP },
+            Prop { key: "tests", kind: Kind::StrArray, help: "Tests for faults that name none. Default: the crate's (cargo), else the suite." },
+            Prop { key: "timeoutMs", kind: Kind::Int, help: "Clock per fault, ms. Default: 3 times the last baseline, at least 120000." },
+            Prop { key: "maxMinutes", kind: Kind::Int, help: "Overall limit: no run goes past it; faults left are not run." },
+            Prop { key: "package", kind: Kind::Str, help: PACKAGE_HELP },
+            Prop { key: "suiteCommand", kind: Kind::Str, help: "Test command. Default: found from the package." },
+            Prop { key: "confirm", kind: Kind::Bool, help: "Rerun a kill twice to confirm it. Default true." },
+            Prop { key: "waitSeconds", kind: Kind::Int, help: WAIT_HELP },
+        ],
+        required: &["faults"],
+    },
+    ToolSpec {
         name: "mutate_patch",
         group: CORE,
-        description: "Does a test hold this fix? Give a unified diff (patch: the fix undone) or a list of faults (faults: file, line, replacement) to seed these faults and say which test fails, each alone in a separate tree. The named tests (or the suite) run without it, where they must pass, and with it. killed: a test failed, and which; survived: none noticed (survivors first); did not build. Package not edited. Answers when the run ends, table first. Writes: mutant trees in Probatio's cache; faults also <project root>/.probatio/faults/<package path>.",
+        description: "Does a test hold this fix? Give a unified diff (patch: the fix undone): the tests run without it (must pass) and with it, in a separate tree. killed (by which test), survived, or did not build. faults: a list of faults, as seed_faults. Package not edited. Writes: Probatio's cache.",
         props: &[
-            Prop { key: "package", kind: Kind::Str, help: "Project whose tests should notice the diff. Default: the git root of the working directory." },
-            Prop { key: "patch", kind: Kind::Str, help: "A unified diff (git diff output), or the path of a file that holds one. Paths from the checkout top or the package. Pass patch or faults." },
-            Prop { key: "faults", kind: Kind::Faults, help: "Seeded faults, each scored alone: file (from the checkout top or the package), line (1-based, as the file stands now), replacement (the line's new text), tests (overrides tests), expect (text the line holds now, else that fault is refused)." },
-            Prop { key: "tests", kind: Kind::StrArray, help: "Test names to run. They go at {tests} in suiteCommand, after -- for cargo test, or at the end for pytest. Default: the whole suite." },
-            Prop { key: "reverse", kind: Kind::Bool, help: "Apply the diff in reverse: pass a fix's own diff to undo the fix. Default false." },
-            Prop { key: "suiteCommand", kind: Kind::Str, help: "Test command. Default: .probatio.json suiteCommand, else found from the package root." },
+            Prop { key: "package", kind: Kind::Str, help: PACKAGE_HELP },
+            Prop { key: "patch", kind: Kind::Str, help: "A unified diff, or a file that holds one. Pass patch or faults." },
+            Prop { key: "faults", kind: Kind::Faults, help: "As seed_faults' faults." },
+            Prop { key: "tests", kind: Kind::StrArray, help: "Test names to run ({tests} in suiteCommand; after -- for cargo). Default: the suite." },
+            Prop { key: "reverse", kind: Kind::Bool, help: "Apply the diff in reverse (a fix's own diff undoes it)." },
+            Prop { key: "suiteCommand", kind: Kind::Str, help: "Test command. Default: .probatio.json, else found from the package." },
             Prop { key: "timeoutMs", kind: Kind::Int, help: CLOCK_HELP },
-            Prop { key: "confirm", kind: Kind::Bool, help: "Rerun the killing test twice before counting a kill. Default true." },
+            Prop { key: "confirm", kind: Kind::Bool, help: "Rerun a kill twice to confirm it. Default true." },
             Prop { key: "lowPriority", kind: Kind::Bool, help: LOW_PRIORITY_HELP },
             Prop { key: "worktree_root", kind: Kind::Str, help: WORKTREE_HELP },
             Prop { key: "targetDir", kind: Kind::Str, help: TARGET_DIR_HELP },
@@ -139,12 +156,12 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "mutate_run",
         group: CORE,
-        description: "Score mutate_generate's seeded faults: a baseline run, then one per mutant in a separate tree; records killed, survived (a gap), did not build, or no coverage. Package not edited. A red baseline, a missing tool, or over 30 mutants with no line map stops with no score; serial=true allows a large batch. Answers when the run ends, table first. The same call resumes. Writes: out, mutant trees in Probatio's cache; with neither worktree_root nor targetDir the baseline runs in the package, writing its target/ as cargo test would.",
+        description: "Score mutate_generate's mutants: a baseline, then one per mutant in a separate tree: killed, survived (a gap), did not build, no coverage; table first. A red baseline or over 30 mutants with no line map stops (serial=true allows). The same call resumes. Writes: out, Probatio's cache; without worktree_root or targetDir the baseline runs in the package.",
         props: &[
             Prop { key: "package", kind: Kind::Str, help: PACKAGE_HELP },
             Prop { key: "patches", kind: Kind::Str, help: "The mutate_generate out directory." },
             Prop { key: "out", kind: Kind::Str, help: "Results directory, usually <project root>/.probatio/run. Reuse it to resume." },
-            Prop { key: "suiteCommand", kind: Kind::Str, help: "Test command. Default: .probatio.json suiteCommand, else found from the package root (cargo test, go test ./..., npm test, python3 -m pytest, ...)." },
+            Prop { key: "suiteCommand", kind: Kind::Str, help: "Test command. Default: .probatio.json, else found from the package." },
             Prop { key: "timeoutMs", kind: Kind::Int, help: CLOCK_HELP },
             Prop { key: "workers", kind: Kind::Int, help: "Mutants scored at once, each in its own tree. Default 1." },
             Prop { key: "confirm", kind: Kind::Bool, help: "Rerun the killing test twice before counting a kill. Default true. false is faster." },
@@ -173,7 +190,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "job_status",
         group: CORE,
-        description: "Result of a job_id from a call that answered early: waits until the run ends and returns it (status completed or failed, with summary). Start it once and do not poll: the host tells you when it returns. waitSeconds 0 reads progress at once. Works after a server restart.",
+        description: "Result of a job_id from a call that answered early: waits for the end and returns it. Call once; do not poll. waitSeconds 0 reads progress at once.",
         props: &[
             Prop { key: "job_id", kind: Kind::Str, help: "The job_id a call replied with." },
             Prop { key: "waitSeconds", kind: Kind::Int, help: "Leave out to wait for the end (up to 6 hours). 0 reads progress at once." },
@@ -975,13 +992,20 @@ fn tool_value(tool: &ToolSpec) -> Value {
             ]),
         ),
     ];
-    if READ_ONLY.contains(&tool.name) {
-        fields.push((
-            "annotations",
-            Value::object(vec![("readOnlyHint", Value::Bool(true))]),
-        ));
-    }
+    fields.push(("annotations", annotations(tool.name)));
     Value::object(fields)
+}
+
+/// What a host reads before it lets an agent call the tool: whether it changes anything
+/// (`readOnlyHint`; the read-only ones write at most Probatio's own rebuildable files), whether it
+/// can destroy work (none can: the package is never edited and `targetDir` is only read).
+fn annotations(name: &str) -> Value {
+    let read_only = READ_ONLY.contains(&name);
+    let mut notes = vec![("readOnlyHint", Value::Bool(read_only))];
+    if !read_only {
+        notes.push(("destructiveHint", Value::Bool(false)));
+    }
+    Value::object(notes)
 }
 
 /// The schema of one `faults` item.
@@ -1089,6 +1113,17 @@ fn argv_of_call_in(
         Some(_) => return Err(format!("{name}: arguments must be an object")),
     };
     let mut checked = check_args(tool, &args)?;
+    let named = |key: &str| checked.iter().any(|(have, _)| *have == key);
+    if !named("worktree_root") && !named("package") {
+        // Faults named by absolute paths in a lane: that lane, as if worktree_root named it.
+        let lane = checked.iter().find_map(|(key, arg)| match (key, arg) {
+            (&"faults", Arg::Str(text)) => crate::commands::lane_of_faults(text, cwd),
+            _ => None,
+        });
+        if let Some(lane) = lane {
+            checked.push(("worktree_root", Arg::Str(lane.display().to_string())));
+        }
+    }
     let root = in_worktree(tool, &mut checked, cwd)?;
     let cwd = root.as_deref().unwrap_or(cwd);
     if tool.props.iter().any(|prop| prop.key == "package")
@@ -1314,7 +1349,7 @@ fn build_argv(
             return Ok((argv, None));
         }
         "mutate_diff" => vec!["mutate".into(), "diff".into()],
-        "mutate_patch" => vec!["mutate".into(), "patch".into()],
+        "mutate_patch" | "seed_faults" => vec!["mutate".into(), "patch".into()],
         "mutate_generate" => vec!["mutate".into(), "generate".into()],
         "mutate_run" => vec!["mutate".into(), "run".into()],
         "mutate_tally" => vec!["mutate".into(), "tally".into()],
@@ -1408,7 +1443,7 @@ fn build_argv(
             );
         }
     }
-    if tool.name == "mutate_patch" && get("faults").is_some() {
+    if matches!(tool.name, "mutate_patch" | "seed_faults") && get("faults").is_some() {
         // Named here, so a job's progress can be read from it.
         if let Some(package) = text("package") {
             argv.push("--out".into());
@@ -1536,6 +1571,7 @@ mod tests {
             names(&Surface::all()),
             [
                 "mutate_diff",
+                "seed_faults",
                 "mutate_patch",
                 "mutate_generate",
                 "mutate_run",
@@ -1568,6 +1604,7 @@ mod tests {
             names(&surface),
             [
                 "mutate_diff",
+                "seed_faults",
                 "mutate_patch",
                 "mutate_generate",
                 "mutate_run",
@@ -1586,6 +1623,7 @@ mod tests {
             names(&env_disable),
             [
                 "mutate_diff",
+                "seed_faults",
                 "mutate_patch",
                 "mutate_generate",
                 "mutate_run",
@@ -1600,6 +1638,7 @@ mod tests {
             names(&env_tools),
             [
                 "mutate_diff",
+                "seed_faults",
                 "mutate_patch",
                 "mutate_generate",
                 "mutate_run",
@@ -1647,6 +1686,7 @@ mod tests {
             names(&surface),
             [
                 "mutate_diff",
+                "seed_faults",
                 "mutate_patch",
                 "mutate_generate",
                 "mutate_run",
@@ -1743,6 +1783,7 @@ mod tests {
             names(&only_core),
             [
                 "mutate_diff",
+                "seed_faults",
                 "mutate_patch",
                 "mutate_generate",
                 "mutate_run",
@@ -1756,6 +1797,7 @@ mod tests {
             names(&with_cli),
             [
                 "mutate_diff",
+                "seed_faults",
                 "mutate_patch",
                 "mutate_generate",
                 "mutate_run",
@@ -1770,6 +1812,7 @@ mod tests {
             names(&by_tool),
             [
                 "mutate_diff",
+                "seed_faults",
                 "mutate_patch",
                 "mutate_generate",
                 "mutate_run",
@@ -1784,6 +1827,7 @@ mod tests {
             names(&everything),
             [
                 "mutate_diff",
+                "seed_faults",
                 "mutate_patch",
                 "mutate_generate",
                 "mutate_run",
@@ -1798,6 +1842,7 @@ mod tests {
             names(&no_cli),
             [
                 "mutate_diff",
+                "seed_faults",
                 "mutate_patch",
                 "mutate_generate",
                 "mutate_run",
@@ -2383,6 +2428,60 @@ mod tests {
         );
     }
 
+    /// Field report 2026-12-17: seeded faults are the one job agents did badly by hand every day,
+    /// and reviewers look for them by that name. `seed_faults` is `mutate patch --faults` under
+    /// the name a reviewer looks for, with an overall limit; `faults` is required and a diff is not
+    /// taken.
+    #[test]
+    fn seed_faults_is_mutate_patch_with_faults_under_a_reviewers_name() {
+        let all = Surface::all();
+        let (argv, _) = argv_of_call(
+            Some(&call(
+                "seed_faults",
+                r#"{"faults":[{"file":"src/a.rs","line":3,"replacement":"x"}],"tests":["t::a"],"maxMinutes":5,"worktree_root":".","targetDir":"target"}"#,
+            )),
+            &all,
+        )
+        .unwrap();
+        let flags = crate::args::Flags::parse(&argv[2..]);
+        assert_eq!(&argv[..2], ["mutate", "patch"]);
+        assert_eq!(
+            flags.get("faults"),
+            Some(r#"[{"file":"src/a.rs","line":3,"replacement":"x"}]"#)
+        );
+        assert_eq!(flags.get("max-minutes"), Some("5"));
+        assert_eq!(flags.texts("tests"), ["t::a"]);
+        assert!(flags.get("worktree-root").is_some() && flags.get("target-dir").is_some());
+        assert!(flags.get("out").is_some(), "progress is read from out: {argv:?}");
+        assert!(crate::args::command_flags("mutate.patch")
+            .unwrap()
+            .iter()
+            .any(|(name, _)| *name == "max-minutes"));
+        let missing = argv_of_call(Some(&call("seed_faults", r#"{"package":"p"}"#)), &all)
+            .unwrap_err();
+        assert!(missing.contains("\"faults\""), "{missing}");
+        let diff = argv_of_call(
+            Some(&call("seed_faults", r#"{"patch":"x.diff","faults":[]}"#)),
+            &all,
+        )
+        .unwrap_err();
+        assert!(diff.contains("patch"), "{diff}");
+        let listed = tools(&all);
+        let tool = listed
+            .iter()
+            .find(|tool| tool.get("name").and_then(Value::as_str) == Some("seed_faults"))
+            .expect("seed_faults is listed");
+        assert!(tool
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap()
+            .starts_with("Seeded faults: would a test fail if this line were wrong?"));
+        assert_eq!(
+            json::stringify_compact(tool.get("inputSchema").unwrap().get("required").unwrap()),
+            r#"["faults"]"#
+        );
+    }
+
     /// The words agents write (report P3) are in the descriptions, read-only tools are marked
     /// (C4), and the list stays small.
     #[test]
@@ -2395,7 +2494,8 @@ mod tests {
             "tests that cannot fail",
             "Does a test hold this fix",
             "a list of faults",
-            "seed these faults and say which test fails",
+            "Seeded faults: would a test fail if this line were wrong",
+            "caught by which test, survived",
         ] {
             assert!(
                 text.contains(phrase) || INSTRUCTIONS.contains(phrase),
@@ -2408,16 +2508,15 @@ mod tests {
         }
         for tool in &list {
             let name = tool.get("name").and_then(Value::as_str).unwrap();
-            let marked = tool
-                .get("annotations")
-                .and_then(|notes| notes.get("readOnlyHint"))
-                .and_then(Value::as_bool)
-                == Some(true);
-            assert_eq!(
-                marked,
-                ["mutate_tally", "job_status", "schema"].contains(&name),
-                "{name}"
-            );
+            let note = |key: &str| {
+                tool.get("annotations")
+                    .and_then(|notes| notes.get(key))
+                    .and_then(Value::as_bool)
+            };
+            let read_only = ["mutate_tally", "job_status", "schema"].contains(&name);
+            assert_eq!(note("readOnlyHint"), Some(read_only), "{name}");
+            // A host that admits a tool by its hints learns that none destroys work.
+            assert_eq!(note("destructiveHint"), (!read_only).then_some(false), "{name}");
         }
         assert!(
             text.len() < 14_000,
@@ -2428,8 +2527,14 @@ mod tests {
 
     #[test]
     fn each_argument_has_a_flag_the_cli_accepts() {
-        for tool in TOOLS.iter().filter(|tool| tool.name.starts_with("mutate_")) {
-            let command = tool.name.replace('_', ".");
+        for tool in TOOLS
+            .iter()
+            .filter(|tool| tool.name.starts_with("mutate_") || tool.name == "seed_faults")
+        {
+            let command = match tool.name {
+                "seed_faults" => "mutate.patch".to_string(),
+                name => name.replace('_', "."),
+            };
             let flags: Vec<&str> = crate::args::command_flags(&command)
                 .unwrap()
                 .iter()

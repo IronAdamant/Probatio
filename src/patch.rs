@@ -330,6 +330,7 @@ fn plain(path: PathBuf) -> PathBuf {
 mod tests {
     use super::*;
     use crate::json;
+    use std::time::Instant;
 
     #[test]
     fn named_tests_go_where_the_runner_takes_them() {
@@ -517,7 +518,7 @@ mod tests {
         assert!(envelope.ok, "{} {}", envelope.summary, envelope.next);
         assert_eq!(
             envelope.summary,
-            "2 of 7 seeded faults survived: src/A.java:4, src/A.java:4. 1 killed, 4 refused.",
+            "2 of 7 seeded faults survived: src/A.java:4, src/A.java:4. Caught: src/A.java:3 by name. 1 killed, 4 refused.",
             "{}",
             envelope.next
         );
@@ -637,6 +638,63 @@ mod tests {
             "--faults=[]".to_string(),
         ]));
         assert_eq!(both.summary, "both --patch and --faults given");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Field report 2026-12-17: a seeds run needs an overall limit a reviewer can set. No run goes
+    /// past it: a fault whose run it cuts is not scored (it is "not run", never a timeout), and a
+    /// baseline it cuts says the limit stopped it.
+    #[test]
+    fn the_overall_limit_cuts_a_fault_run_and_scores_nothing_past_it() {
+        let (dir, _) = fixed_repo("faults-limit");
+        let member = dir.join("member");
+        let text = fs::read_to_string(member.join("src/A.java")).unwrap();
+        let (start, end) = crate::faults::line_span(&text, 3).unwrap();
+        // Fast with no fault; with the fault in, far longer than the limit.
+        let suite = "grep -q FAULT src/A.java && sleep 120; echo 'test name ok'".to_string();
+        let faults = vec![crate::runner::FaultSpec {
+            id: "fault-1".into(),
+            file: "src/A.java".into(),
+            start,
+            end,
+            original: text[start..end].to_string(),
+            replacement: "  // FAULT".into(),
+            suite: suite.clone(),
+        }];
+        let call = |deadline: Instant| crate::runner::FaultCall {
+            package: &member,
+            baseline: suite.clone(),
+            timeout: Duration::from_secs(300),
+            confirm: false,
+            faults: &faults,
+            seed: None,
+            deadline: Some(deadline),
+        };
+        let started = Instant::now();
+        let mut baselines = 0;
+        let mut scores = 0;
+        let done = crate::runner::score_faults(
+            &call(started + Duration::from_secs(20)),
+            &mut |_| baselines += 1,
+            &mut |_, _| scores += 1,
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+        assert!(done.cut, "the limit did not stop the run");
+        assert_eq!((baselines, scores), (1, 0));
+        assert!(
+            started.elapsed() < Duration::from_secs(100),
+            "the run went past the limit: {:?}",
+            started.elapsed()
+        );
+        let error = crate::runner::score_faults(
+            &call(Instant::now()),
+            &mut |_| {},
+            &mut |_, _| panic!("scored past the limit"),
+        )
+        .err()
+        .expect("a baseline past the limit is not a pass");
+        assert!(error.contains("overall limit (maxMinutes"), "{error}");
+        assert_eq!(fs::read_to_string(member.join("src/A.java")).unwrap(), text);
         let _ = fs::remove_dir_all(&dir);
     }
 

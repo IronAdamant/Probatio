@@ -2523,6 +2523,17 @@ pub(crate) struct FaultCall<'a> {
     pub faults: &'a [FaultSpec],
     /// `--target-dir`: the build folder starts as a copy of it.
     pub seed: Option<&'a Path>,
+    /// `--max-minutes`: no run (the baseline included) goes past this; a fault whose turn comes
+    /// after it is not run.
+    pub deadline: Option<Instant>,
+}
+
+/// How a list of faults ended: the tree, the baseline's time, and whether the overall limit
+/// stopped it before every fault was scored.
+pub(crate) struct FaultsDone {
+    pub tree: TreeInfo,
+    pub baseline_ms: u64,
+    pub cut: bool,
 }
 
 #[derive(Clone)]
@@ -2535,12 +2546,14 @@ pub(crate) struct FaultScore {
 
 /// Make a tree, run the baseline suite there with no fault (it must pass), then each fault
 /// alone, restoring the tree after each. `scored` is told each result as it lands. Your tree is
-/// never written. Returns the tree and the baseline's time.
+/// never written: a fault exists only in the tree, which the next call makes afresh, so a run
+/// stopped half-way leaves nothing applied anywhere you work. With a deadline no run goes past
+/// it: a clock is cut to the time left, and a fault cut by it is not scored.
 pub(crate) fn score_faults(
     call: &FaultCall,
     baseline_done: &mut dyn FnMut(u64),
     scored: &mut dyn FnMut(usize, &FaultScore),
-) -> Result<(TreeInfo, u64), String> {
+) -> Result<FaultsDone, String> {
     let Some(first) = call.faults.first() else {
         return Err("No fault to seed.".into());
     };
@@ -2552,6 +2565,10 @@ pub(crate) fn score_faults(
         timeout: call.timeout,
         deadline: None,
         seed: call.seed,
+    };
+    let left = || {
+        call.deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
     };
     let mut snapshot: HashMap<String, Vec<u8>> = HashMap::new();
     for fault in call.faults {
@@ -2567,8 +2584,12 @@ pub(crate) fn score_faults(
         .timeout
         .saturating_mul(10)
         .max(Duration::from_secs(1800));
+    let (clock, baseline_cut) = match left() {
+        Some(left) if left < clock => (left, true),
+        _ => (clock, false),
+    };
     let check = Place {
-        timeout: clock,
+        timeout: clock.max(Duration::from_millis(1)),
         ..place
     };
     let started = Instant::now();
@@ -2589,6 +2610,12 @@ pub(crate) fn score_faults(
                 if base.killed_by.is_empty() { String::new() } else { format!(" Failing: {}.", base.killed_by.join(", ")) }
             ))
         }
+        Verdict::Timeout if baseline_cut => {
+            return Err(format!(
+                "The tests with no fault seeded did not finish within the overall limit (maxMinutes; {} s were left). Nothing was scored. Raise maxMinutes, or name fewer tests.",
+                clock.as_secs()
+            ))
+        }
         Verdict::Timeout => {
             return Err(format!(
                 "The tests did not finish within {} s with no fault seeded. Nothing was scored. Raise timeoutMs, or name fewer tests.",
@@ -2604,7 +2631,16 @@ pub(crate) fn score_faults(
         }
     }
     baseline_done(baseline_ms);
+    let mut cut = false;
     for (index, fault) in call.faults.iter().enumerate() {
+        let (timeout, capped) = match left() {
+            Some(left) if left.is_zero() => {
+                cut = true;
+                break;
+            }
+            Some(left) if left < place.timeout => (left, true),
+            _ => (place.timeout, false),
+        };
         let mut job = plain_job(call.package, &fault.suite, &fault.file)?;
         job.confirm = call.confirm;
         job.mutant.id = fault.id.clone();
@@ -2612,8 +2648,13 @@ pub(crate) fn score_faults(
         job.mutant.end = fault.end;
         job.mutant.original = fault.original.clone();
         job.mutant.replacement = fault.replacement.clone();
-        let result = score_in_slot(&job, slot, &place)?;
+        let result = score_in_slot(&job, slot, &Place { timeout, ..place })?;
         let mut verdict = result.kind;
+        if capped && verdict == Verdict::Timeout {
+            // The overall limit ended it, not its own clock: not a score.
+            cut = true;
+            break;
+        }
         if verdict == Verdict::Error
             && result.cause == "build"
             && names_the_file_text(&result.output, &fault.file)
@@ -2631,7 +2672,11 @@ pub(crate) fn score_faults(
         );
     }
     drop(slots);
-    Ok((tree, baseline_ms))
+    Ok(FaultsDone {
+        tree,
+        baseline_ms,
+        cut,
+    })
 }
 
 fn patch_options(reverse: bool, prefix: &str, loose: bool) -> Vec<String> {

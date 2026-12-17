@@ -649,3 +649,96 @@ fn a_real_lane_target_seeds_the_mutant_build_and_a_foreign_one_is_refused() {
         "{shown}"
     );
 }
+
+/// Field report 2026-12-17: every builder and reviewer wrote a script that edits the tree, runs a
+/// test and puts the file back; when the agents were stopped, three trees were left with a fault
+/// in them. `seed_faults` from a server in the main checkout, given the lane's files by absolute
+/// path and nothing else, seeds the lane's own lines (an `expect` main does not hold proves it)
+/// on a scratch copy, names the test that caught each, and leaves both checkouts as they were.
+#[test]
+fn seed_faults_from_the_main_checkout_seed_a_lane_named_by_absolute_paths() {
+    let root = common::TempDir::new("lane-seeds");
+    let _ = std::fs::remove_dir_all(&root);
+    let (main, lane) = make_lane(&root);
+    let cache = root.join("cache");
+    // The suite's failure line names the test; committed, so the scratch copy has it.
+    std::fs::write(
+        lane.join(".probatio.json"),
+        r#"{"testLine":"^test (name) "}"#,
+    )
+    .unwrap();
+    git(&lane, &["add", ".probatio.json"]);
+    git(&lane, &["commit", "-q", "-m", "suite names its tests"]);
+    let lane_before = status_without_out(&lane);
+    let main_before = status_without_out(&main);
+    let file = lane.join("src/A.java").display().to_string();
+    let faults = Value::Array(vec![
+        Value::object(vec![
+            ("file", Value::String(file.clone())),
+            ("line", Value::Int(3)),
+            (
+                "replacement",
+                Value::String("  boolean h(int n) { return n <= 1; }".into()),
+            ),
+            // The lane's uncommitted line; main reads `n == 1` there.
+            ("expect", Value::String("n < 1".into())),
+        ]),
+        Value::object(vec![
+            ("file", Value::String(file)),
+            ("line", Value::Int(2)),
+            (
+                "replacement",
+                Value::String("  boolean g(int n) { return n >= 0; }".into()),
+            ),
+        ]),
+    ]);
+    let result = mcp_call(
+        &main,
+        &cache,
+        "seed_faults",
+        &Value::object(vec![
+            ("faults", faults),
+            ("tests", Value::Array(vec![Value::String("name".into())])),
+            (
+                "suiteCommand",
+                Value::String(
+                    "echo {tests}; grep -q 'n < 1' src/A.java && echo 'test name ok' || { echo 'test name FAILED'; exit 1; }"
+                        .into(),
+                ),
+            ),
+            ("confirm", Value::Bool(false)),
+        ]),
+    );
+    let blocks = texts(&result);
+    assert_eq!(blocks.len(), 2, "{blocks:?}");
+    assert!(
+        blocks[0].contains("| src/A.java:2 |") && blocks[0].contains("| survived |"),
+        "{}",
+        blocks[0]
+    );
+    assert!(blocks[0].contains("killed by name"), "{}", blocks[0]);
+    let value = json::parse(&blocks[1]).unwrap();
+    let summary = value.get("summary").and_then(Value::as_str).unwrap();
+    assert_eq!(
+        summary,
+        "1 of 2 seeded faults survived: src/A.java:2. Caught: src/A.java:3 by name. 1 killed.",
+        "{}",
+        blocks[1]
+    );
+    let next = value.get("next").and_then(Value::as_str).unwrap();
+    assert!(next.contains("seeded only in a scratch copy of"), "{next}");
+    assert_eq!(status_without_out(&lane), lane_before);
+    assert_eq!(status_without_out(&main), main_before);
+    assert!(
+        !main.join(".probatio").exists(),
+        "the main checkout was written"
+    );
+    assert_eq!(
+        git(&main, &["worktree", "list", "--porcelain"])
+            .matches("worktree ")
+            .count(),
+        2,
+        "a mutant worktree is still registered"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

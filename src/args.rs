@@ -194,6 +194,7 @@ pub fn command_flags(command: &str) -> Option<&'static [(&'static str, bool)]> {
             ("tests", false),
             ("suite-command", false),
             ("timeout-ms", false),
+            ("max-minutes", false),
             ("reverse", false),
             ("confirm", false),
             ("low-priority", false),

@@ -6,7 +6,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::args::Flags;
 use crate::decide::Verdict;
@@ -66,7 +66,8 @@ impl Row {
             "timeout" => 3,
             "error" => 4,
             "refused" => 5,
-            _ => 6,
+            "not run" => 6,
+            _ => 7,
         }
     }
 }
@@ -76,6 +77,9 @@ struct Resolved {
     spec: FaultSpec,
     line: i64,
     names: Vec<String>,
+    /// The workspace member whose tests run for it (`cargo test -p <crate>`), when the suite is
+    /// the plain `cargo test` of a workspace and the file is in a member.
+    krate: Option<String>,
 }
 
 pub fn run(
@@ -86,6 +90,19 @@ pub fn run(
     names: &[String],
     clock: Clock,
 ) -> Envelope {
+    let started = Instant::now();
+    let max_minutes = match flags.parse_int("max-minutes") {
+        Ok(value) => value,
+        Err(message) => {
+            return Envelope::new(
+                false,
+                COMMAND,
+                message,
+                "Pass --max-minutes (maxMinutes) as a whole number of minutes.",
+            )
+        }
+    };
+    let deadline = max_minutes.map(|minutes| started + Duration::from_secs(minutes * 60));
     let items = match read_list(given) {
         Ok(items) if items.is_empty() => {
             return Envelope::new(false, COMMAND, "--faults is an empty list", LIST_FIX)
@@ -153,7 +170,20 @@ pub fn run(
         .with_extra("faults", rows_value(&rows));
     }
     // One baseline for every fault: the union of their test names, or the whole suite when one
-    // fault runs it.
+    // fault runs it; in a cargo workspace only the members the faults are in.
+    let mut crates: Vec<&str> = Vec::new();
+    for (_, fault) in &ready {
+        if let Some(name) = fault.krate.as_deref() {
+            if !crates.contains(&name) {
+                crates.push(name);
+            }
+        }
+    }
+    let base_template = if ready.iter().all(|(_, fault)| fault.krate.is_some()) {
+        scoped(template, &crates)
+    } else {
+        template.to_string()
+    };
     let mut union: Vec<String> = Vec::new();
     if ready.iter().all(|(_, fault)| !fault.names.is_empty()) {
         for (_, fault) in &ready {
@@ -164,7 +194,7 @@ pub fn run(
             }
         }
     }
-    let baseline = match crate::patch::suite_with_names(template, &union) {
+    let baseline = match crate::patch::suite_with_names(&base_template, &union) {
         Ok(suite) => suite,
         Err((summary, next)) => {
             return Envelope::new(false, COMMAND, summary, next)
@@ -222,6 +252,7 @@ pub fn run(
         confirm: flags.bool("confirm", true),
         faults: &specs,
         seed: flags.get("target-dir").map(Path::new),
+        deadline,
     };
     let mut scores: Vec<Option<FaultScore>> = (0..specs.len()).map(|_| None).collect();
     let mut on_baseline = |ms: u64| {
@@ -241,7 +272,11 @@ pub fn run(
         scores[index] = Some(score.clone());
     };
     let finished = crate::runner::score_faults(&call, &mut on_baseline, &mut on_scored);
-    let (tree, baseline_ms) = match finished {
+    let crate::runner::FaultsDone {
+        tree,
+        baseline_ms,
+        cut,
+    } = match finished {
         Ok(done) => done,
         Err(message) => {
             return Envelope::new(
@@ -257,6 +292,14 @@ pub fn run(
     let mut duration = 0u64;
     for (index, (row_at, fault)) in ready.iter().enumerate() {
         let Some(score) = &scores[index] else {
+            if cut {
+                let row = &mut rows[*row_at];
+                row.outcome = "not run";
+                row.reason = Some(format!(
+                    "the overall limit of {} min was reached before it finished",
+                    max_minutes.unwrap_or(0)
+                ));
+            }
             continue;
         };
         duration += score.duration_ms;
@@ -266,7 +309,12 @@ pub fn run(
         match score.verdict {
             Verdict::Killed => row.killed_by = score.killed_by.clone(),
             Verdict::Survived => {
-                row.says = Some(says(&fault.spec, fault.line, &fault.names));
+                row.says = Some(says(
+                    &fault.spec,
+                    fault.line,
+                    &fault.names,
+                    fault.krate.as_deref(),
+                ));
             }
             Verdict::Flaky => {
                 row.reason = Some("a test failed once with it and passed on a rerun".into())
@@ -306,6 +354,15 @@ pub fn run(
         ])),
     );
     let mut summary = format!("{survived} of {} seeded faults survived", rows.len());
+    let caught: Vec<String> = rows
+        .iter()
+        .filter(|row| row.outcome == "killed")
+        .take(NAMED)
+        .map(|row| match row.killed_by.first() {
+            Some(test) => format!("{}:{} by {test}", row.file, row.line),
+            None => format!("{}:{}", row.file, row.line),
+        })
+        .collect();
     if survived > 0 {
         let places: Vec<String> = rows
             .iter()
@@ -319,6 +376,13 @@ pub fn run(
         }
     }
     summary.push('.');
+    if !caught.is_empty() {
+        summary.push_str(&format!(" Caught: {}", caught.join(", ")));
+        if killed > NAMED {
+            summary.push_str(&format!(", and {} more", killed - NAMED));
+        }
+        summary.push('.');
+    }
     let mut rest = Vec::new();
     for (outcome, words) in [
         ("killed", "killed"),
@@ -327,6 +391,7 @@ pub fn run(
         ("timeout", "timed out"),
         ("error", "errored"),
         ("refused", "refused"),
+        ("not run", "not run (overall limit)"),
     ] {
         let n = count(outcome);
         if n > 0 {
@@ -351,6 +416,12 @@ pub fn run(
                 .to_string(),
         );
     }
+    if count("not run") > 0 {
+        next.push(format!(
+            "The overall limit (maxMinutes {}) stopped the call: call again with the faults not run, or a larger maxMinutes.",
+            max_minutes.unwrap_or(0)
+        ));
+    }
     if count("flaky") + count("timeout") + count("error") > 0 {
         next.push("A flaky, timed-out or errored fault is not a score: see its reason, then make the same call for it.".to_string());
     }
@@ -363,6 +434,16 @@ pub fn run(
     }
     if let Some((_, sentence)) = tree.seed_parts() {
         next.push(sentence);
+    }
+    match flags.get("worktree-root") {
+        Some(root) => next.push(format!(
+            "Each fault was seeded only in a scratch copy of {}; that worktree was not changed, so a stop leaves no fault in it.",
+            shown(Path::new(root))
+        )),
+        None => next.push(format!(
+            "The faults were read from {}, the checkout this call ran in; for a lane, pass worktree_root (or absolute file paths in the lane).",
+            shown(package)
+        )),
     }
     let mut envelope = Envelope::new(scored > 0, COMMAND, summary, next.join(" "))
         .with_extra("table", Value::String(table_of(&rows, &result_file)));
@@ -427,7 +508,7 @@ fn outcome(verdict: Verdict) -> &'static str {
 }
 
 /// `--faults`: a JSON array, or the path of a file that holds one.
-fn read_list(given: &str) -> Result<Vec<Value>, String> {
+pub(crate) fn read_list(given: &str) -> Result<Vec<Value>, String> {
     let trimmed = given.trim();
     let text = if trimmed.starts_with('[') {
         trimmed.to_string()
@@ -537,7 +618,12 @@ fn resolve(
         .map(|name| name.trim().to_string())
         .filter(|name| !name.is_empty())
         .collect();
-    let suite = crate::patch::suite_with_names(template, &names)
+    let krate = member_of(package, &rel, template);
+    let own_template = match krate.as_deref() {
+        Some(name) => scoped(template, &[name]),
+        None => template.to_string(),
+    };
+    let suite = crate::patch::suite_with_names(&own_template, &names)
         .map_err(|(summary, next)| format!("{summary} {next}"))?;
     Ok(Resolved {
         spec: FaultSpec {
@@ -551,7 +637,66 @@ fn resolve(
         },
         line,
         names,
+        krate,
     })
+}
+
+/// `cargo test` scoped to workspace members: `cargo test -p a -p b`.
+fn scoped(template: &str, crates: &[&str]) -> String {
+    let mut command = template.to_string();
+    for name in crates {
+        command.push_str(&format!(" -p {name}"));
+    }
+    command
+}
+
+/// The workspace member `rel` is in, when the suite is the plain `cargo test` found for a cargo
+/// workspace: its tests are the ones that can notice a fault there, and building only it is what
+/// a reviewer would run by hand. None for any other suite, a single crate, or a file at the
+/// workspace's own package.
+fn member_of(package: &Path, rel: &str, template: &str) -> Option<String> {
+    if template.trim() != "cargo test" {
+        return None;
+    }
+    let top = fs::read_to_string(package.join("Cargo.toml")).ok()?;
+    if !top.lines().any(|line| line.trim() == "[workspace]") {
+        return None;
+    }
+    let mut dir = Path::new(rel).parent();
+    while let Some(at) = dir.filter(|at| !at.as_os_str().is_empty()) {
+        if let Ok(text) = fs::read_to_string(package.join(at).join("Cargo.toml")) {
+            return package_name(&text);
+        }
+        dir = at.parent();
+    }
+    None
+}
+
+/// `name` of a manifest's `[package]` table.
+fn package_name(manifest: &str) -> Option<String> {
+    let mut in_package = false;
+    for line in manifest.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_package = line == "[package]";
+            continue;
+        }
+        if !in_package {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() == "name" {
+            let name = value.trim().trim_matches('"').trim_matches('\'');
+            return (!name.is_empty()
+                && name
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'))
+            .then(|| name.to_string());
+        }
+    }
+    None
 }
 
 /// The file's path from the package, `/`-separated. `given` is from the package or from the top of
@@ -613,9 +758,12 @@ pub(crate) fn line_span(text: &str, line: usize) -> Result<(usize, usize), usize
 }
 
 /// A survivor in a reviewer's words, as `mutate diff` writes them.
-fn says(spec: &FaultSpec, line: i64, names: &[String]) -> String {
+fn says(spec: &FaultSpec, line: i64, names: &[String], krate: Option<&str>) -> String {
     let tests = match names {
-        [] => "the suite passes".to_string(),
+        [] => match krate {
+            Some(name) => format!("the tests of {name} pass"),
+            None => "the suite passes".to_string(),
+        },
         [one] => format!("{one} passes"),
         many => format!("{} pass", many.join(", ")),
     };
@@ -625,6 +773,14 @@ fn says(spec: &FaultSpec, line: i64, names: &[String]) -> String {
         clip(spec.replacement.trim()),
         spec.file
     )
+}
+
+/// A folder as a reply names it: `/` throughout, so it opens as given on Windows too.
+fn shown(path: &Path) -> String {
+    let text = path.display().to_string();
+    text.strip_prefix(r"\\?\")
+        .unwrap_or(&text)
+        .replace('\\', "/")
 }
 
 fn clip(text: &str) -> String {
@@ -666,4 +822,47 @@ fn write_result(
     fs::write(&temp, json::stringify(&Value::object(entries)))
         .map_err(|error| error.to_string())?;
     fs::rename(&temp, &path).map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Field report 2026-12-17: with no test named, a fault's own crate is what a reviewer runs by
+    /// hand. In a cargo workspace whose suite is the plain `cargo test`, a fault in a member runs
+    /// `cargo test -p <member>`; any other suite, or a single crate, is left as it is.
+    #[test]
+    fn a_fault_in_a_workspace_member_runs_that_members_tests() {
+        let dir = crate::testdir::TempDir::new("faults-member");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("crates/alpha/src/deep")).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("crates/alpha/Cargo.toml"),
+            "[package]\nname = \"alpha-core\"\nversion = \"0.1.0\"\n\n[dependencies]\nname = \"x\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            member_of(&dir, "crates/alpha/src/deep/a.rs", "cargo test").as_deref(),
+            Some("alpha-core")
+        );
+        assert_eq!(member_of(&dir, "crates/alpha/src/a.rs", "cargo test -p x"), None);
+        assert_eq!(member_of(&dir, "build.rs", "cargo test"), None);
+        assert_eq!(
+            scoped("cargo test", &["alpha-core", "beta"]),
+            "cargo test -p alpha-core -p beta"
+        );
+        // A single crate: the suite is already its tests.
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"one\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        assert_eq!(member_of(&dir, "crates/alpha/src/a.rs", "cargo test"), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
