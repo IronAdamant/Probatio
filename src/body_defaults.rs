@@ -843,11 +843,9 @@ fn find_named_arrow_head<'a>(
             _ => {}
         }
     }
-    let slice = text[stmt_start..arrow].trim();
-    if is_named_arrow_decl(slice) && slice.contains('=') {
-        return Some(slice);
-    }
-    // Semicolon-less (ASI) preceding statement on an earlier line: try from each top-level line.
+    // Prefer the last top-level declaration line before `arrow` so semicolon-less (ASI)
+    // preceding statements (`export const a = () => { ... }\nexport const b = ...`) do not
+    // merge into `b`'s header.
     let mut rel_depth = 0i32;
     let mut candidate_start = None;
     for (idx, byte) in bytes[stmt_start..arrow].iter().enumerate() {
@@ -867,7 +865,11 @@ fn find_named_arrow_head<'a>(
             _ => {}
         }
     }
-    candidate_start.map(|pos| text[pos..arrow].trim())
+    if let Some(pos) = candidate_start {
+        return Some(text[pos..arrow].trim());
+    }
+    let slice = text[stmt_start..arrow].trim();
+    (is_named_arrow_decl(slice) && slice.contains('=')).then_some(slice)
 }
 
 fn is_named_arrow_decl(head: &str) -> bool {
@@ -1975,11 +1977,13 @@ export const multiArrow = (x: number): {
   return { a: x, b: String(x) };
 };
 export const noSemi = () => { return 1; }
-const nextArrow = (x: number) => { return x + 1; }
+export const nextTypedArrow = (x: number): { v: number } => { return { v: x }; }
+const noSemiCall = helper(1)
+export const typedAfterCall = (x: number): number => { return x + 2; }
 ";
-        let changed: Vec<u32> = (1..=45).collect();
+        let changed: Vec<u32> = (1..=50).collect();
         let found = body_defaults("src/user.ts", ts, &changed);
-        assert_eq!(found.len(), 14, "{found:?}");
+        assert_eq!(found.len(), 15, "{found:?}");
         for m in &found {
             assert!(
                 m.original.contains("return "),
@@ -1990,7 +1994,8 @@ const nextArrow = (x: number) => { return x + 1; }
                 !m.original.contains("name: string")
                     && !m.original.contains("a: number")
                     && !m.original.contains("ok: boolean")
-                    && !m.original.contains("v: T"),
+                    && !m.original.contains("v: T")
+                    && !m.original.contains("v: number"),
                 "mutated return type instead of body: {}",
                 m.original
             );
@@ -2009,8 +2014,19 @@ const nextArrow = (x: number) => { return x + 1; }
             .find(|m| m.original.contains("String(x)"))
             .unwrap();
         assert_eq!(ma.replacement, "{ return undefined as never; }");
-        // noSemi must still be mutated despite semicolon-less arrow on the next line.
+        // ASI: noSemi, nextTypedArrow, and typedAfterCall must each keep their own return-type default.
         assert!(found.iter().any(|m| m.original.contains("return 1;")));
+        let nt = found
+            .iter()
+            .filter(|m| m.original.contains("{ v: x }"))
+            .nth(1)
+            .expect("nextTypedArrow body mutant");
+        assert_eq!(nt.replacement, "{ return undefined as never; }");
+        let tc = found
+            .iter()
+            .find(|m| m.original.contains("return x + 2;"))
+            .expect("typedAfterCall body mutant");
+        assert_eq!(tc.replacement, "{ return 0; }");
     }
 
     /// Finding 5 (2026-12-16): Java and C# `if (a > limit()) { ... }` inside a method or snippet
