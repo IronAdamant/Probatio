@@ -26,7 +26,8 @@ Single std-only Rust crate (`src/` + `schemas/` + `embed/` + `tests/`):
 | `src/git_util.rs`, `src/worktree.rs`, `src/slots.rs` | Universal `--no-optional-locks` git helpers, `run.json`/`receipt.json` provenance via private temp `GIT_INDEX_FILE` + `GIT_OBJECT_DIRECTORY`, cached worktree slots & `targetDir` copying |
 | `src/patch.rs`, `src/faults.rs`, `src/table.rs`, `src/tally.rs`, `src/report.rs` | `mutate_patch` diffs and seeded `faults`, paste-ready markdown `table`, tallying |
 | `src/memory.rs`, `src/equivalent.rs`, `src/ledger.rs`, `src/golden.rs`, `src/sealed.rs`, `src/matrix_cmd.rs`, `src/queue.rs`, `src/verify.rs` | 3-way survivor triage (`findings add`), equivalence matching, ledger/golden/sealed/queue/verify commands |
-| `tests/` | `cli.rs`, `jobs.rs`, `lanes.rs`, `no_legacy.rs`, `registry_listing.rs`, `section2_evolution.rs` |
+| `src/velum/crypto.rs`, `src/hash.rs` | Verbatim embedded Velum core SHA-256 (`velum embed-check src/velum`, pinned in `tests/velum_copy.rs`) and mutant-id hash wrappers |
+| `tests/` | `cli.rs`, `jobs.rs`, `lanes.rs`, `no_legacy.rs`, `registry_listing.rs`, `section2_evolution.rs`, `velum_copy.rs` |
 
 ---
 
@@ -76,6 +77,7 @@ cargo build --release --locked
 
 Key targeted suites:
 - `cargo test --locked --test section2_evolution` (provenance, skips, triage, polyglot defaults, MC/DC, suppressions)
+- `cargo test --locked --test velum_copy` (pinned hash of verbatim embedded `src/velum/crypto.rs`)
 - `cargo test --locked --test registry_listing --test no_legacy` (version parity, no-legacy, startup speed floor)
 - `cargo test --locked --lib mcp::tests` (`tools/list` budget & `AGENTS.md`/`README.md` group-block guard)
 

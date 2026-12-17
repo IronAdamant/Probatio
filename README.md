@@ -41,6 +41,7 @@ Probatio (`v0.13.0`, envelope `schemaVersion: 2`) is a single std-only Rust crat
 
 - **Runtime requirements:** `git` and the target project's own test runner. On Windows, shell suite commands automatically resolve Git for Windows' `sh.exe` from `git.exe` (never WSL's `System32\bash.exe`).
 - **Non-contending git operations:** Every production `git` subprocess runs via `git_util::git_cmd` with `--no-optional-locks` and `GIT_OPTIONAL_LOCKS=0`, so read-only queries never contend on `.git/index.lock`.
+- **Shared Velum crypto core:** SHA-256 hashing (`src/hash.rs`) is backed by a verbatim subset copy of Velum's `crypto.rs` in `src/velum/crypto.rs` (pinned in `tests/velum_copy.rs` and checked via `velum embed-check src/velum`).
 - **Isolated execution:** Mutant runs execute in reusable per-worker git worktrees (or temp copies outside git) under Probatio's cache directory (`PROBATIO_CACHE_DIR`, else `%LOCALAPPDATA%\probatio`, `~/Library/Caches/probatio`, or `~/.cache/probatio`) at `<cache>/<8 hex>/<slot>/t` with an isolated Cargo target folder at `.../b`. On Windows, paths approaching 260 characters are refused before creation with a `PROBATIO_CACHE_DIR` fix.
 - **AI Agent Contract:** See [AGENTS.md](AGENTS.md) for the complete module map, invariants, schemas, and operational rules.
 

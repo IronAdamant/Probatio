@@ -19,7 +19,8 @@ Added:
 
 Changed:
 
-- Baselines that pass with skipped or ignored tests (at least one test executed) now proceed to mutation by default and report `skipped` / `skipped_tests` / `skipped_more` rather than refusing; passing `--strict-skips` (`strict_skips: true`) restores strict skip refusal. Zero-test baselines (`0 passed, 0 failed`) still refuse.
+- Baselines that pass with skipped or ignored tests (at least one test executed) now proceed to mutation by default and report `skipped` / `skipped_tests` / `skipped_more` rather than refusing; passing `--strict-skips` (`strict_skips: true`) restores strict skip refusal. Zero-test baselines (`0 passed, 0 failed`) still refuse across `mutate diff`, `mutate run`, `seed_faults`, and `mutate patch`.
+- SHA-256 hashing (`src/hash.rs`) now delegates to the verbatim embedded Velum core module `src/velum/crypto.rs`, verified by `tests/velum_copy.rs` and `velum embed-check src/velum`.
 
 Fixed:
 

@@ -39,6 +39,7 @@ pub mod testcode;
 #[cfg(test)]
 pub mod testdir;
 pub mod tool_ledger;
+pub mod velum;
 pub mod verify;
 pub mod worktree;
 
