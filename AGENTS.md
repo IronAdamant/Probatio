@@ -1,6 +1,6 @@
 # Probatio — Agent Contract (`AGENTS.md`)
 
-Probatio is the single-owner **mutation testing & seeded-fault verification** tool in the IronAdamant suite. It answers whether a project's existing test suite would actually fail if changed lines were subtly wrong, and emits commit/tree provenance (`run/run.json`) and Contract 1 `tool_ledger` records consumed by [Adsertio](https://github.com/IronAdamant/Adsertio) and fronted by [Mem-Harness](https://github.com/IronAdamant/Mem-Harness).
+Probatio is the single-owner **mutation testing & seeded-fault verification** tool in the IronAdamant suite. It answers whether a project's existing test suite would actually fail if changed lines were subtly wrong, and emits commit/tree provenance (`run/run.json`, `receipt.json`) and `tool_ledger` records consumed by [Adsertio](https://github.com/IronAdamant/Adsertio) and fronted by [Mem-Harness](https://github.com/IronAdamant/Mem-Harness).
 
 The shipped program is the Rust binary (`cargo build --locked` writes it; `cargo test --locked` runs its suite). The TypeScript CLI was replaced by this rewrite; changelog entries through 0.3.0 and notes in `docs/` other than `docs/releasing.md` describe the legacy TypeScript program and must not be treated as the current contract. The crate version is 0.13.0, and the MCP server reports it. Read any command's exact schema from `schemas/` or `probatio schema <command>`. A changed `schemaVersion` (currently `2`) means a field moved.
 
@@ -50,7 +50,7 @@ Single std-only Rust crate (`src/` + `schemas/` + `embed/` + `tests/`):
 
 ---
 
-## Section 2 Features & Schemas (`v0.13.0`)
+## Features & Schemas (`v0.13.0`)
 
 - **Baseline test checks & skipped tests (`src/decide.rs`):** `judge_baseline` refuses zero-test baselines (`NoReport`) across Cargo/libtest, Go, pytest, Jest/Vitest, and TAP. Passing baselines with skipped or ignored tests proceed to mutation and report `skipped`, `skipped_tests` (up to 10 names), and `skipped_more`; `--strict-skips` / `strict_skips: true` refuses skips (`UnexpectedSkips`).
 - **Provenance in `run/run.json` and `<out>/receipt.json` (`src/git_util.rs`):** `run.json` stamps `git_commit`, `git_tree`, and `timestamp`; `<out>/receipt.json` adds `complete`, `baseline_passed`, `killed`, `survived`, and `skipped`.
@@ -75,7 +75,7 @@ cargo build --release --locked
 ```
 
 Key targeted suites:
-- `cargo test --locked --test section2_evolution` (all Section 2 contracts)
+- `cargo test --locked --test section2_evolution` (provenance, skips, triage, polyglot defaults, MC/DC, suppressions)
 - `cargo test --locked --test registry_listing --test no_legacy` (version parity, no-legacy, startup speed floor)
 - `cargo test --locked --lib mcp::tests` (`tools/list` budget & `AGENTS.md`/`README.md` group-block guard)
 

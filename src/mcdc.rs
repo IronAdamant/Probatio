@@ -194,9 +194,13 @@ pub(crate) fn is_cpp_rvalue_ref(text: &str, code: &[bool], index: usize) -> bool
     if after_start >= bytes.len() {
         return true;
     }
+    let lhs_ident = last_ident(before).map(|(word, _)| word);
     let next_byte = bytes[after_start];
     if matches!(next_byte, b')' | b',' | b'>' | b';' | b'=' | b'{')
         || (next_byte == b'-' && bytes.get(after_start + 1) == Some(&b'>'))
+        || (next_byte == b'.'
+            && bytes.get(after_start + 1) == Some(&b'.')
+            && bytes.get(after_start + 2) == Some(&b'.'))
     {
         return true;
     }
@@ -259,7 +263,11 @@ pub(crate) fn is_cpp_rvalue_ref(text: &str, code: &[bool], index: usize) -> bool
                                 return true;
                             }
                         }
-                        if ch == b';' && has_decl_before_name(&text[..callee_start]) {
+                        if ch == b';'
+                            && (has_decl_before_name(&text[..callee_start])
+                                || lhs_ident == Some(callee)
+                                || is_inside_class_ctor(text, bytes, code, callee_start, callee))
+                        {
                             return true;
                         }
                     }
@@ -354,8 +362,69 @@ fn has_decl_before_name(prefix: &str) -> bool {
     };
     !matches!(
         word,
-        "return" | "throw" | "co_return" | "co_yield" | "co_await" | "delete" | "new" | "case"
+        "return"
+            | "throw"
+            | "co_return"
+            | "co_yield"
+            | "co_await"
+            | "delete"
+            | "new"
+            | "case"
+            | "else"
+            | "do"
+            | "try"
+            | "goto"
     )
+}
+
+/// True when `callee` at `callee_start` is a constructor declaration inside `class <callee>` or
+/// `struct <callee>` (e.g. `struct Box { Box(Payload&& p); };` or `public: Box(Payload&& p);`).
+fn is_inside_class_ctor(
+    text: &str,
+    bytes: &[u8],
+    code: &[bool],
+    callee_start: usize,
+    callee: &str,
+) -> bool {
+    let mut depth = 0i32;
+    let mut i = callee_start;
+    while i > 0 {
+        i -= 1;
+        if !code[i] {
+            continue;
+        }
+        match bytes[i] {
+            b'}' => depth += 1,
+            b'{' => {
+                if depth == 0 {
+                    let before_brace = text[..i].trim_end();
+                    let decl_start = before_brace
+                        .rfind([';', '}'])
+                        .map(|pos| pos + 1)
+                        .unwrap_or(0);
+                    let header = before_brace[decl_start..].trim();
+                    // Strip optional base-class list `: public Base` before `{`.
+                    let head = header.split(':').next().unwrap_or(header).trim_end();
+                    let head = head
+                        .strip_suffix("final")
+                        .map(str::trim_end)
+                        .unwrap_or(head);
+                    if let Some((class_name, name_start)) = last_ident(head) {
+                        if class_name == callee {
+                            let before_name = head[..name_start].trim_end();
+                            if let Some((kw, _)) = last_ident(before_name) {
+                                return matches!(kw, "struct" | "class");
+                            }
+                        }
+                    }
+                    return false;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn last_ident(text: &str) -> Option<(&str, usize)> {
@@ -870,8 +939,17 @@ void sink(T&& value) {
         (void)item;
     }
 }
+template <typename... Args>
+void variadic(Args&&... args) {
+    (void)sizeof...(args);
+}
+struct Mover {
+    Mover(Mover&& other);
+};
 struct Box {
+    public:
     Box(Box&& other) noexcept = default;
+    Box(Mover&& payload);
     void take(const Box&& b);
     void run() const && noexcept {}
 };
@@ -879,7 +957,7 @@ auto fn = [](Box&& b) { return &b; };
 bool check(bool a, bool b) {
     if (a && b) {
         return true;
-    }
+    } else sink_bool(a && b);
     return a && b;
 }
 ";
@@ -888,28 +966,35 @@ bool check(bool a, bool b) {
             .iter()
             .map(|m| (m.line, m.original.as_str()))
             .collect();
-        // Only lines 16 (`if (a && b)`) and 19 (`return a && b;`) should yield MC/DC clauses.
+        // Only lines 25 (`if (a && b)`), 27 (`else sink_bool(a && b);`), and 28 (`return a && b;`) should yield MC/DC clauses.
         assert_eq!(
             cpp_lines,
             vec![
-                (16, "a"),
-                (16, "a"),
-                (16, "b"),
-                (16, "b"),
-                (19, "a"),
-                (19, "a"),
-                (19, "b"),
-                (19, "b"),
+                (25, "a"),
+                (25, "a"),
+                (25, "b"),
+                (25, "b"),
+                (27, "a"),
+                (27, "a"),
+                (27, "b"),
+                (27, "b"),
+                (28, "a"),
+                (28, "a"),
+                (28, "b"),
+                (28, "b"),
             ],
             "unexpected C++ rvalue-ref mutants: {cpp_lines:?}"
         );
         let cpp_core = crate::operators::scan("src/box.cpp", cpp, false);
-        assert!(
-            cpp_core
-                .iter()
-                .filter(|m| m.original == "&&")
-                .all(|m| matches!(m.line, 16 | 19)),
-            "core && operator mutated C++ rvalue ref: {cpp_core:?}"
+        let core_and_lines: Vec<u32> = cpp_core
+            .iter()
+            .filter(|m| m.original == "&&")
+            .map(|m| m.line)
+            .collect();
+        assert_eq!(
+            core_and_lines,
+            vec![25, 27, 28],
+            "core && operator mismatched C++ boolean vs rvalue ref: {cpp_core:?}"
         );
     }
 }

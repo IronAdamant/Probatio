@@ -134,6 +134,7 @@ const TOOLS: &[ToolSpec] = &[
             Prop { key: "reverse", kind: Kind::Bool, help: "Apply the diff in reverse (a fix's own diff undoes it)." },
             Prop { key: "suiteCommand", kind: Kind::Str, help: "Test command. Default: .probatio.json, else found from the package." },
             Prop { key: "timeoutMs", kind: Kind::Int, help: CLOCK_HELP },
+            Prop { key: "maxMinutes", kind: Kind::Int, help: "Overall limit for faults, min." },
             Prop { key: "confirm", kind: Kind::Bool, help: "Rerun a kill twice to confirm it. Default true." },
             Prop { key: "lowPriority", kind: Kind::Bool, help: LOW_PRIORITY_HELP },
             Prop { key: "worktree_root", kind: Kind::Str, help: WORKTREE_HELP },

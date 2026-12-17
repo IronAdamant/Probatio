@@ -44,7 +44,7 @@ Probatio (`v0.13.0`, envelope `schemaVersion: 2`) is a single std-only Rust crat
 - **Isolated execution:** Mutant runs execute in reusable per-worker git worktrees (or temp copies outside git) under Probatio's cache directory (`PROBATIO_CACHE_DIR`, else `%LOCALAPPDATA%\probatio`, `~/Library/Caches/probatio`, or `~/.cache/probatio`) at `<cache>/<8 hex>/<slot>/t` with an isolated Cargo target folder at `.../b`. On Windows, paths approaching 260 characters are refused before creation with a `PROBATIO_CACHE_DIR` fix.
 - **AI Agent Contract:** See [AGENTS.md](AGENTS.md) for the complete module map, invariants, schemas, and operational rules.
 
-### What's New in Section 2 (`v0.13.0`)
+### Highlights (`v0.13.0`)
 
 1. **Multi-runner baseline test checks (`decide::judge_baseline`):** Refuses zero-test baselines (`NoReport`) across Cargo/libtest, Go, pytest, Jest/Vitest, and TAP. Passing suites with skipped or ignored tests are mutated and report `skipped`, `skipped_tests` (up to 10 names), and `skipped_more`; pass `--strict-skips` (`strict_skips: true`) to refuse skips.
 2. **Working-tree provenance (`git_util::compute_provenance`):** Every run stamps `git_commit`, `git_tree`, and `timestamp` into `run/run.json` and writes `<out>/receipt.json` (`git_tree`, `complete`, `baseline_passed`, `killed`, `survived`, `skipped`). For dirty working trees, `git_tree` is hashed via a private temporary `GIT_INDEX_FILE` and `GIT_OBJECT_DIRECTORY` (reading the repo's real objects via `GIT_ALTERNATE_OBJECT_DIRECTORIES`) so nothing is written to `.git/index` or `.git/objects`.

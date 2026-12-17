@@ -549,7 +549,7 @@ fn ts_js_body_defaults(file: &str, text: &str, changed: &[u32]) -> Vec<Mutant> {
         let Some(close_brace) = match_delim(bytes, &code, brace, b'{', b'}') else {
             continue;
         };
-        if text[close_brace + 1..].trim_start().starts_with("=>") {
+        if ts_after_arrow_type_literal(text, bytes, &code, close_brace + 1) {
             continue;
         }
         let before = text[..arrow].trim_end();
@@ -768,8 +768,8 @@ fn find_ts_signature_body<'a>(
 }
 
 /// True when `{` at `brace_pos` inside a TypeScript signature starts an object type literal
-/// (e.g. `: { name: string }`, `| { ok: boolean }`, `& { id: number }`, `=> { x: number }`)
-/// rather than the function body.
+/// (e.g. `: { name: string }`, `| { ok: boolean }`, `& { id: number }`, `? { a: number }`,
+/// `=> { x: number }`) rather than the function body.
 fn ts_brace_is_type_literal(
     text: &str,
     bytes: &[u8],
@@ -783,7 +783,7 @@ fn ts_brace_is_type_literal(
         if !code[back] || bytes[back].is_ascii_whitespace() {
             continue;
         }
-        if matches!(bytes[back], b':' | b'|' | b'&') {
+        if matches!(bytes[back], b':' | b'|' | b'&' | b'?') {
             return true;
         }
         if bytes[back] == b'>' && back > sig_start && bytes[back - 1] == b'=' && code[back - 1] {
@@ -817,11 +817,119 @@ fn ts_brace_is_type_literal(
     false
 }
 
+/// True when `close_brace + 1` after `=> { ... }` continues as a TypeScript return-type suffix
+/// leading into the outer arrow's `=>` (e.g. `(): () => { ok: boolean } | null => { ... }`,
+/// `(): () => { a: number }[] => { ... }`, `(): () => { a: number } & Extra => { ... }`).
+fn ts_after_arrow_type_literal(text: &str, bytes: &[u8], code: &[bool], mut pos: usize) -> bool {
+    while pos < bytes.len() {
+        while pos < bytes.len() && (!code[pos] || bytes[pos].is_ascii_whitespace()) {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            return false;
+        }
+        if bytes[pos] == b'='
+            && bytes.get(pos + 1) == Some(&b'>')
+            && code.get(pos + 1) == Some(&true)
+        {
+            return true;
+        }
+        match bytes[pos] {
+            b'|' | b'&' | b'?' | b':' => pos += 1,
+            b'[' => {
+                let Some(close) = match_delim(bytes, code, pos, b'[', b']') else {
+                    return false;
+                };
+                pos = close + 1;
+            }
+            b'(' => {
+                let Some(close) = match_delim(bytes, code, pos, b'(', b')') else {
+                    return false;
+                };
+                pos = close + 1;
+            }
+            b'{' => {
+                let Some(close) = match_delim(bytes, code, pos, b'{', b'}') else {
+                    return false;
+                };
+                pos = close + 1;
+            }
+            b'<' => {
+                let Some(close) = match_delim(bytes, code, pos, b'<', b'>') else {
+                    return false;
+                };
+                pos = close + 1;
+            }
+            byte if byte.is_ascii_alphanumeric()
+                || byte == b'_'
+                || byte == b'$'
+                || byte == b'.' =>
+            {
+                let start = pos;
+                while pos < bytes.len()
+                    && code[pos]
+                    && (bytes[pos].is_ascii_alphanumeric()
+                        || matches!(bytes[pos], b'_' | b'$' | b'.'))
+                {
+                    pos += 1;
+                }
+                if matches!(
+                    &text[start..pos],
+                    "const" | "let" | "var" | "export" | "function" | "class" | "return"
+                ) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
 fn extract_arrow_return_type(rhs: &str) -> &str {
-    let Some(close_paren) = rhs.rfind(')') else {
+    let trimmed = rhs.trim_start();
+    let trimmed = trimmed
+        .strip_prefix("async")
+        .map(str::trim_start)
+        .unwrap_or(trimmed);
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    let mut angle = 0i32;
+    let mut open = None;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'<' => angle += 1,
+            b'>' if angle > 0 => angle -= 1,
+            b'(' if angle == 0 => {
+                open = Some(i);
+                break;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let Some(open) = open else {
         return "";
     };
-    let tail = rhs[close_paren + 1..].trim();
+    let mut depth = 0i32;
+    let mut close_paren = None;
+    for (pos, byte) in bytes.iter().enumerate().skip(open) {
+        match byte {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close_paren = Some(pos);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(close_paren) = close_paren else {
+        return "";
+    };
+    let tail = trimmed[close_paren + 1..].trim();
     tail.strip_prefix(':').map(str::trim).unwrap_or("")
 }
 
@@ -1765,10 +1873,16 @@ class Repo {
 export const arrowUser = (id: string): () => { name: string } => {
   return () => ({ name: id });
 };
+export function getConditional<T>(x: T): T extends string ? { a: number } : { b: string } {
+  return (typeof x === 'string' ? { a: 1 } : { b: 'x' }) as never;
+}
+export const arrowFnUnion = (): () => { ok: boolean } | null => {
+  return () => ({ ok: true });
+};
 ";
-        let changed: Vec<u32> = (1..=18).collect();
+        let changed: Vec<u32> = (1..=25).collect();
         let found = body_defaults("src/user.ts", ts, &changed);
-        assert_eq!(found.len(), 5, "{found:?}");
+        assert_eq!(found.len(), 7, "{found:?}");
         for m in &found {
             assert!(
                 m.original.contains("return "),
@@ -1776,13 +1890,16 @@ export const arrowUser = (id: string): () => { name: string } => {
                 m.original
             );
             assert!(
-                !m.original.contains("name: string"),
+                !m.original.contains("name: string")
+                    && !m.original.contains("a: number")
+                    && !m.original.contains("ok: boolean"),
                 "mutated return type instead of body: {}",
                 m.original
             );
         }
         assert_eq!(found[0].replacement, "{ return undefined as never; }");
         assert_eq!(found[1].replacement, "{ return null; }");
+        assert_eq!(found[5].replacement, "{ return null; }");
     }
 
     /// Finding 5 (2026-12-16): Java and C# `if (a > limit()) { ... }` inside a method or snippet

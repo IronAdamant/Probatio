@@ -2557,6 +2557,9 @@ pub(crate) fn score_patch(call: &PatchCall) -> Result<PatchScore, String> {
             if call.strict_skips && count > 0 {
                 return Err("The baseline suite skipped or ignored tests (--strict-skips). Nothing was scored. Remove --strict-skips (strict_skips) to score with skips reported, or unskip the tests.".into());
             }
+            if stats.ran_no_tests {
+                return Err("The suite ran 0 tests with the diff not applied yet, so the diff cannot be scored. Check --tests names or unskip tests, then make the same call.".into());
+            }
             (count, stats.skipped_tests)
         }
         None => (0, Vec::new()),
@@ -2747,6 +2750,9 @@ pub(crate) fn score_faults(
             let count = stats.skipped.unwrap_or(0);
             if call.strict_skips && count > 0 {
                 return Err("The tests skipped or ignored tests with no fault seeded (--strict-skips). Nothing was scored. Remove --strict-skips (strict_skips) to score with skips reported, or unskip the tests.".into());
+            }
+            if stats.ran_no_tests {
+                return Err("The tests ran 0 tests with no fault seeded. Nothing was scored. Check --tests names or unskip tests, then make the same call.".into());
             }
             (count, stats.skipped_tests)
         }

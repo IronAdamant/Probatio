@@ -282,6 +282,15 @@ pub fn run(
     } = match finished {
         Ok(done) => done,
         Err(message) => {
+            let provenance = match crate::worktree::toplevel(package) {
+                Some(top) => crate::git_util::compute_provenance(&top, None),
+                None => crate::git_util::Provenance {
+                    git_commit: None,
+                    git_tree: None,
+                    timestamp: crate::git_util::unix_timestamp(),
+                },
+            };
+            let _ = crate::git_util::write_receipt(&out, &provenance, false, false, 0, 0, 0);
             return Envelope::new(
                 false,
                 COMMAND,

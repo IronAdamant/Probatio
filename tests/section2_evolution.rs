@@ -230,6 +230,125 @@ fn baseline_with_ignored_tests_is_mutated_by_default_and_refused_under_strict_sk
         .and_then(Value::as_str)
         .unwrap_or("");
     assert!(summary.contains("Nothing was mutated"), "{summary}");
+
+    // `mutate patch --faults` and `--patch` must ALSO refuse 0-executed baselines (all ignored
+    // or unmatched --tests filter) and write receipt.json with baseline_passed: false.
+    let faults = r#"[{"file":"src/a.rs","line":2,"replacement":"    n > 999"}]"#;
+    let zero_suite = "echo 'running 1 test'; echo 'test only_ignored ... ignored'; echo 'test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out'";
+    let out_fault_zero = dir.join(".probatio/faults-zero");
+    let (code_fz, env_fz) = run_probatio(
+        &[
+            "mutate",
+            "patch",
+            "--package",
+            dir.to_str().unwrap(),
+            "--out",
+            out_fault_zero.to_str().unwrap(),
+            "--faults",
+            faults,
+            "--suite-command",
+            zero_suite,
+            "--no-confirm",
+        ],
+        &dir,
+    );
+    assert_ne!(code_fz, 0, "{env_fz:?}");
+    assert_eq!(env_fz.get("ok").and_then(Value::as_bool), Some(false));
+    assert!(
+        env_fz
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .contains("ran 0 tests"),
+        "{env_fz:?}"
+    );
+    let fz_receipt =
+        json::parse(&fs::read_to_string(out_fault_zero.join("receipt.json")).unwrap()).unwrap();
+    assert_eq!(
+        fz_receipt.get("baseline_passed").and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        fz_receipt.get("complete").and_then(Value::as_bool),
+        Some(false)
+    );
+
+    let diff_text = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,3 +1,3 @@\n pub fn ok(n: i32) -> bool {\n-    n >= 1\n+    n > 999\n }\n";
+    let diff_file = dir.join("seed.diff");
+    fs::write(&diff_file, diff_text).unwrap();
+    let (code_pz, env_pz) = run_probatio(
+        &[
+            "mutate",
+            "patch",
+            "--package",
+            dir.to_str().unwrap(),
+            "--patch",
+            diff_file.to_str().unwrap(),
+            "--suite-command",
+            zero_suite,
+            "--no-confirm",
+        ],
+        &dir,
+    );
+    assert_ne!(code_pz, 0, "{env_pz:?}");
+    assert_eq!(env_pz.get("ok").and_then(Value::as_bool), Some(false));
+    assert!(
+        env_pz
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .contains("ran 0 tests"),
+        "{env_pz:?}"
+    );
+
+    // `mutate patch --faults` with passing + ignored tests succeeds and reports skipped_tests,
+    // and refuses under --strict-skips.
+    let out_fault_ok = dir.join(".probatio/faults-skip-ok");
+    let (code_fo, env_fo) = run_probatio(
+        &[
+            "mutate",
+            "patch",
+            "--package",
+            dir.to_str().unwrap(),
+            "--out",
+            out_fault_ok.to_str().unwrap(),
+            "--faults",
+            faults,
+            "--suite-command",
+            suite,
+            "--no-confirm",
+        ],
+        &dir,
+    );
+    assert_eq!(code_fo, 0, "{env_fo:?}");
+    assert_eq!(env_fo.get("ok").and_then(Value::as_bool), Some(true));
+    assert_eq!(env_fo.get("skipped").and_then(Value::as_int), Some(1));
+    assert_eq!(
+        env_fo
+            .get("skipped_tests")
+            .map(json::stringify_compact)
+            .as_deref(),
+        Some(r#"["slow::ignored_case"]"#)
+    );
+    let (code_fs, env_fs) = run_probatio(
+        &[
+            "mutate",
+            "patch",
+            "--package",
+            dir.to_str().unwrap(),
+            "--out",
+            dir.join(".probatio/faults-skip-strict").to_str().unwrap(),
+            "--faults",
+            faults,
+            "--suite-command",
+            suite,
+            "--strict-skips",
+            "--no-confirm",
+        ],
+        &dir,
+    );
+    assert_ne!(code_fs, 0, "{env_fs:?}");
+    assert_eq!(env_fs.get("ok").and_then(Value::as_bool), Some(false));
     let _ = fs::remove_dir_all(&dir);
 }
 
