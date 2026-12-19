@@ -102,6 +102,17 @@ pub fn path_limit_refusal(tree: &Path, longest: &str, windows: bool) -> Option<S
     ))
 }
 
+/// Explicit `unlock()` on drop so a Unix `flock` is released immediately even
+/// if another thread is mid-`fork()` (e.g. `process_group(0)`) and briefly
+/// holds an inherited fd until `exec()` closes `O_CLOEXEC`.
+struct LockGuard(fs::File);
+
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// One worker's tree and target directory. Dropping it removes the tree and frees the slot.
 pub struct Slot {
     pub dir: PathBuf,
@@ -119,7 +130,7 @@ pub struct Slot {
     /// What `seed` did, when this run's build folder was started from a cargo target folder.
     pub seeded: Option<Seeded>,
     /// Held open for the slot's life: the lock.
-    _lock: fs::File,
+    _lock: LockGuard,
 }
 
 /// Take `count` free slots for `source` (the git top level, or the package with no git). A slot
@@ -164,7 +175,7 @@ pub fn acquire(source: &Path, git: bool, count: usize) -> Result<Vec<Slot>, Stri
 /// An exclusive lock on `<slot>/lock`, held for as long as the returned file is open. The
 /// operating system releases it when the process ends, however it ends, so a slot whose lock can
 /// be taken is free, and a slot left by a killed run is free again at once.
-fn take_lock(dir: &Path) -> Option<fs::File> {
+fn take_lock(dir: &Path) -> Option<LockGuard> {
     let file = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -173,7 +184,7 @@ fn take_lock(dir: &Path) -> Option<fs::File> {
         .open(dir.join("lock"))
         .ok()?;
     file.try_lock().ok()?;
-    Some(file)
+    Some(LockGuard(file))
 }
 
 impl Slot {
@@ -1208,7 +1219,7 @@ pub fn target_fits(from: &Path, checkout: &Path) -> Result<bool, String> {
 /// A shared lock on each cargo lock file of a profile folder, waiting while a cargo holds one to
 /// compile there (cargo 1.9x holds `.cargo-build-lock`; older cargo holds `.cargo-lock`). The
 /// files are opened read-only; the locks go when the returned files are dropped.
-fn lock_profile(dir: &Path, deadline: std::time::Instant) -> Result<Vec<fs::File>, String> {
+fn lock_profile(dir: &Path, deadline: std::time::Instant) -> Result<Vec<LockGuard>, String> {
     let mut held = Vec::new();
     for name in [".cargo-build-lock", ".cargo-lock"] {
         let path = dir.join(name);
@@ -1231,7 +1242,7 @@ fn lock_profile(dir: &Path, deadline: std::time::Instant) -> Result<Vec<fs::File
                 Err(fs::TryLockError::Error(_)) => break,
             }
         }
-        held.push(file);
+        held.push(LockGuard(file));
     }
     Ok(held)
 }

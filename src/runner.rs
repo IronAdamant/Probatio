@@ -2712,6 +2712,12 @@ pub(crate) fn score_faults(
         .saturating_mul(10)
         .max(Duration::from_secs(1800));
     let (clock, baseline_cut) = match left() {
+        Some(left) if left.is_zero() => {
+            return Err(
+                "The tests with no fault seeded did not finish within the overall limit (maxMinutes; 0 s were left). Nothing was scored. Raise maxMinutes, or name fewer tests."
+                    .into(),
+            );
+        }
         Some(left) if left < clock => (left, true),
         _ => (clock, false),
     };
