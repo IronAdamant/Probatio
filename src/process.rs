@@ -511,28 +511,100 @@ pub fn kill_tree(pid: u32) {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn unix_pid_ppid_pairs() -> Vec<(u32, u32)> {
+    const PROC_PIDTBSDINFO: i32 = 3;
+    const BSDINFO_WORDS: usize = 34; // sizeof(struct proc_bsdinfo) == 136 bytes
+    const BSDINFO_BYTES: i32 = (BSDINFO_WORDS * std::mem::size_of::<u32>()) as i32;
+    unsafe extern "C" {
+        fn proc_listallpids(buffer: *mut std::ffi::c_void, buffersize: i32) -> i32;
+        fn proc_pidinfo(
+            pid: i32,
+            flavor: i32,
+            arg: u64,
+            buffer: *mut std::ffi::c_void,
+            buffersize: i32,
+        ) -> i32;
+    }
+    let hint = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
+    if hint <= 0 {
+        return Vec::new();
+    }
+    let mut cap = (hint as usize).saturating_add(128);
+    let mut pids = vec![0i32; cap];
+    let mut count = unsafe {
+        proc_listallpids(
+            pids.as_mut_ptr().cast(),
+            (cap * std::mem::size_of::<i32>()) as i32,
+        )
+    };
+    if count <= 0 {
+        return Vec::new();
+    }
+    if (count as usize) >= cap {
+        cap = (count as usize).saturating_mul(2).max(cap + 256);
+        pids.resize(cap, 0);
+        count = unsafe {
+            proc_listallpids(
+                pids.as_mut_ptr().cast(),
+                (cap * std::mem::size_of::<i32>()) as i32,
+            )
+        };
+        if count <= 0 {
+            return Vec::new();
+        }
+    }
+    let filled = (count as usize).min(pids.len());
+    let mut pairs = Vec::with_capacity(filled);
+    let mut buf = [0u32; BSDINFO_WORDS];
+    for &pid in &pids[..filled] {
+        if pid <= 0 {
+            continue;
+        }
+        let n = unsafe {
+            proc_pidinfo(
+                pid,
+                PROC_PIDTBSDINFO,
+                0,
+                buf.as_mut_ptr().cast(),
+                BSDINFO_BYTES,
+            )
+        };
+        // `pbi_pid` is `u32` at byte offset 12 (`buf[3]`), `pbi_ppid` at byte offset 16 (`buf[4]`).
+        if n >= 20 {
+            pairs.push((buf[3], buf[4]));
+        }
+    }
+    pairs
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn unix_pid_ppid_pairs() -> Vec<(u32, u32)> {
+    let table = Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid="])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default();
+    table
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line
+                .split_whitespace()
+                .filter_map(|field| field.parse::<u32>().ok());
+            Some((fields.next()?, fields.next()?))
+        })
+        .collect()
+}
+
 /// Stop `pid` and every descendant, including ones in their own process group.
 /// A suite runs in its own group so its deadline can kill it, which `kill_tree` on its parent
 /// does not reach on Unix. The MCP server uses this when a call is cancelled or the client leaves.
 pub fn kill_descendants(pid: u32) {
     #[cfg(unix)]
     {
-        let table = Command::new("ps")
-            .args(["-A", "-o", "pid=,ppid="])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
-            .unwrap_or_default();
-        let pairs: Vec<(u32, u32)> = table
-            .lines()
-            .filter_map(|line| {
-                let mut fields = line
-                    .split_whitespace()
-                    .filter_map(|field| field.parse::<u32>().ok());
-                Some((fields.next()?, fields.next()?))
-            })
-            .collect();
+        let pairs = unix_pid_ppid_pairs();
         let mut tree = vec![pid];
         let mut index = 0;
         while index < tree.len() {

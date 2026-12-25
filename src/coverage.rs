@@ -385,7 +385,13 @@ pub fn v8_lines(dir: &Path, package: &Path) -> Option<String> {
             };
             let rel = match source_path.strip_prefix(package) {
                 Ok(relative) => relative.to_string_lossy().replace('\\', "/"),
-                Err(_) => source_path.to_string_lossy().replace('\\', "/"),
+                Err(_) => match (source_path.canonicalize(), package.canonicalize()) {
+                    (Ok(src_c), Ok(pkg_c)) => src_c
+                        .strip_prefix(&pkg_c)
+                        .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_else(|_| source_path.to_string_lossy().replace('\\', "/")),
+                    _ => source_path.to_string_lossy().replace('\\', "/"),
+                },
             };
             let Some(Value::Array(functions)) = script.get("functions") else {
                 continue;
