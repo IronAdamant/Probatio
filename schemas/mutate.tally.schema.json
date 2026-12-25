@@ -17,6 +17,18 @@
     {
       "name": "worktree-root",
       "required": false
+    },
+    {
+      "name": "project-root",
+      "required": false
+    },
+    {
+      "name": "allow-home-root",
+      "required": false
+    },
+    {
+      "name": "verbose",
+      "required": false
     }
   ],
   "title": "probatio mutate.tally",

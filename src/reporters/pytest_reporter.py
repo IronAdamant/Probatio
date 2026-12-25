@@ -11,9 +11,33 @@ import json
 import os
 import sys
 
+# Pop private report path before user code/plugins import so tests cannot see or overwrite it.
+_REPORT_FILE = os.environ.pop("PROBATIO_REPORT_FILE", None)
+
 os.environ.setdefault("COVERAGE_CORE", "ctrace")
 
 import pytest
+
+
+def _emit_and_exit(report, code):
+    payload = json.dumps(report) + "\n"
+    if _REPORT_FILE:
+        try:
+            with open(_REPORT_FILE, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+        except Exception:
+            os._exit(2)
+    else:
+        sys.stdout.write(payload)
+        sys.stdout.flush()
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except Exception:
+        pass
+    # Exit directly without invoking user-registered atexit handlers that could spoof stdout.
+    os._exit(code)
 
 
 class Collector:
@@ -156,7 +180,7 @@ def main():
     except BaseException:
         if cov is not None and dest:
             write_coverage(cov, dest)
-        sys.exit(2)
+        os._exit(2)
     if cov is not None and dest:
         write_coverage(cov, dest)
     names = list(collector.names)
@@ -173,13 +197,11 @@ def main():
         "failed": failed,
         "names": names,
     }
-    sys.stdout.write(json.dumps(report) + "\n")
-    sys.stdout.flush()
     if report["tests"] <= 0:
-        sys.exit(2)
+        _emit_and_exit(report, 2)
     if report["fail"] > 0:
-        sys.exit(1)
-    sys.exit(0)
+        _emit_and_exit(report, 1)
+    _emit_and_exit(report, 0)
 
 
 if __name__ == "__main__":

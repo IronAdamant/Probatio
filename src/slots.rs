@@ -449,11 +449,15 @@ impl Slot {
             fs::create_dir_all(parent)
                 .map_err(|error| format!("{} could not be created: {error}", parent.display()))?;
         }
-        if meta.file_type().is_symlink() {
-            // A tracked symlink stays a link to the same target, as a checkout would make it.
-            if fs::symlink_metadata(&to).is_err() {
+        if crate::safe_io::is_symlink_or_reparse(&meta) {
+            // Never recreate symlinks/reparse points whose target is absolute or escapes the
+            // mutant tree (which would allow mutations to follow links into external files or
+            // the live working tree).
+            if meta.file_type().is_symlink() && fs::symlink_metadata(&to).is_err() {
                 if let Ok(target) = fs::read_link(&from) {
-                    link_like(&from, &target, &to);
+                    if !crate::safe_io::symlink_target_escapes(&to, &target, &self.tree) {
+                        link_like(&from, &target, &to);
+                    }
                 }
             }
             return Ok(());
@@ -484,6 +488,11 @@ impl Slot {
         if let Some(parent) = to.parent() {
             fs::create_dir_all(parent)
                 .map_err(|error| format!("{} could not be created: {error}", parent.display()))?;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&to) {
+            if crate::safe_io::is_symlink_or_reparse(&meta) {
+                let _ = fs::remove_file(&to);
+            }
         }
         clear_readonly(&to);
         fs::write(&to, bytes)

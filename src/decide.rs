@@ -157,6 +157,26 @@ pub fn judge_baseline_strict(
     stderr: &str,
     strict_skips: bool,
 ) -> Baseline {
+    judge_baseline_with_policy(
+        spawned,
+        timed_out,
+        code,
+        stdout,
+        stderr,
+        strict_skips,
+        false,
+    )
+}
+
+pub fn judge_baseline_with_policy(
+    spawned: bool,
+    timed_out: bool,
+    code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+    strict_skips: bool,
+    require_test_report: bool,
+) -> Baseline {
     if !spawned {
         return Baseline::MissingTool;
     }
@@ -171,10 +191,16 @@ pub fn judge_baseline_strict(
     }
     if code == Some(0) {
         let stats = parse_baseline_stats(stdout, stderr);
+        if stats.failed.unwrap_or(0) > 0 {
+            return Baseline::Red;
+        }
         if strict_skips && stats.skipped.unwrap_or(0) > 0 {
             return Baseline::UnexpectedSkips;
         }
         if stats.ran_no_tests {
+            return Baseline::NoReport;
+        }
+        if require_test_report && (stats.runner.is_none() || stats.executed.unwrap_or(0) == 0) {
             return Baseline::NoReport;
         }
         Baseline::Green
@@ -222,7 +248,9 @@ pub fn has_unexpected_skips(stdout: &str, stderr: &str) -> bool {
 }
 
 /// Parse denominator honesty stats (executed/passed/failed/skipped) from TAP, Cargo/libtest, Go,
-/// pytest, or Jest/Vitest output. Generic commands like `echo ok` return empty default stats.
+/// pytest, Jest/Vitest, and Python unittest output. Evaluates ALL runner parsers and merges
+/// conservatively so a spoofed TAP/secondary header cannot mask another runner's 0-test, failure,
+/// or skipped count.
 pub fn parse_baseline_stats(stdout: &str, stderr: &str) -> BaselineStats {
     let combined = if stderr.is_empty() {
         stdout.to_string()
@@ -231,22 +259,151 @@ pub fn parse_baseline_stats(stdout: &str, stderr: &str) -> BaselineStats {
     } else {
         format!("{stdout}\n{stderr}")
     };
-    if let Some(stats) = parse_tap_stats(&combined) {
-        return stats;
+    let mut found: Vec<BaselineStats> = Vec::new();
+    for parsed in [
+        parse_tap_stats(&combined),
+        parse_cargo_stats(&combined),
+        parse_go_stats(&combined),
+        parse_jest_stats(&combined),
+        parse_pytest_stats(&combined),
+        parse_unittest_stats(&combined),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        found.push(parsed);
     }
-    if let Some(stats) = parse_cargo_stats(&combined) {
-        return stats;
+    if found.is_empty() {
+        return BaselineStats::default();
     }
-    if let Some(stats) = parse_go_stats(&combined) {
-        return stats;
+    if found.len() == 1 {
+        return found.pop().unwrap();
     }
-    if let Some(stats) = parse_jest_stats(&combined) {
-        return stats;
+    merge_baseline_stats(found)
+}
+
+fn merge_baseline_stats(items: Vec<BaselineStats>) -> BaselineStats {
+    let mut runner: Option<&'static str> = None;
+    let mut executed = 0u64;
+    let mut saw_executed = false;
+    let mut passed = 0u64;
+    let mut saw_passed = false;
+    let mut failed = 0u64;
+    let mut saw_failed = false;
+    let mut skipped = 0u64;
+    let mut saw_skipped = false;
+    let mut skipped_tests = Vec::new();
+    let mut ran_no_tests = false;
+
+    for st in items {
+        if st.failed.unwrap_or(0) > 0 || st.ran_no_tests || st.skipped.unwrap_or(0) > 0 {
+            runner = st.runner.or(runner);
+        } else if runner.is_none() {
+            runner = st.runner;
+        }
+        if let Some(n) = st.executed {
+            executed = executed.saturating_add(n);
+            saw_executed = true;
+        }
+        if let Some(n) = st.passed {
+            passed = passed.saturating_add(n);
+            saw_passed = true;
+        }
+        if let Some(n) = st.failed {
+            failed = failed.saturating_add(n);
+            saw_failed = true;
+        }
+        if let Some(n) = st.skipped {
+            skipped = skipped.saturating_add(n);
+            saw_skipped = true;
+        }
+        for name in st.skipped_tests {
+            push_unique_name(&mut skipped_tests, &name);
+        }
+        if st.ran_no_tests {
+            ran_no_tests = true;
+        }
     }
-    if let Some(stats) = parse_pytest_stats(&combined) {
-        return stats;
+    BaselineStats {
+        runner,
+        executed: if ran_no_tests {
+            Some(0)
+        } else {
+            saw_executed.then_some(executed)
+        },
+        passed: saw_passed.then_some(passed),
+        failed: saw_failed.then_some(failed),
+        skipped: saw_skipped.then_some(skipped),
+        skipped_tests,
+        ran_no_tests,
     }
-    BaselineStats::default()
+}
+
+/// Parse Python `unittest` summaries (`Ran <N> test(s) in <T>s`, `OK`, `OK (skipped=K)`,
+/// `FAILED (failures=F, errors=E, skipped=K)`). Fails closed when `Ran 0 tests` or all skipped.
+fn parse_unittest_stats(text: &str) -> Option<BaselineStats> {
+    let mut saw_ran = false;
+    let mut ran_total = 0u64;
+    let mut failures = 0u64;
+    let mut errors = 0u64;
+    let mut skipped = 0u64;
+    let mut skipped_tests = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Ran ") {
+            let mut parts = rest.split_whitespace();
+            if let (Some(num), Some(unit), Some(in_kw), Some(timing)) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            {
+                if matches!(unit, "test" | "tests")
+                    && in_kw == "in"
+                    && timing.ends_with('s')
+                    && timing.chars().next().is_some_and(|c| c.is_ascii_digit())
+                {
+                    if let Ok(n) = num.parse::<u64>() {
+                        saw_ran = true;
+                        ran_total += n;
+                    }
+                }
+            }
+        }
+        if let Some((head, _)) = trimmed.split_once(" ... skipped") {
+            push_unique_name(&mut skipped_tests, head.trim());
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("OK (")
+            .or_else(|| trimmed.strip_prefix("FAILED ("))
+        {
+            let inner = rest.strip_suffix(')').unwrap_or(rest);
+            for part in inner.split(',') {
+                if let Some((k, v)) = part.trim().split_once('=') {
+                    if let Ok(n) = v.trim().parse::<u64>() {
+                        match k.trim() {
+                            "failures" => failures += n,
+                            "errors" => errors += n,
+                            "skipped" => skipped += n,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !saw_ran {
+        return None;
+    }
+    let failed = failures + errors;
+    let executed = ran_total.saturating_sub(skipped);
+    let passed = executed.saturating_sub(failed);
+    Some(BaselineStats {
+        runner: Some("unittest"),
+        executed: Some(executed),
+        passed: Some(passed),
+        failed: Some(failed),
+        skipped: Some(skipped),
+        skipped_tests,
+        ran_no_tests: ran_total == 0 || executed == 0,
+    })
 }
 
 fn push_unique_name(list: &mut Vec<String>, name: &str) {
@@ -952,8 +1109,14 @@ pub fn quote_test_arg(name: &str, posix: bool) -> String {
     }
 }
 
+pub fn is_unsafe_test_name(name: &str) -> bool {
+    unsafe_test_name(name)
+}
+
 fn unsafe_test_name(name: &str) -> bool {
     name.is_empty()
+        || name.starts_with('-')
+        || name.split(':').any(|seg| seg.starts_with('-'))
         || name.chars().any(|ch| {
             !ch.is_ascii_alphanumeric()
                 && ch != '_'

@@ -255,12 +255,18 @@ fn a_diff_with_no_wait_answers_once_when_the_run_ends() {
     let repo = edited_repo("block");
     let cache = common::TempDir::new("jobs-cache-block");
     let mut server = Server::start(&repo, &cache);
-    // Longer than the old 20-second default wait, in the baseline only (the package, not the cache).
-    let suite = "case \"$PWD\" in *cache*) ;; *) sleep 22;; esac; echo ok";
+    // Longer than the old 20-second default wait, on the first (baseline) run only.
+    let once = repo
+        .with_extension("sleep-once")
+        .display()
+        .to_string()
+        .replace('\\', "/");
+    let _ = std::fs::remove_file(&once);
+    let suite = format!("if [ ! -f '{once}' ]; then touch '{once}'; sleep 22; fi; echo ok");
     let args = format!(
         r#"{{"package":{},"suiteCommand":{},"confirm":false}}"#,
         json::stringify_compact(&Value::String(repo.display().to_string())),
-        json::stringify_compact(&Value::String(suite.into()))
+        json::stringify_compact(&Value::String(suite))
     );
     let started = Instant::now();
     let reply = server.call("mutate_diff", &args);

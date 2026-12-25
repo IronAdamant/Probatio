@@ -60,6 +60,32 @@ impl Flags {
                     continue;
                 }
             }
+            if body == "verbose" {
+                match args.get(index + 1).map(String::as_str) {
+                    Some("true") => {
+                        values
+                            .entry(body.to_string())
+                            .or_default()
+                            .push(FlagValue::Bool(true));
+                        index += 2;
+                    }
+                    Some("false") => {
+                        values
+                            .entry(body.to_string())
+                            .or_default()
+                            .push(FlagValue::Bool(false));
+                        index += 2;
+                    }
+                    _ => {
+                        values
+                            .entry(body.to_string())
+                            .or_default()
+                            .push(FlagValue::Bool(true));
+                        index += 1;
+                    }
+                }
+                continue;
+            }
             match args.get(index + 1) {
                 Some(next) if !next.starts_with("--") => {
                     values
@@ -186,6 +212,12 @@ pub fn command_flags(command: &str) -> Option<&'static [(&'static str, bool)]> {
             ("target-dir", false),
             ("check-suppressions", false),
             ("strict-skips", false),
+            ("require-test-report", false),
+            ("project-root", false),
+            ("allow-home-root", false),
+            ("verbose", false),
+            ("chisel-tests", false),
+            ("chisel-impact-json", false),
         ]),
         "mutate.patch" => Some(&[
             ("package", false),
@@ -202,6 +234,9 @@ pub fn command_flags(command: &str) -> Option<&'static [(&'static str, bool)]> {
             ("worktree-root", false),
             ("target-dir", false),
             ("strict-skips", false),
+            ("project-root", false),
+            ("allow-home-root", false),
+            ("verbose", false),
         ]),
         "mutate.generate" => Some(&[
             ("package", false),
@@ -219,6 +254,9 @@ pub fn command_flags(command: &str) -> Option<&'static [(&'static str, bool)]> {
             ("tests-dir", false),
             ("include-tests", false),
             ("worktree-root", false),
+            ("project-root", false),
+            ("allow-home-root", false),
+            ("verbose", false),
         ]),
         "mutate.run" => Some(&[
             ("hide", false),
@@ -255,6 +293,10 @@ pub fn command_flags(command: &str) -> Option<&'static [(&'static str, bool)]> {
             ("worktree-root", false),
             ("target-dir", false),
             ("strict-skips", false),
+            ("require-test-report", false),
+            ("project-root", false),
+            ("allow-home-root", false),
+            ("verbose", false),
         ]),
         "mutate.sealed" => Some(&[
             ("hide", false),
@@ -295,6 +337,9 @@ pub fn command_flags(command: &str) -> Option<&'static [(&'static str, bool)]> {
             ("state", false),
             ("root", false),
             ("worktree-root", false),
+            ("project-root", false),
+            ("allow-home-root", false),
+            ("verbose", false),
         ]),
         "mutate.help" => Some(&[]),
         "ledger.build" => Some(&[
@@ -450,7 +495,7 @@ pub fn command_flags(command: &str) -> Option<&'static [(&'static str, bool)]> {
             ("suite-command", false),
             ("timeout-ms", false),
         ]),
-        "schema" => Some(&[]),
+        "schema" => Some(&[("verbose", false)]),
         "mcp" => Some(&[]),
         _ => None,
     }

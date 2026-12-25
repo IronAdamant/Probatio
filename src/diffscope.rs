@@ -183,6 +183,56 @@ pub fn diff(flags: &Flags) -> Envelope {
             "Pass the project directory you edited.",
         );
     }
+    let allow_home_root = flags.bool("allow-home-root", false);
+    if let Err(err) = crate::conventions::guard_not_home_or_root(&package, allow_home_root) {
+        return Envelope::new(
+            false,
+            COMMAND,
+            err,
+            "Pass --package / --project-root inside a git repository (or pass --allow-home-root to override).",
+        );
+    }
+    let denom = crate::chisel_chain::collect_diff_denominator(&package, allow_home_root);
+    if let Some(err) = &denom.error {
+        return crate::chisel_chain::attach_denominator(
+            Envelope::new(
+                false,
+                COMMAND,
+                format!("Law G4 denominator failed: {err}"),
+                "Run inside a valid git repository with accessible working-tree files.",
+            ),
+            &denom.accounting,
+        );
+    }
+    if let Some(reason) = denom.accounting.fail_closed_reason() {
+        return crate::chisel_chain::attach_denominator(
+            Envelope::new(
+                false,
+                COMMAND,
+                format!("Law G4 fail-closed denominator refusal: {reason}"),
+                "Ensure the repository has at least one scannable file and zero skipped files.",
+            ),
+            &denom.accounting,
+        );
+    }
+    let chisel_selection = match crate::chisel_chain::parse_chisel_selection_in(
+        &flags.texts("chisel-tests"),
+        flags.get("chisel-impact-json"),
+        Some(&package),
+    ) {
+        Ok(sel) => sel,
+        Err(message) => {
+            return crate::chisel_chain::attach_denominator(
+                Envelope::new(
+                    false,
+                    COMMAND,
+                    message,
+                    "Pass --chisel-tests or --chisel-impact-json with valid test names or Chisel diff-impact JSON.",
+                ),
+                &denom.accounting,
+            );
+        }
+    };
     let since = flags.get("since").unwrap_or("HEAD").to_string();
     let out = flags
         .get("out")
@@ -224,8 +274,13 @@ pub fn diff(flags: &Flags) -> Envelope {
     let serial = flags.bool("serial", false);
     let line_map = flags.get("line-map").map(str::to_string);
     if let Some(map) = &line_map {
-        if !Path::new(map).is_file() {
-            return Envelope::new(false, COMMAND, format!("--line-map {map} is not a file"), "Pass the path of a line map file, or leave it out: a unittest or pytest baseline writes one.");
+        if let Err(msg) = crate::safe_io::validate_line_map_file(map) {
+            return Envelope::new(
+                false,
+                COMMAND,
+                msg,
+                "Pass the path of a valid line map file, or leave it out: a unittest or pytest baseline writes one.",
+            );
         }
     }
     // No maxMutants: with a line map one call scores them all. maxMutants given: that many per call.
@@ -236,12 +291,53 @@ pub fn diff(flags: &Flags) -> Envelope {
         Ok(base) => base,
         Err(message) => return Envelope::new(false, COMMAND, message, "Pass --since as a ref (HEAD, main, origin/main) or a range ending at HEAD (main..HEAD, main...HEAD), from inside a git checkout."),
     };
-    let (changed, raw_diff) = match changed_lines_and_diff(&package, &base.commit) {
+    let (changed, raw_diff, untracked_files) = match changed_lines_and_diff(
+        &package,
+        &base.commit,
+        &denom.files,
+    ) {
         Ok(changed) => changed,
-        Err(message) => return Envelope::new(false, COMMAND, message, "Pass --since as a ref git can diff against (HEAD, main, origin/main), from inside a git checkout."),
+        Err(message) => {
+            return crate::chisel_chain::attach_denominator(
+                    Envelope::new(
+                        false,
+                        COMMAND,
+                        message,
+                        "Pass --since as a ref git can diff against (HEAD, main, origin/main), from inside a git checkout.",
+                    ),
+                    &denom.accounting,
+                );
+        }
     };
     if check_suppressions {
-        let hits = crate::suppressions::scan_diff(&package, &raw_diff);
+        let mut hits = match crate::suppressions::scan_diff_checked(&package, &raw_diff) {
+            Ok(h) => h,
+            Err(msg) => {
+                return crate::chisel_chain::attach_denominator(
+                    Envelope::new(
+                        false,
+                        COMMAND,
+                        msg,
+                        "Ensure touched test and source files are valid UTF-8 before running --check-suppressions.",
+                    ),
+                    &denom.accounting,
+                );
+            }
+        };
+        match crate::suppressions::scan_untracked_files_checked(&package, &untracked_files) {
+            Ok(u) => hits.extend(u),
+            Err(msg) => {
+                return crate::chisel_chain::attach_denominator(
+                    Envelope::new(
+                        false,
+                        COMMAND,
+                        msg,
+                        "Ensure untracked test and source files are valid UTF-8 before running --check-suppressions.",
+                    ),
+                    &denom.accounting,
+                );
+            }
+        }
         if !hits.is_empty() {
             let hit_count = hits.len();
             let ledger = vec![crate::tool_ledger::LedgerEntry::new(
@@ -249,24 +345,27 @@ pub fn diff(flags: &Flags) -> Envelope {
                 crate::tool_ledger::ToolStatus::Fail,
                 format!("flagged {hit_count} test suppression(s) or deleted assertion(s) in diff"),
             )];
-            return Envelope::new(
-                false,
-                COMMAND,
-                format!(
-                    "Pre-mutation suppression guard flagged {} in touched test files. Nothing was mutated.",
-                    count(hit_count, "test weakening")
-                ),
-                "Remove newly added test skips/ignores or restore deleted assertions before scoring mutations.",
-            )
-            .with_extra(
-                "suppressions",
-                Value::Array(
-                    hits.iter()
-                        .map(crate::suppressions::SuppressionHit::to_value)
-                        .collect(),
-                ),
-            )
-            .with_extra("tool_ledger", crate::tool_ledger::to_json_array(&ledger));
+            return crate::chisel_chain::attach_denominator(
+                Envelope::new(
+                    false,
+                    COMMAND,
+                    format!(
+                        "Pre-mutation suppression guard flagged {} in touched test files. Nothing was mutated.",
+                        count(hit_count, "test weakening")
+                    ),
+                    "Remove newly added test skips/ignores or restore deleted assertions before scoring mutations.",
+                )
+                .with_extra(
+                    "suppressions",
+                    Value::Array(
+                        hits.iter()
+                            .map(crate::suppressions::SuppressionHit::to_value)
+                            .collect(),
+                    ),
+                )
+                .with_extra("tool_ledger", crate::tool_ledger::to_json_array(&ledger)),
+                &denom.accounting,
+            );
         }
     }
     let base_commit = base.commit.clone();
@@ -297,8 +396,20 @@ pub fn diff(flags: &Flags) -> Envelope {
             example_lines_skipped += lines.len();
             continue;
         }
-        let Ok(text) = fs::read_to_string(package.join(&file)) else {
-            continue;
+        let text = match fs::read_to_string(package.join(&file)) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return crate::chisel_chain::attach_denominator(
+                    Envelope::new(
+                        false,
+                        COMMAND,
+                        format!("changed file {file} is not valid UTF-8 or unreadable: {e}"),
+                        "Fix encoding or permissions on the changed file before running mutate diff.",
+                    ),
+                    &denom.accounting,
+                );
+            }
         };
         let ranges = if include_tests {
             Vec::new()
@@ -415,7 +526,7 @@ pub fn diff(flags: &Flags) -> Envelope {
         if check_suppressions {
             empty = attach_suppression_pass(empty);
         }
-        return empty;
+        return crate::chisel_chain::attach_denominator(empty, &denom.accounting);
     }
 
     let generate_out = out.join("generate");
@@ -447,7 +558,6 @@ pub fn diff(flags: &Flags) -> Envelope {
     // Without maxMutants every waiting mutant goes to the run, which scores them all when it has
     // a line map (passed, or written by the baseline), or when serial; else the first `max`.
     let uncapped = !explicit_max;
-    let this_call = if uncapped { pending } else { pending.min(max) };
 
     if flags.bool("estimate", false) {
         let suite = crate::runner::suite_command(flags, &package).unwrap_or_default();
@@ -457,41 +567,80 @@ pub fn diff(flags: &Flags) -> Envelope {
         } else {
             max
         };
-        return estimate(
-            flags,
-            &package,
-            &out,
-            &points,
-            &scope,
-            EstimateScope {
-                max: per_call,
-                pending,
-                this_call: pending.min(per_call),
-                continuing,
-                run_out: &run_out,
-                lifted: uncapped && mapped,
-            },
+        return crate::chisel_chain::attach_denominator(
+            estimate(
+                flags,
+                &package,
+                &out,
+                &points,
+                &scope,
+                EstimateScope {
+                    max: per_call,
+                    pending,
+                    this_call: pending.min(per_call),
+                    continuing,
+                    run_out: &run_out,
+                    lifted: uncapped && mapped,
+                },
+            ),
+            &denom.accounting,
         );
     }
+
+    // Acquire an exclusive advisory lock on `<out>/lock` so concurrent `mutate diff` calls
+    // sharing the same out directory serialize cleanly instead of racing on `remove_dir_all`.
+    let _out_lock = match crate::safe_io::OutDirLock::acquire(&out) {
+        Ok(lock) => lock,
+        Err(message) => {
+            return crate::chisel_chain::attach_denominator(
+                Envelope::new(
+                    false,
+                    COMMAND,
+                    message,
+                    "Ensure the out directory is not a symlink and is writable, or pass another --out.",
+                ),
+                &denom.accounting,
+            );
+        }
+    };
+    // Re-evaluate continuation state under the lock so concurrent runs see consistent disk state.
+    let plan_matches =
+        read_plan(&out).as_deref() == Some(plan_key.as_str()) && run_out.join("results").is_dir();
+    let continuing = asked_to_continue && plan_matches;
+    let done_ids: std::collections::HashSet<String> = if continuing {
+        points
+            .iter()
+            .filter(|(mutant, _)| {
+                run_out
+                    .join("results")
+                    .join(format!("{}.json", mutant.id))
+                    .is_file()
+            })
+            .map(|(mutant, _)| mutant.id.clone())
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
+    let done = |mutant: &Mutant| done_ids.contains(&mutant.id);
+    let pending = points.iter().filter(|(mutant, _)| !done(mutant)).count();
+    let this_call = if uncapped { pending } else { pending.min(max) };
 
     // A fresh directory unless continuing: the tests may have changed since the last call, so
     // an old result or baseline must not be reused.
     ignore_own_output(&out);
     if !continuing {
         for dir in [&generate_out, &run_out] {
-            if dir.exists() {
-                if let Err(error) = fs::remove_dir_all(dir) {
-                    return Envelope::new(
-                        false,
-                        COMMAND,
-                        format!("{} could not be cleared: {error}", dir.display()),
-                        "Close what holds that directory, or pass another --out.",
-                    );
-                }
+            if dir.exists() && !crate::slots::remove_dir_robust(dir) {
+                return Envelope::new(
+                    false,
+                    COMMAND,
+                    format!("{} could not be cleared", dir.display()),
+                    "Close what holds that directory, or pass another --out.",
+                );
             }
         }
     }
-    if let Err(message) = write_plan(&out, &plan_key) {
+    if let Err(message) = write_plan(&out, &plan_key, &points) {
         return Envelope::new(
             false,
             COMMAND,
@@ -521,6 +670,39 @@ pub fn diff(flags: &Flags) -> Envelope {
         );
     }
 
+    let chisel_scoped = !chisel_selection.is_empty();
+    let mut chisel_normalized_tests: Vec<String> = Vec::new();
+    let mut chisel_suite_override: Option<String> = None;
+    let mut chisel_tests_file: Option<PathBuf> = None;
+    if chisel_scoped {
+        let base_suite = crate::runner::suite_command(flags, &package).unwrap_or_default();
+        let (targeted_suite, normalized_tests) = crate::chisel_chain::resolve_targeted_suite(
+            &base_suite,
+            flags.get("suite-command").is_some(),
+            &chisel_selection,
+        );
+        if !targeted_suite.trim().is_empty() {
+            chisel_suite_override = Some(targeted_suite.clone());
+        }
+        if !normalized_tests.is_empty() && targeted_suite.contains("{tests}") {
+            let list_path = out.join("chisel-tests.txt");
+            let body = format!("{}\n", normalized_tests.join("\n"));
+            if let Err(error) = crate::safe_io::atomic_write_no_symlink(&list_path, &body) {
+                return crate::chisel_chain::attach_denominator(
+                    Envelope::new(
+                        false,
+                        COMMAND,
+                        format!("{} could not be written: {error}", list_path.display()),
+                        "Pass another --out directory that can be written.",
+                    ),
+                    &denom.accounting,
+                );
+            }
+            chisel_tests_file = Some(list_path);
+        }
+        chisel_normalized_tests = normalized_tests;
+    }
+
     let mut argv: Vec<String> = vec![
         "--package".into(),
         package.display().to_string(),
@@ -539,10 +721,21 @@ pub fn diff(flags: &Flags) -> Envelope {
         "worktree-root",
         "target-dir",
     ] {
+        if key == "suite-command" && chisel_suite_override.is_some() {
+            continue;
+        }
         if let Some(value) = flags.get(key) {
             argv.push(format!("--{key}"));
             argv.push(value.to_string());
         }
+    }
+    if let Some(suite_cmd) = &chisel_suite_override {
+        argv.push("--suite-command".into());
+        argv.push(suite_cmd.clone());
+    }
+    if let Some(tests_path) = &chisel_tests_file {
+        argv.push("--tests".into());
+        argv.push(tests_path.display().to_string());
     }
     if flags.bool("low-priority", false) {
         argv.push("--low-priority".into());
@@ -550,10 +743,13 @@ pub fn diff(flags: &Flags) -> Envelope {
     if flags.bool("strict-skips", false) {
         argv.push("--strict-skips".into());
     }
+    if chisel_scoped || flags.bool("require-test-report", false) {
+        argv.push("--require-test-report".into());
+    }
     if !flags.bool("confirm", true) {
         argv.push("--no-confirm".into());
     }
-    if serial {
+    if serial || (chisel_scoped && line_map.is_none()) {
         argv.push("--serial".into());
     }
     if flags.get("timeout-ms").is_none() {
@@ -613,16 +809,36 @@ pub fn diff(flags: &Flags) -> Envelope {
     };
     if !envelope.ok {
         envelope.next = format!("{started_over}{}", envelope.next);
-        return envelope
-            .with_extra("changedLines", Value::Int(line_count as i64))
-            .with_extra("testLinesSkipped", Value::Int(test_lines_skipped as i64))
-            .with_extra(
-                "exampleLinesSkipped",
-                Value::Int(example_lines_skipped as i64),
-            )
-            .with_extra("pathLinesSkipped", Value::Int(path_lines_skipped as i64))
-            .with_extra("mutantsTotal", Value::Int(points.len() as i64))
-            .with_extra("continued", Value::Bool(continuing));
+        let mut fail_denom = denom.accounting.clone();
+        fail_denom.subprocess_exit_code = 1;
+        let mut failed = crate::chisel_chain::attach_denominator(
+            envelope
+                .with_extra("changedLines", Value::Int(line_count as i64))
+                .with_extra("testLinesSkipped", Value::Int(test_lines_skipped as i64))
+                .with_extra(
+                    "exampleLinesSkipped",
+                    Value::Int(example_lines_skipped as i64),
+                )
+                .with_extra("pathLinesSkipped", Value::Int(path_lines_skipped as i64))
+                .with_extra("mutantsTotal", Value::Int(points.len() as i64))
+                .with_extra("continued", Value::Bool(continuing)),
+            &fail_denom,
+        );
+        if chisel_scoped {
+            failed = failed
+                .with_extra("chiselScoped", Value::Bool(true))
+                .with_extra(
+                    "chiselTests",
+                    Value::Array(
+                        chisel_normalized_tests
+                            .iter()
+                            .cloned()
+                            .map(Value::String)
+                            .collect(),
+                    ),
+                );
+        }
+        return failed;
     }
     record_cost(&out, &run_out, &batch, &done_ids, &envelope);
     let recorded = crate::equivalent::load(&package);
@@ -676,15 +892,35 @@ pub fn diff(flags: &Flags) -> Envelope {
     let survivors_left = survivors.len().saturating_sub(LISTED);
     let unbuildable_left = unbuildable_list.len().saturating_sub(LISTED);
     let full_list = out.join("survivors.json");
-    // Always written, so a reviewer can be pointed at one file.
-    let _ = fs::write(
+    // Always written atomically without following symlinks, so a reviewer can be pointed at one file.
+    if let Err(msg) = crate::safe_io::atomic_write_no_symlink(
         &full_list,
-        json::stringify(&Value::object(vec![
+        &json::stringify(&Value::object(vec![
             ("survivors", Value::Array(survivors.clone())),
             ("unbuildable", Value::Array(unbuildable_list.clone())),
         ])),
-    );
-    write_diff_receipt(&out, &run_out, not_run == 0);
+    ) {
+        return crate::chisel_chain::attach_denominator(
+            Envelope::new(
+                false,
+                COMMAND,
+                msg,
+                "Ensure .probatio/diff/survivors.json is not a symlink and is writable.",
+            ),
+            &denom.accounting,
+        );
+    }
+    if let Err(msg) = write_diff_receipt(&out, &run_out, not_run == 0) {
+        return crate::chisel_chain::attach_denominator(
+            Envelope::new(
+                false,
+                COMMAND,
+                msg,
+                "Ensure .probatio/diff/receipt.json is not a symlink and is writable.",
+            ),
+            &denom.accounting,
+        );
+    }
     if survivors_left > 0 || unbuildable_left > 0 {
         let mut left = Vec::new();
         if survivors_left > 0 {
@@ -808,7 +1044,30 @@ pub fn diff(flags: &Flags) -> Envelope {
     if check_suppressions {
         envelope = attach_suppression_pass(envelope);
     }
-    envelope
+    if chisel_scoped {
+        envelope = envelope
+            .with_extra("chiselScoped", Value::Bool(true))
+            .with_extra(
+                "chiselTests",
+                Value::Array(
+                    chisel_normalized_tests
+                        .into_iter()
+                        .map(Value::String)
+                        .collect(),
+                ),
+            )
+            .with_extra(
+                "chiselCommands",
+                Value::Array(
+                    chisel_selection
+                        .run_commands
+                        .into_iter()
+                        .map(Value::String)
+                        .collect(),
+                ),
+            );
+    }
+    crate::chisel_chain::attach_denominator(envelope, &denom.accounting)
 }
 
 fn attach_suppression_pass(mut envelope: Envelope) -> Envelope {
@@ -831,22 +1090,22 @@ fn attach_suppression_pass(mut envelope: Envelope) -> Envelope {
 }
 
 /// Mirror `<run_out>/receipt.json` to `<out>/receipt.json` with the diff scope's `complete` flag.
-fn write_diff_receipt(out: &Path, run_out: &Path, complete: bool) {
+fn write_diff_receipt(out: &Path, run_out: &Path, complete: bool) -> Result<(), String> {
     let Ok(text) = fs::read_to_string(run_out.join("receipt.json")) else {
-        return;
+        return Ok(());
     };
     let Ok(Value::Object(mut fields)) = json::parse(&text) else {
-        return;
+        return Ok(());
     };
     for (key, value) in &mut fields {
         if key == "complete" {
             *value = Value::Bool(complete);
         }
     }
-    let _ = fs::write(
-        out.join("receipt.json"),
-        json::stringify(&Value::Object(fields)),
-    );
+    crate::safe_io::atomic_write_no_symlink(
+        &out.join("receipt.json"),
+        &json::stringify(&Value::Object(fields)),
+    )
 }
 
 /// A `--path` value as written: forward slashes, no leading `./`, no trailing `/`.
@@ -1171,14 +1430,32 @@ fn read_plan(out: &Path) -> Option<String> {
     value.get("key").and_then(Value::as_str).map(str::to_string)
 }
 
-fn write_plan(out: &Path, key: &str) -> Result<(), String> {
-    fs::create_dir_all(out)
-        .map_err(|error| format!("{} could not be created: {error}", out.display()))?;
-    fs::write(
-        out.join("plan.json"),
-        json::stringify(&Value::object(vec![("key", Value::String(key.into()))])),
+fn write_plan(out: &Path, key: &str, points: &[(Mutant, String)]) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut ids: Vec<Value> = Vec::with_capacity(points.len());
+    let mut mutants: Vec<Value> = Vec::with_capacity(points.len());
+    for (mutant, _) in points {
+        if seen.insert(mutant.id.as_str()) {
+            ids.push(Value::String(mutant.id.clone()));
+            mutants.push(Value::object(vec![
+                ("id", Value::String(mutant.id.clone())),
+                ("file", Value::String(mutant.file.clone())),
+                ("line", Value::Int(mutant.line as i64)),
+                ("op", Value::String(mutant.op.clone())),
+            ]));
+        }
+    }
+    let total = ids.len() as i64;
+    crate::safe_io::atomic_write_no_symlink(
+        &out.join("plan.json"),
+        &json::stringify(&Value::object(vec![
+            ("key", Value::String(key.into())),
+            ("schemaVersion", Value::Int(2)),
+            ("mutantsTotal", Value::Int(total)),
+            ("mutantIds", Value::Array(ids)),
+            ("mutants", Value::Array(mutants)),
+        ])),
     )
-    .map_err(|error| error.to_string())
 }
 
 /// The same call, continued: every flag as given, plus `--continue`.
@@ -1204,11 +1481,17 @@ fn continue_argv(flags: &Flags, package: &Path, out: &Path) -> Vec<String> {
         "line-map",
         "worktree-root",
         "target-dir",
+        "project-root",
+        "chisel-impact-json",
     ] {
         if let Some(value) = flags.get(key) {
             argv.push(format!("--{key}"));
             argv.push(value.to_string());
         }
+    }
+    for test_name in flags.texts("chisel-tests") {
+        argv.push("--chisel-tests".into());
+        argv.push(test_name);
     }
     for path in flags.texts("path") {
         argv.push("--path".into());
@@ -1220,6 +1503,8 @@ fn continue_argv(flags: &Flags, package: &Path, out: &Path) -> Vec<String> {
         "serial",
         "check-suppressions",
         "strict-skips",
+        "allow-home-root",
+        "verbose",
     ] {
         if flags.bool(key, false) {
             argv.push(format!("--{key}"));
@@ -1291,35 +1576,127 @@ fn record_cost(
     if let Some(ms) = read("tree.json", "checkMs") {
         entries.push(("treeCheckMs", Value::Int(ms)));
     }
-    let _ = fs::write(
-        out.join("cost.json"),
-        json::stringify(&Value::object(entries)),
+    let _ = crate::safe_io::atomic_write_no_symlink(
+        &out.join("cost.json"),
+        &json::stringify(&Value::object(entries)),
     );
 }
 
-/// `probatio ready --json`: Probatio has nothing to build, so it is always ready. The summary
-/// gives what an agent can act on: the last diff run on this checkout (its survivors and result
-/// file), the measured baseline the next call's clock comes from, and the jobs running. It reads
-/// a few small files and never scans the tree.
+/// `probatio ready --json`: Probatio has nothing to build, so it is always ready unless
+/// pointed at `$HOME` or a filesystem root without `--allow-home-root`. Emits the shared
+/// 5-state `health` (`READY_EMPTY | READY | INDEXING | ERROR`) alongside legacy `ready`/`state`.
 pub fn ready(cwd: &Path) -> Value {
-    let root = crate::worktree::default_package(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    ready_with_options(cwd, None, false)
+}
+
+/// `probatio ready --json` honoring optional `--project-root` and `--allow-home-root`.
+pub fn ready_with_options(cwd: &Path, project_root: Option<&Path>, allow_home_root: bool) -> Value {
+    let target = project_root.unwrap_or(cwd);
+    let root = match crate::conventions::resolve_project_root(target, allow_home_root, true) {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            let mut summary = err;
+            let cut = crate::velum::compact::floor_char_boundary(&summary, 159);
+            summary.truncate(cut);
+            let health = crate::conventions::ready_health(false, 0, true);
+            return Value::object(vec![
+                ("tool", Value::String("probatio".into())),
+                ("version", Value::String(env!("CARGO_PKG_VERSION").into())),
+                ("ready", Value::Bool(false)),
+                ("state", Value::String("error".into())),
+                ("health", Value::String(health.as_str().into())),
+                ("summary", Value::String(summary)),
+                (
+                    "fix",
+                    Value::String(
+                        "Pass --project-root <repo> inside a git repository (or --allow-home-root)."
+                            .into(),
+                    ),
+                ),
+                ("reviewer_tools", reviewer_tools()),
+            ]);
+        }
+    };
     let out = default_diff_out(&root);
     let mut parts = Vec::new();
-    let survivors = fs::read_to_string(out.join("survivors.json"))
-        .ok()
-        .and_then(|text| json::parse(&text).ok());
-    match survivors.as_ref().and_then(|value| value.get("survivors")) {
-        Some(Value::Array(items)) => {
-            parts.push(format!("last diff run: {}", count(items.len(), "survivor")))
+    let mut corrupt: Vec<String> = Vec::new();
+    let mut parse_existing_obj = |name: &str| -> Option<Value> {
+        let path = out.join(name);
+        if fs::symlink_metadata(&path).is_err() {
+            return None;
         }
-        _ => parts.push("no diff run here yet".to_string()),
+        let text = match fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                corrupt.push(format!(".probatio/diff/{name} unreadable ({e})"));
+                return None;
+            }
+        };
+        match json::parse(&text) {
+            Ok(v @ Value::Object(_)) => Some(v),
+            Ok(_) => {
+                corrupt.push(format!(".probatio/diff/{name} is not a JSON object"));
+                None
+            }
+            Err(e) => {
+                corrupt.push(format!(".probatio/diff/{name} corrupt JSON ({e})"));
+                None
+            }
+        }
+    };
+    let survivors = parse_existing_obj("survivors.json");
+    let cost_doc = parse_existing_obj("cost.json");
+    let clock_doc = parse_existing_obj("clock.json");
+    let _plan_doc = parse_existing_obj("plan.json");
+    let _receipt_doc = parse_existing_obj("receipt.json");
+    let _baseline_doc = parse_existing_obj("run/baseline.json");
+    let _run_receipt_doc = parse_existing_obj("run/receipt.json");
+    let has_prior_diff = match survivors.as_ref() {
+        Some(doc) => match doc.get("survivors") {
+            Some(Value::Array(items)) => {
+                parts.push(format!("last diff run: {}", count(items.len(), "survivor")));
+                true
+            }
+            _ => {
+                corrupt.push(".probatio/diff/survivors.json missing \"survivors\" array".into());
+                false
+            }
+        },
+        None => {
+            parts.push("no diff run here yet".to_string());
+            false
+        }
+    };
+    if !corrupt.is_empty() {
+        let mut summary = corrupt.join("; ");
+        let cut = crate::velum::compact::floor_char_boundary(&summary, 159);
+        summary.truncate(cut);
+        let health = crate::conventions::ready_health(false, 0, true);
+        return Value::object(vec![
+            ("tool", Value::String("probatio".into())),
+            ("version", Value::String(env!("CARGO_PKG_VERSION").into())),
+            ("ready", Value::Bool(false)),
+            ("state", Value::String("error".into())),
+            ("health", Value::String(health.as_str().into())),
+            ("summary", Value::String(summary)),
+            (
+                "fix",
+                Value::String(
+                    "Remove or regenerate corrupt .probatio/diff/*.json files and rerun `probatio mutate diff`."
+                        .into(),
+                ),
+            ),
+            ("reviewer_tools", reviewer_tools()),
+        ]);
     }
     let mut measured: Vec<(std::time::SystemTime, u64, &str)> = Vec::new();
-    for (file, by) in [("cost.json", "last run"), ("clock.json", "estimate")] {
+    for (file, by, doc_opt) in [
+        ("cost.json", "last run", cost_doc),
+        ("clock.json", "estimate", clock_doc),
+    ] {
         let path = out.join(file);
-        if let Some(ms) = fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| json::parse(&text).ok())
+        if let Some(ms) = doc_opt
+            .as_ref()
             .and_then(|value| value.get("baselineMs").and_then(Value::as_int))
         {
             measured.push((
@@ -1338,12 +1715,15 @@ pub fn ready(cwd: &Path) -> Value {
     let running = crate::jobs::running_records().len();
     parts.push(format!("{} running", count(running, "job")));
     let mut summary = parts.join("; ");
-    summary.truncate(159);
+    let cut = crate::velum::compact::floor_char_boundary(&summary, 159);
+    summary.truncate(cut);
+    let health = crate::conventions::ready_health(has_prior_diff, running, false);
     Value::object(vec![
         ("tool", Value::String("probatio".into())),
         ("version", Value::String(env!("CARGO_PKG_VERSION").into())),
         ("ready", Value::Bool(true)),
         ("state", Value::String("ready".into())),
+        ("health", Value::String(health.as_str().into())),
         ("summary", Value::String(summary)),
         ("fix", Value::Null),
         ("reviewer_tools", reviewer_tools()),
@@ -1542,8 +1922,8 @@ fn estimate(
     let baseline = if baseline_kept { 0 } else { baseline };
     let rounds = |mutants: usize| mutants.div_ceil(workers) as u64;
     let calls = at.pending.div_ceil(at.max).max(1) as u64;
-    // With worktreeRoot or targetDir the baseline runs in the mutant tree and is its check too.
-    let in_tree = flags.get("worktree-root").is_some() || flags.get("target-dir").is_some();
+    // Baseline always runs in the scratch mutant tree and serves as its unmutated check too.
+    let in_tree = true;
     let (this_call_ms, all_ms) = if in_tree {
         let first = if baseline_kept {
             check
@@ -1613,8 +1993,12 @@ fn estimate(
             ("baselineMs", Value::Int(measured as i64)),
             ("perMutantMs", Value::Int(per as i64)),
         ]);
-        let _ = fs::create_dir_all(out);
-        let _ = fs::write(out.join("clock.json"), json::stringify(&record));
+        if let Ok(_lock) = crate::safe_io::OutDirLock::acquire(out) {
+            let _ = crate::safe_io::atomic_write_no_symlink(
+                &out.join("clock.json"),
+                &json::stringify(&record),
+            );
+        }
     }
     let given_clock = flags.get("timeout-ms").is_some();
     if !given_clock {
@@ -1742,8 +2126,13 @@ fn position(item: &Value) -> (String, i64, i64) {
 type ChangedLines = Vec<(String, Vec<u32>)>;
 
 /// Changed lines per file, relative to the package: tracked edits from `git diff <base>` and
-/// every line of an untracked file, alongside the raw unified diff text for suppression checks.
-fn changed_lines_and_diff(package: &Path, base: &str) -> Result<(ChangedLines, String), String> {
+/// every line of an untracked file from the Law G4 `velum::git_union` denominator, alongside
+/// the raw unified diff text for suppression checks.
+fn changed_lines_and_diff(
+    package: &Path,
+    base: &str,
+    union_files: &[String],
+) -> Result<(ChangedLines, String, Vec<String>), String> {
     let diff = git(
         package,
         &[
@@ -1757,22 +2146,34 @@ fn changed_lines_and_diff(package: &Path, base: &str) -> Result<(ChangedLines, S
         ],
     )?;
     let mut changed = parse_ranges(&diff);
-    let untracked = git(package, &["ls-files", "--others", "--exclude-standard"])?;
-    for file in untracked
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-    {
-        if file.starts_with(".probatio/") || !operators::kind_of(file) {
+    let tracked_raw = git(package, &["ls-files", "-z"])?;
+    let tracked: std::collections::BTreeSet<String> = tracked_raw
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace('\\', "/"))
+        .collect();
+    let mut untracked_files = Vec::new();
+    for file in union_files {
+        if tracked.contains(file) || file.starts_with(".probatio/") {
             continue;
         }
-        let Ok(text) = fs::read_to_string(package.join(file)) else {
+        untracked_files.push(file.clone());
+        if !operators::kind_of(file) {
             continue;
+        }
+        let text = match fs::read_to_string(package.join(file)) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(format!(
+                    "untracked source file {file} is not valid UTF-8 or unreadable: {e}"
+                ));
+            }
         };
         let count = text.lines().count() as u32;
-        changed.push((file.to_string(), (1..=count.max(1)).collect()));
+        changed.push((file.clone(), (1..=count.max(1)).collect()));
     }
-    Ok((changed, diff))
+    Ok((changed, diff, untracked_files))
 }
 
 /// `+start,count` hunk headers of a `-U0` diff. A pure deletion marks the line before it.
@@ -1780,13 +2181,7 @@ pub fn parse_ranges(diff: &str) -> Vec<(String, Vec<u32>)> {
     let mut rows: Vec<(String, Vec<u32>)> = Vec::new();
     for line in diff.lines() {
         if let Some(rest) = line.strip_prefix("+++ ") {
-            let name = rest.split('\t').next().unwrap_or(rest).trim();
-            // A deleted file's hunks belong to no new file. The empty name is dropped below.
-            let name = if name == "/dev/null" {
-                String::new()
-            } else {
-                name.strip_prefix("b/").unwrap_or(name).to_string()
-            };
+            let name = crate::suppression_lang::unquote_git_path(rest);
             rows.push((name, Vec::new()));
         } else if let Some(rest) = line.strip_prefix("@@ ") {
             let Some((_, plus)) = rest.split_once('+') else {
@@ -3100,7 +3495,15 @@ class PoolTests(unittest.TestCase):
     #[test]
     fn a_baseline_waiting_on_a_build_lock_is_not_timed_out_and_names_the_holder() {
         let dir = edited("diff-lock", &[("src/A.java", java("A", 1))]);
-        let suite = "case \"$PWD\" in *diff-lock*) echo '    Blocking waiting for file lock on build directory' >&2; sleep 3; echo '   Compiling a' >&2;; esac; echo ok";
+        let lock_once = dir
+            .join("out")
+            .join("lock-once")
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        let suite = format!(
+            "if [ ! -f '{lock_once}' ]; then mkdir -p \"$(dirname '{lock_once}')\" && touch '{lock_once}'; echo '    Blocking waiting for file lock on build directory' >&2; sleep 3; echo '   Compiling a' >&2; fi; echo ok"
+        );
         let out = dir.join("out").display().to_string();
         let argv: Vec<String> = [
             "--package",
@@ -3108,7 +3511,7 @@ class PoolTests(unittest.TestCase):
             "--out",
             &out,
             "--suite-command",
-            suite,
+            &suite,
             "--no-confirm",
             "--timeout-ms",
             "1500",

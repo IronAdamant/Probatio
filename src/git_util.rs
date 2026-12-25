@@ -14,16 +14,198 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 static TEMP_INDEX_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Build a `git` command anchored to `dir` with `--no-optional-locks`, `GIT_OPTIONAL_LOCKS=0`,
-/// `GIT_TERMINAL_PROMPT=0`, and null stdin.
+/// Locate the trusted OS `git` executable (never `.cmd`/`.bat` from `PATH`).
+///
+/// On Windows, prefers fixed system install paths derived via `GetSystemDirectoryW`
+/// before falling back to a strict `.exe`-only `PATH` search outside CWD/temp.
+/// On Unix, prefers root-owned non-group/world-writable system `git` binaries.
+pub fn system_git() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Some(sys_dir) = windows_system_dir() {
+            if let Some(drive) = windows_drive_prefix(&sys_dir) {
+                let candidates = [
+                    format!(r"{drive}\Program Files\Git\cmd\git.exe"),
+                    format!(r"{drive}\Program Files\Git\mingw64\bin\git.exe"),
+                    format!(r"{drive}\Program Files\Git\bin\git.exe"),
+                    format!(r"{drive}\Program Files (x86)\Git\cmd\git.exe"),
+                    format!(r"{drive}\Program Files (x86)\Git\bin\git.exe"),
+                ];
+                if let Some(found) = candidates
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .find(|cand| is_regular_non_reparse(cand))
+                {
+                    return Some(found);
+                }
+            }
+        }
+        find_safe_git_exe_on_path()
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        const CANDIDATES: &[&str] = &[
+            "/usr/bin/git",
+            "/bin/git",
+            "/usr/local/bin/git",
+            "/opt/homebrew/bin/git",
+            "/run/current-system/sw/bin/git",
+        ];
+        for cand in CANDIDATES {
+            let path = Path::new(cand);
+            if let Ok(meta) = fs::symlink_metadata(path) {
+                if !meta.file_type().is_symlink()
+                    && meta.is_file()
+                    && meta.uid() == 0
+                    && (meta.mode() & 0o022) == 0
+                    && (meta.mode() & 0o111) != 0
+                {
+                    return Some(path.to_path_buf());
+                }
+            }
+        }
+        find_safe_git_exe_on_path()
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        None
+    }
+}
+
+fn find_safe_git_exe_on_path() -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    let tmp = crate::safe_io::normalize_lexical(&std::env::temp_dir());
+    let cwd = std::env::current_dir()
+        .ok()
+        .map(|d| crate::safe_io::normalize_lexical(&d));
+    let bin_name = if cfg!(windows) { "git.exe" } else { "git" };
+    for dir in std::env::split_paths(&path_var) {
+        if !dir.is_absolute() {
+            continue;
+        }
+        let norm_dir = crate::safe_io::normalize_lexical(&dir);
+        if crate::safe_io::path_starts_with_ci(&norm_dir, &tmp)
+            || cwd
+                .as_ref()
+                .is_some_and(|c| crate::safe_io::path_starts_with_ci(&norm_dir, c))
+        {
+            continue;
+        }
+        let cand = norm_dir.join(bin_name);
+        if is_regular_non_reparse(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn is_regular_non_reparse(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| !crate::safe_io::is_symlink_or_reparse(&m) && m.is_file())
+        .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn windows_drive_prefix(path: &Path) -> Option<String> {
+    let text = path.to_str()?;
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some(format!("{}:", bytes[0] as char))
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn windows_system_dir() -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+    }
+
+    let mut buf = vec![0u16; 260];
+    let mut len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+    if len == 0 {
+        return None;
+    }
+    if (len as usize) >= buf.len() {
+        buf.resize(len as usize + 1, 0);
+        len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+        if len == 0 || (len as usize) >= buf.len() {
+            return None;
+        }
+    }
+    Some(PathBuf::from(OsString::from_wide(&buf[..len as usize])))
+}
+
+fn trusted_path(git_bin: &Path) -> std::ffi::OsString {
+    let mut dirs: Vec<PathBuf> = git_bin
+        .parent()
+        .map(crate::velum::root::strip_verbatim_prefix)
+        .into_iter()
+        .collect();
+    #[cfg(windows)]
+    if let Some(sys_dir) = windows_system_dir() {
+        dirs.push(crate::velum::root::strip_verbatim_prefix(&sys_dir));
+    }
+    #[cfg(not(windows))]
+    dirs.extend([PathBuf::from("/usr/bin"), PathBuf::from("/bin")]);
+    std::env::join_paths(dirs).unwrap_or_default()
+}
+
+const fn null_device() -> &'static str {
+    if cfg!(windows) {
+        "NUL"
+    } else {
+        "/dev/null"
+    }
+}
+
+/// Build a hardened `git` command anchored to `dir` using the trusted OS `git` executable
+/// (never `.cmd`/`.bat` from `PATH`), scrubbing ALL `GIT_*` env vars case-insensitively,
+/// pinning `PATH`, disabling system/global configs and `core.fsmonitor`, and setting null stdin.
 pub fn git_cmd(dir: &Path) -> Command {
-    let mut command = Command::new("git");
+    let git_bin = system_git();
+    let program = git_bin
+        .as_deref()
+        .map(crate::velum::root::strip_verbatim_prefix)
+        .unwrap_or_else(|| {
+            PathBuf::from(if cfg!(windows) {
+                r"C:\Program Files\Git\cmd\git.exe"
+            } else {
+                "/usr/bin/git"
+            })
+        });
+    let mut command = Command::new(&program);
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().to_ascii_uppercase().starts_with("GIT_") {
+            command.env_remove(&k);
+        }
+    }
+    if let Some(bin) = &git_bin {
+        command.env("PATH", trusted_path(bin));
+    }
+    command.arg("--no-optional-locks").args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.quotepath=false",
+    ]);
+    #[cfg(windows)]
+    if let Some(autocrlf) = crate::git_autocrlf::windows_system_autocrlf_arg(&program, dir) {
+        command.args(["-c", &autocrlf]);
+    }
     command
-        .arg("--no-optional-locks")
         .arg("-C")
-        .arg(dir)
+        .arg(crate::velum::root::strip_verbatim_prefix(dir))
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", null_device())
         .stdin(Stdio::null());
     command
 }
@@ -77,12 +259,10 @@ pub fn write_receipt(
         "timestamp",
         crate::json::Value::Int(provenance.timestamp as i64),
     ));
-    let _ = fs::create_dir_all(out);
-    fs::write(
-        out.join("receipt.json"),
-        crate::json::stringify(&crate::json::Value::object(entries)),
+    crate::safe_io::atomic_write_no_symlink(
+        &out.join("receipt.json"),
+        &crate::json::stringify(&crate::json::Value::object(entries)),
     )
-    .map_err(|error| error.to_string())
 }
 
 /// Current Unix epoch seconds.
@@ -169,14 +349,7 @@ pub fn worktree_tree(repo: &Path) -> Option<String> {
 }
 
 fn alternate_object_dirs(real_objects: &Path) -> std::ffi::OsString {
-    let mut dirs = std::ffi::OsString::from(real_objects);
-    if let Some(existing) = std::env::var_os("GIT_ALTERNATE_OBJECT_DIRECTORIES") {
-        if !existing.is_empty() {
-            dirs.push(if cfg!(windows) { ";" } else { ":" });
-            dirs.push(existing);
-        }
-    }
-    dirs
+    std::ffi::OsString::from(real_objects)
 }
 
 fn git_path(repo: &Path, entry: &str) -> Option<PathBuf> {

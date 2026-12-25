@@ -182,6 +182,7 @@ fn mutate(args: &[String]) -> Envelope {
 /// Flags that name a path. With `--worktree-root` a relative one is read from that folder.
 const PATH_FLAGS: &[&str] = &[
     "package",
+    "project-root",
     "out",
     "patches",
     "line-map",
@@ -347,8 +348,9 @@ fn package_outside_worktree(command: &str, flags: &Flags) -> Option<Envelope> {
     ))
 }
 
-/// `mutate diff`, `patch`, `generate`, and `run` with no `--package` take the git root of the
-/// working directory. The flag is added to the argv, so a `nextCall` names it.
+/// `mutate diff`, `patch`, `generate`, and `run` with no `--package` take `--project-root`
+/// (resolved to nearest git root) or the git root of the working directory. Hard-refuses
+/// `$HOME` and filesystem roots unless `--allow-home-root` is explicitly passed.
 fn with_default_package(
     command: &str,
     args: &[String],
@@ -358,13 +360,62 @@ fn with_default_package(
     if !matches!(
         command,
         "mutate.diff" | "mutate.patch" | "mutate.generate" | "mutate.run"
-    ) || flags.get("package").is_some()
-    {
+    ) {
         return Ok(flags);
+    }
+    let allow_home = flags.bool("allow-home-root", false);
+    if let Some(pkg) = flags.get("package") {
+        if let Err(err) =
+            crate::conventions::guard_not_home_or_root(std::path::Path::new(pkg), allow_home)
+        {
+            return Err(Box::new(Envelope::new(
+                false,
+                command,
+                err,
+                "Pass --package / --project-root pointing to a git repository (or pass --allow-home-root to override).",
+            )));
+        }
+        return Ok(flags);
+    }
+    if let Some(pr) = flags.get("project-root") {
+        let resolved = match crate::conventions::resolve_project_root(
+            std::path::Path::new(pr),
+            allow_home,
+            true,
+        ) {
+            Ok(root) => root,
+            Err(err) => {
+                return Err(Box::new(Envelope::new(
+                    false,
+                    command,
+                    err,
+                    "Pass --project-root pointing to a git repository (or pass --allow-home-root to override).",
+                )));
+            }
+        };
+        let mut args = args.to_vec();
+        args.push(format!("--package={}", resolved.display()));
+        return Ok(Flags::parse(&args));
+    }
+    if let Err(err) = crate::conventions::guard_not_home_or_root(cwd, allow_home) {
+        return Err(Box::new(Envelope::new(
+            false,
+            command,
+            err,
+            "Pass --project-root <repo> inside a git repository (or pass --allow-home-root to override).",
+        )));
     }
     let Some(root) = crate::worktree::default_package(cwd) else {
         return Err(Box::new(missing_package(command, cwd)));
     };
+    if let Err(err) = crate::conventions::guard_not_home_or_root(&root, allow_home) {
+        return Err(Box::new(Envelope::new(
+            false,
+            command,
+            err,
+            "Pass --project-root <repo> inside a git repository (or pass --allow-home-root to override).",
+        )));
+    }
     let mut args = args.to_vec();
     args.push(format!("--package={}", root.display()));
     Ok(Flags::parse(&args))
@@ -787,15 +838,18 @@ fn gap_fix(flags: &Flags) -> Envelope {
         .get("root")
         .map(PathBuf::from)
         .unwrap_or_else(|| state_dir.clone());
-    let state = match memory::fix_gap(
-        &memory::load_state(&state_dir),
-        &id,
-        &file,
-        line,
-        &guard,
-        &commit,
-        &root,
-    ) {
+    let loaded = match memory::load_state_checked(&state_dir) {
+        Ok(state) => state,
+        Err(message) => {
+            return Envelope::new(
+                false,
+                command,
+                message,
+                "Repair or restore state.json before updating gaps; nothing was overwritten.",
+            )
+        }
+    };
+    let state = match memory::fix_gap(&loaded, &id, &file, line, &guard, &commit, &root) {
         Ok(state) => state,
         Err(message) => return Envelope::new(false, command, message, "The gap is still a gap."),
     };
@@ -826,7 +880,17 @@ pub fn gap_revert(flags: &Flags) -> Envelope {
         Ok(value) => value.to_string(),
         Err(message) => return missing(command, &message),
     };
-    let loaded = memory::load_state(&state_dir);
+    let loaded = match memory::load_state_checked(&state_dir) {
+        Ok(state) => state,
+        Err(message) => {
+            return Envelope::new(
+                false,
+                command,
+                message,
+                "Repair or restore state.json before reverting gaps; nothing was overwritten.",
+            )
+        }
+    };
     let (state, text) = match memory::revert_gap(&loaded, &id) {
         Ok(value) => value,
         Err(message) => return Envelope::new(false, command, message, "Nothing was deleted."),
@@ -879,12 +943,19 @@ fn guard_check(flags: &Flags) -> Envelope {
         .get("root")
         .map(PathBuf::from)
         .unwrap_or_else(|| state_dir.clone());
-    let (ok, summary) = memory::guard_allows(
-        &memory::load_state(&state_dir),
-        &guard,
-        flags.get("message").unwrap_or(""),
-        &root,
-    );
+    let loaded = match memory::load_state_checked(&state_dir) {
+        Ok(state) => state,
+        Err(message) => {
+            return Envelope::new(
+                false,
+                command,
+                message,
+                "Repair or restore state.json before checking guards.",
+            )
+        }
+    };
+    let (ok, summary) =
+        memory::guard_allows(&loaded, &guard, flags.get("message").unwrap_or(""), &root);
     Envelope::new(
         ok,
         command,
@@ -998,7 +1069,15 @@ fn findings_add(flags: &Flags) -> Envelope {
             );
         };
         finding.hash = Some(memory::line_hash(&source));
-        let mut state = memory::load_state(&state_dir);
+        let mut state = match memory::load_state_checked(&state_dir) {
+            Ok(state) => state,
+            Err(message) => return Envelope::new(
+                false,
+                command,
+                message,
+                "Repair or restore state.json before recording findings; nothing was overwritten.",
+            ),
+        };
         state.decisions.retain(|item| item.id != id);
         state.decisions.push(memory::Decision {
             id: id.clone(),
@@ -1299,7 +1378,12 @@ fn schema(args: &[String]) -> Envelope {
     if let Some(envelope) = refused("schema", &flags) {
         return envelope;
     }
-    let name = flags.positionals.first().map(String::as_str);
+    let stray = flags.texts("_");
+    let name = flags
+        .positionals
+        .first()
+        .or_else(|| stray.first())
+        .map(String::as_str);
     schema_cmd::run(name)
 }
 

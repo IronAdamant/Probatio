@@ -1,14 +1,44 @@
-//! Pin the verbatim Velum core subset embedded in `src/velum/`.
+//! Pin the verbatim Velum v0.3.6 core subset embedded in `src/velum/`.
 
 use std::fs;
 use std::path::Path;
 
 use probatio::velum::crypto::sha256_hex;
 
-const EXPECTED_FILES: &[(&str, &str)] = &[(
-    "crypto.rs",
-    "2a776531d786a0f01cc657cc6020f3a1a9c5aa1c97a8e419c0086e1bf50cebfd",
-)];
+const EXPECTED_FILES: &[(&str, &str)] = &[
+    (
+        "compact.rs",
+        "f921bdfe8708f3e95f95b5a8bdba7826728ecf39a0a60de7ac1661aedf40e82e",
+    ),
+    (
+        "crypto.rs",
+        "2a776531d786a0f01cc657cc6020f3a1a9c5aa1c97a8e419c0086e1bf50cebfd",
+    ),
+    (
+        "git_config.rs",
+        "d89ff66a293a9e75d1485fb6e32b1f891cdcfdd15b2ac82d3b8eff980af3d832",
+    ),
+    (
+        "git_union.rs",
+        "134806e05a3d105bf2934534287b3716a843f15e3661c28800761711d62a6ae0",
+    ),
+    (
+        "health.rs",
+        "77e2f54b859266d7f2dec6a0576b89588ba65de3236a8052f1c736e8336158cf",
+    ),
+    (
+        "json.rs",
+        "4e130db194726393f9d8ff383b94ba596b7052b6535a1e75c4088bc22fd7c0be",
+    ),
+    (
+        "json_parse.rs",
+        "c514d82dc0007cb31761d68683a041f3c139bb2e2612b581a46e8d6a56d3e989",
+    ),
+    (
+        "root.rs",
+        "c9138164bc5ec53fd1afc2c1650a299052b50bad13e33e385c2aac2bc8d1163e",
+    ),
+];
 
 fn normalize_crlf(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
@@ -47,5 +77,18 @@ fn velum_subset_matches_pinned_hashes() {
         })
         .collect();
     found.sort();
-    assert_eq!(found, vec!["crypto.rs", "mod.rs"]);
+    assert_eq!(
+        found,
+        vec![
+            "compact.rs",
+            "crypto.rs",
+            "git_config.rs",
+            "git_union.rs",
+            "health.rs",
+            "json.rs",
+            "json_parse.rs",
+            "mod.rs",
+            "root.rs",
+        ]
+    );
 }

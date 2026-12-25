@@ -1535,10 +1535,10 @@ fn shipped_run_uses_a_files_map_and_records_the_command() {
     }
     assert!(spawned >= 1, "{value:?}");
     assert!(uncovered >= 1, "{value:?}");
-    // The baseline, one unmutated run in the mutant tree, and each spawned mutant.
+    // The scratch-tree baseline and each spawned mutant.
     assert_eq!(
         std::fs::read_to_string(&log).unwrap().lines().count(),
-        spawned + 2
+        spawned + 1
     );
     assert_eq!(
         value

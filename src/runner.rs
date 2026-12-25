@@ -128,6 +128,8 @@ struct BaselineRun {
     skipped: u64,
     /// Up to ten skipped or ignored test names from the baseline output, in output order.
     skipped_tests: Vec<String>,
+    /// Process exit code of the live baseline run (not stored in `baseline.json`).
+    exit_code: Option<i32>,
 }
 
 /// "Waited 95 s for a cargo build lock (not counted against the clock): ..." naming the holder
@@ -248,6 +250,34 @@ pub fn run(flags: &Flags) -> Envelope {
             &suite,
         );
     }
+    // Refuse mutating symlinks, reparse points, or targets escaping the package upfront.
+    for mutant in &mutants {
+        let target = match safe_join(&package, &mutant.file) {
+            Ok(p) => p,
+            Err(msg) => {
+                return attach_suite(
+                    Envelope::new(
+                        false,
+                        command,
+                        msg,
+                        "Refused mutating a path outside the package.",
+                    ),
+                    &suite,
+                );
+            }
+        };
+        if let Err(msg) = crate::safe_io::verify_contained_regular_write(&package, &target) {
+            return attach_suite(
+                Envelope::new(
+                    false,
+                    command,
+                    msg,
+                    "Refused mutating symlinks, reparse points, or targets outside the package.",
+                ),
+                &suite,
+            );
+        }
+    }
     // The text each mutated file has now: the mutant spans were read from it, so the mutant
     // trees are made and restored from this, not from a file edited while the run goes on.
     let snapshot = snapshot_files(&package, &mutants);
@@ -304,6 +334,14 @@ pub fn run(flags: &Flags) -> Envelope {
     let unset = options.unset.clone();
     let project = project_env(&package);
     let max_selected = selection_cap(flags);
+    if let Some(raw_map_path) = flags.get("line-map") {
+        if let Err(msg) = crate::safe_io::validate_line_map_file(raw_map_path) {
+            return attach_suite(
+                Envelope::new(false, command, msg, "Pass a valid line map file."),
+                &suite,
+            );
+        }
+    }
     let caller_line_map = flags
         .get("line-map")
         .filter(|path| usable_line_map(path))
@@ -314,6 +352,9 @@ pub fn run(flags: &Flags) -> Envelope {
         None => decide::TestMap::slip(),
     };
     let python = parse_python(&suite);
+    if python.is_none() {
+        suite = resolve_python_in_shell(&suite, &package);
+    }
     let python_files = match &python {
         Some(parsed) if parsed.kind == PythonKind::Unittest => {
             unittest_files(&package, parsed.start_dir.as_deref())
@@ -414,10 +455,10 @@ pub fn run(flags: &Flags) -> Envelope {
         None
     };
     let seed = flags.get("target-dir").map(PathBuf::from);
-    // `--worktree-root` (a lane's worktree, someone else's) or `--target-dir`: nothing runs in the
-    // package. The baseline runs in the first mutant tree, with its own build folder, and is that
-    // tree's unmutated check too.
-    let in_tree = (flags.get("worktree-root").is_some() || seed.is_some()) && pinned.is_none();
+    // Scratch-only baseline: whenever `pinned` is absent, run the baseline in the first
+    // scratch mutant tree rather than the live user worktree so tests (e.g. Python
+    // `__pycache__`, build caches, temp files) NEVER dirty `git status` in the user's repo.
+    let in_tree = pinned.is_none();
     let workers_n = flags.int("workers", 1).unwrap_or(1).max(1) as usize;
     let place = Place {
         git,
@@ -462,9 +503,19 @@ pub fn run(flags: &Flags) -> Envelope {
         let target = slots[0].target.clone();
         run_env.retain(|(key, _)| key != "CARGO_TARGET_DIR");
         run_env.push(("CARGO_TARGET_DIR".into(), target.display().to_string()));
+        if !run_env
+            .iter()
+            .any(|(key, _)| key.eq_ignore_ascii_case("PYTHONDONTWRITEBYTECODE"))
+        {
+            run_env.push(("PYTHONDONTWRITEBYTECODE".into(), "1".into()));
+        }
         baseline_suite = with_target_dir(&baseline_suite, &target);
-        // The first build of the tree happens here, as in a tree check.
-        baseline_clock = timeout.saturating_mul(10).max(Duration::from_secs(1800));
+        // Stretch the first-build clock to 30 min only when the caller explicitly asked for an
+        // isolated cross-worktree/target-dir build (`--worktree-root` / `--target-dir`), so
+        // explicit `--timeout-ms` values on normal scratch baselines are strictly honored.
+        if flags.get("worktree-root").is_some() || seed.is_some() {
+            baseline_clock = timeout.saturating_mul(10).max(Duration::from_secs(1800));
+        }
         ready = Some(Ready {
             slots,
             first_checked: true,
@@ -491,6 +542,7 @@ pub fn run(flags: &Flags) -> Envelope {
         }
     }
     let strict_skips = flags.bool("strict-skips", false);
+    let require_test_report = flags.bool("require-test-report", false);
     let mut coverage_note: Option<String> = None;
     let mut baseline = if let Some(parsed) = &python {
         let python_suite = PythonSuite {
@@ -526,6 +578,7 @@ pub fn run(flags: &Flags) -> Envelope {
             &run_env,
             &unset_here,
             strict_skips,
+            require_test_report,
         )
     };
     let mut tool_ledger: Vec<LedgerEntry> = Vec::new();
@@ -640,7 +693,8 @@ pub fn run(flags: &Flags) -> Envelope {
             next.push_str(&format!(" Last output: {}", baseline.tail));
         }
         let mut summary = summary.to_string();
-        if baseline.kind == Baseline::TimedOut && ready.is_some() {
+        let isolated_build = flags.get("worktree-root").is_some() || seed.is_some();
+        if baseline.kind == Baseline::TimedOut && ready.is_some() && isolated_build {
             summary = format!(
                 "The baseline timed out in the mutant tree, where it also builds: the clock was {} s (10 times the suite clock, at least 30 minutes). Nothing was mutated.",
                 baseline_clock.as_secs()
@@ -659,7 +713,13 @@ pub fn run(flags: &Flags) -> Envelope {
                 clock.ms.saturating_mul(2)
             );
         }
-        if ready.is_some() && baseline.kind == Baseline::Red {
+        if ready.is_some()
+            && matches!(baseline.kind, Baseline::Red | Baseline::NoReport)
+            && baseline.exit_code.is_some_and(|code| code != 0)
+        {
+            summary.push_str(
+                " The suite fails in the mutant tree with no mutant applied; if a test needs a file git ignores, list it in .probatio.json as \"copy\": [\"path\"].",
+            );
             next.push_str(" The baseline ran in the mutant tree (a copy of your tracked and untracked files outside your tree), not in your tree. If the suite passes in your tree, a test needs a file git ignores: list it in .probatio.json as \"copy\": [\"path\"].");
         }
         if let Some(lock) = &baseline.lock_note {
@@ -824,7 +884,8 @@ pub fn run(flags: &Flags) -> Envelope {
                 None
             }
         });
-    let deadline = budget_ms.map(|limit| call_started + Duration::from_millis(limit));
+    let deadline =
+        budget_ms.and_then(|limit| crate::safe_io::bounded_deadline_millis(call_started, limit));
     let score_timeout = Duration::from_millis(if explicit_timeout.is_some() {
         timeout_ms
     } else {
@@ -844,8 +905,19 @@ pub fn run(flags: &Flags) -> Envelope {
     for mutant in &mutants {
         let path = result_path(&out, &mutant.id);
         if path.exists() {
-            if let Some(kind) = verdict_of_file(&path) {
-                verdicts.push(kind);
+            match verdict_of_file(&path) {
+                Some(kind) => verdicts.push(kind),
+                None => {
+                    return attach_suite(
+                        Envelope::new(
+                            false,
+                            command,
+                            format!("corrupt mutant result file: {}", path.display()),
+                            "Remove or regenerate the corrupt result file, then rerun.",
+                        ),
+                        &suite,
+                    );
+                }
             }
             continue;
         }
@@ -1047,6 +1119,7 @@ pub fn run(flags: &Flags) -> Envelope {
             commit: pinned.clone(),
             mutant_hash,
             project_env: project.clone(),
+            require_test_report,
         });
         started_this_call += 1;
     }
@@ -1703,6 +1776,7 @@ fn prepared_baseline(
     env: &[(String, String)],
     unset: &[String],
     strict_skips: bool,
+    require_test_report: bool,
 ) -> BaselineRun {
     let path = out.join("baseline.json");
     if let Some(mut saved) = read_baseline(&path) {
@@ -1726,10 +1800,14 @@ fn prepared_baseline(
         &pairs,
         &unset_ref,
     );
-    let mut run = baseline_from(&timed, strict_skips);
+    let mut run = baseline_from(&timed, strict_skips, require_test_report);
     if timed.spawned && !timed.timed_out {
         if let Some(kind) = shell_baseline(&timed, package) {
-            if !(kind == Baseline::Green && run.kind == Baseline::UnexpectedSkips) {
+            // Never allow TAP/script_line parsing to upgrade a failing/no-report/skipped
+            // baseline (or non-zero exit) to GREEN.
+            if !(kind == Baseline::Green
+                && (run.kind != Baseline::Green || timed.status != Some(0)))
+            {
                 run.kind = kind;
             }
         }
@@ -1741,7 +1819,7 @@ fn prepared_baseline(
     run
 }
 
-fn baseline_from(timed: &TimedRun, strict_skips: bool) -> BaselineRun {
+fn baseline_from(timed: &TimedRun, strict_skips: bool, require_test_report: bool) -> BaselineRun {
     let stats = decide::parse_baseline_stats(&timed.stdout, &timed.stderr);
     let evidence = stats.evidence_summary();
     let skipped = stats.skipped.unwrap_or(0);
@@ -1752,13 +1830,14 @@ fn baseline_from(timed: &TimedRun, strict_skips: bool) -> BaselineRun {
         .cloned()
         .collect();
     BaselineRun {
-        kind: decide::judge_baseline_strict(
+        kind: decide::judge_baseline_with_policy(
             timed.spawned,
             timed.timed_out,
             timed.status,
             &timed.stdout,
             &timed.stderr,
             strict_skips,
+            require_test_report,
         ),
         // The suite's own time: a wait on another cargo's lock is not part of it.
         duration_ms: Some(duration_ms(timed.duration.saturating_sub(timed.lock_wait))),
@@ -1778,6 +1857,7 @@ fn baseline_from(timed: &TimedRun, strict_skips: bool) -> BaselineRun {
         ledger: Vec::new(),
         skipped,
         skipped_tests,
+        exit_code: timed.status,
     }
 }
 
@@ -1799,8 +1879,10 @@ fn apply_shell_report(mut scored: Scored, timed: &TimedRun, package: &Path) -> S
             Scored::new(Verdict::Error, scored.duration_ms, false)
         }
         Some(crate::script_line::ScriptHit::Named(failed)) if failed.is_empty() => {
-            scored.kind = Verdict::Survived;
-            scored.killed_by.clear();
+            if timed.status == Some(0) {
+                scored.kind = Verdict::Survived;
+                scored.killed_by.clear();
+            }
             scored
         }
         Some(crate::script_line::ScriptHit::Named(failed)) => {
@@ -1933,6 +2015,7 @@ fn read_baseline(path: &Path) -> Option<BaselineRun> {
         ledger,
         skipped,
         skipped_tests,
+        exit_code: None,
     })
 }
 
@@ -1956,6 +2039,7 @@ struct ScoreJob {
     commit: Option<String>,
     mutant_hash: String,
     project_env: Vec<(String, String)>,
+    require_test_report: bool,
 }
 
 /// Where and how long each mutant runs: a git worktree of `repo`, or a copy of `package`.
@@ -2299,7 +2383,8 @@ fn check_tree_stats(
 /// A job that edits nothing: the suite as written, in a slot tree, with `file` (from the
 /// package) rewritten unchanged so its crate is rebuilt the way a mutant's would be.
 fn plain_job(package: &Path, suite: &str, file: &str) -> Result<ScoreJob, String> {
-    let rendered = decide::render_suite(suite, &[])
+    let resolved_suite = resolve_python_in_shell(suite, package);
+    let rendered = decide::render_suite(&resolved_suite, &[])
         .map(|(rendered, _)| decide::fill_place(&rendered, None))
         .map_err(|name| format!("The test name {name} cannot be placed in the suite command."))?;
     Ok(ScoreJob {
@@ -2331,6 +2416,7 @@ fn plain_job(package: &Path, suite: &str, file: &str) -> Result<ScoreJob, String
         commit: None,
         mutant_hash: String::new(),
         project_env: project_env(package),
+        require_test_report: false,
     })
 }
 
@@ -2415,7 +2501,7 @@ pub(crate) fn time_tree(
     file: &str,
     seed: Option<&Path>,
 ) -> Result<TreeTiming, String> {
-    let job = plain_job(package, suite, file)?;
+    let mut job = plain_job(package, suite, file)?;
     let (repo, git) = tree_source(package);
     let place = Place {
         git,
@@ -2431,6 +2517,23 @@ pub(crate) fn time_tree(
         .collect();
     let mut slots = ready_slot(&place, snapshot)?;
     let slot = &mut slots[0];
+    if let Some(parsed) = parse_python(suite) {
+        let reporter = ensure_reporter(&slot.dir, parsed.kind)?;
+        let files = if parsed.kind == PythonKind::Unittest {
+            unittest_files(package, parsed.start_dir.as_deref())
+        } else {
+            Vec::new()
+        };
+        let program = interpreter_for(&parsed.program, package);
+        job.launch = Some(PythonLaunch {
+            reporter,
+            program,
+            names: Vec::new(),
+            files,
+            extra: parsed.extra,
+            kind: parsed.kind,
+        });
+    }
     let cold = fs::read_dir(&slot.target)
         .map(|mut entries| entries.next().is_none())
         .unwrap_or(true);
@@ -3048,6 +3151,9 @@ fn apply_and_run(job: &ScoreJob, root: &Path, package: &Path, timeout: Duration)
         Ok(path) => path,
         Err(message) => return error_scored(message),
     };
+    if let Err(message) = crate::safe_io::verify_contained_regular_write(root, &file) {
+        return error_scored(message);
+    }
     let text = match fs::read_to_string(&file) {
         Ok(text) => text,
         Err(error) => return error_scored(error.to_string()),
@@ -3063,6 +3169,9 @@ fn apply_and_run(job: &ScoreJob, root: &Path, package: &Path, timeout: Duration)
         Ok(applied) => applied,
         Err(message) => return error_scored(message),
     };
+    if let Err(message) = crate::safe_io::verify_contained_regular_write(root, &file) {
+        return error_scored(message);
+    }
     if let Err(error) = fs::write(&file, updated) {
         return error_scored(error.to_string());
     }
@@ -3088,8 +3197,8 @@ fn apply_and_run(job: &ScoreJob, root: &Path, package: &Path, timeout: Duration)
         return scored;
     }
     let suite = &job.rendered;
-    let timed = if let Some(launch) = &job.launch {
-        launch_python(
+    let (timed, py_report) = if let Some(launch) = &job.launch {
+        let (t, rep) = launch_python(
             root,
             package,
             launch,
@@ -3100,7 +3209,8 @@ fn apply_and_run(job: &ScoreJob, root: &Path, package: &Path, timeout: Duration)
                 env: &job.project_env,
                 unset: &job.unset,
             },
-        )
+        );
+        (t, Some(rep))
     } else {
         let pairs: Vec<(&str, &str)> = job
             .project_env
@@ -3108,11 +3218,15 @@ fn apply_and_run(job: &ScoreJob, root: &Path, package: &Path, timeout: Duration)
             .map(|(key, value)| (key.as_str(), value.as_str()))
             .collect();
         let unset: Vec<&str> = job.unset.iter().map(String::as_str).collect();
-        process::run_shell_prepared(suite, Some(root), Some(package), timeout, &pairs, &unset)
+        (
+            process::run_shell_prepared(suite, Some(root), Some(package), timeout, &pairs, &unset),
+            None,
+        )
     };
-    let mut scored = score_timed(
+    let mut scored = score_timed_with_report(
         &timed,
         job.launch.is_some() || suite.contains("--test-reporter="),
+        py_report.as_deref(),
     );
     if job.launch.is_none() && !suite.contains("--test-reporter=") {
         scored = apply_shell_report(scored, &timed, package);
@@ -3127,7 +3241,28 @@ fn apply_and_run(job: &ScoreJob, root: &Path, package: &Path, timeout: Duration)
     if scored.kind == Verdict::Survived && !timed.timed_out && timed.status == Some(0) {
         let stats = decide::parse_baseline_stats(&timed.stdout, &timed.stderr);
         if stats.runner.is_some() {
+            if job.mutant.id != "unmutated" && stats.ran_no_tests {
+                scored.kind = Verdict::Error;
+                scored.output = match stats.evidence_summary() {
+                    Some(ev) => format!("The suite ran 0 tests for this mutant ({ev})."),
+                    None => "The suite ran 0 tests for this mutant.".into(),
+                };
+            } else if stats.failed.unwrap_or(0) > 0 {
+                scored.kind = Verdict::Error;
+                scored.output = stats
+                    .evidence_summary()
+                    .unwrap_or_else(|| "The suite exited 0 but reported failed tests.".into());
+            }
             scored.baseline_stats = Some(stats);
+        } else if job.mutant.id != "unmutated"
+            && job.require_test_report
+            && job.launch.is_none()
+            && !suite.contains("--test-reporter=")
+        {
+            scored.kind = Verdict::Error;
+            scored.output =
+                "The suite exited 0 without a recognized test report (--require-test-report)."
+                    .into();
         }
     }
     if matches!(scored.kind, Verdict::Error | Verdict::Unviable) && scored.output.is_empty() {
@@ -3258,10 +3393,9 @@ fn confirm_python_kill(
     };
     let mut hits = vec![0usize; scored.killed_by.len()];
     for _ in 0..2 {
-        let again = score_timed(
-            &launch_python(root, package, launch, Some(&scored.killed_by), None, &suite),
-            true,
-        );
+        let (again_timed, again_rep) =
+            launch_python(root, package, launch, Some(&scored.killed_by), None, &suite);
+        let again = score_timed_with_report(&again_timed, true, Some(&again_rep));
         for (index, name) in scored.killed_by.iter().enumerate() {
             let matched = again
                 .killed_by
@@ -3302,8 +3436,8 @@ fn rerun_one(job: &ScoreJob, root: &Path, package: &Path, timeout: Duration, nam
             env: &job.project_env,
             unset: &job.unset,
         };
-        let timed = launch_python(root, package, launch, Some(&names), None, &suite);
-        return score_timed(&timed, true);
+        let (timed, rep) = launch_python(root, package, launch, Some(&names), None, &suite);
+        return score_timed_with_report(&timed, true, Some(&rep));
     }
     let suite = &job.rendered;
     let command = if !name.is_empty() && suite.contains("--test-reporter=") {
@@ -3396,8 +3530,9 @@ fn node_pattern_command(suite: &str, names: &[String]) -> String {
 }
 
 fn error_scored(message: String) -> Scored {
-    let _ = message;
-    Scored::new(Verdict::Error, 0, false)
+    let mut scored = Scored::new(Verdict::Error, 0, false);
+    scored.output = message;
+    scored
 }
 
 fn safe_join(root: &Path, file: &str) -> Result<PathBuf, String> {
@@ -3916,25 +4051,59 @@ fn parse_python(command: &str) -> Option<ParsedPython> {
             start_dir: None,
         });
     }
-    if python
-        && words.len() >= 4
-        && words[1] == "-m"
-        && words[2] == "unittest"
-        && words[3] == "discover"
-    {
-        let start_dir = match &words[4..] {
-            [] => None,
-            [flag, dir] if flag == "-s" => Some(dir.clone()),
-            _ => return None,
-        };
-        return Some(ParsedPython {
-            kind: PythonKind::Unittest,
-            program: words[0].clone(),
-            extra: Vec::new(),
-            start_dir,
-        });
+    if python && words.len() >= 3 && words[1] == "-m" && words[2] == "unittest" {
+        if words.len() == 3 && command_asks_for_names(command) {
+            return Some(ParsedPython {
+                kind: PythonKind::Unittest,
+                program: words[0].clone(),
+                extra: Vec::new(),
+                start_dir: None,
+            });
+        }
+        if words.get(3).map(String::as_str) == Some("discover") {
+            let start_dir = match &words[4..] {
+                [] => None,
+                [flag, dir] if flag == "-s" => Some(dir.clone()),
+                _ => return None,
+            };
+            return Some(ParsedPython {
+                kind: PythonKind::Unittest,
+                program: words[0].clone(),
+                extra: Vec::new(),
+                start_dir,
+            });
+        }
     }
     None
+}
+
+/// Rewrite a leading bare `python` / `python3` in a shell suite command to the resolved
+/// non-WindowsApps interpreter (`interpreter_for`), preventing Windows MS Store stub failures in
+/// `time_tree` (`mutate diff --estimate`) and non-reporter shell commands.
+fn resolve_python_in_shell(suite: &str, package: &Path) -> String {
+    let trimmed = suite.trim_start();
+    let Some(first) = trimmed.split_whitespace().next() else {
+        return suite.to_string();
+    };
+    if first != "python3" && first != "python" {
+        return suite.to_string();
+    }
+    let resolved = interpreter_for(first, package);
+    if resolved == first {
+        return suite.to_string();
+    }
+    let resolved = if cfg!(windows) {
+        resolved.replace('\\', "/")
+    } else {
+        resolved
+    };
+    let rest = &trimmed[first.len()..];
+    let quoted = if resolved.contains(char::is_whitespace) {
+        format!("\"{resolved}\"")
+    } else {
+        resolved
+    };
+    format!("{quoted}{rest}")
 }
 
 fn file_name(program: &str) -> &str {
@@ -4095,9 +4264,9 @@ fn python_baseline(
         extra: parsed.extra.clone(),
         kind: parsed.kind,
     };
-    let timed = launch_python(package, package, &launch, None, coverage, suite);
-    let kind = judge_python_baseline(&timed, strict_skips);
-    let parsed_report = report::parse(&timed.stdout);
+    let (timed, report_body) = launch_python(package, package, &launch, None, coverage, suite);
+    let kind = judge_python_baseline_with_report(&timed, Some(&report_body), strict_skips);
+    let parsed_report = report::parse(&report_body);
     let text_stats = decide::parse_baseline_stats(&timed.stdout, &timed.stderr);
     let (skipped, skipped_tests) = if let Some(rep) = &parsed_report {
         let rep_skips = rep.skipped.max(0) as u64;
@@ -4156,10 +4325,20 @@ fn python_baseline(
         ledger: Vec::new(),
         skipped,
         skipped_tests,
+        exit_code: timed.status,
     })
 }
 
+#[allow(dead_code)]
 fn judge_python_baseline(timed: &TimedRun, strict_skips: bool) -> Baseline {
+    judge_python_baseline_with_report(timed, None, strict_skips)
+}
+
+fn judge_python_baseline_with_report(
+    timed: &TimedRun,
+    private_report: Option<&str>,
+    strict_skips: bool,
+) -> Baseline {
     if !timed.spawned {
         return Baseline::MissingTool;
     }
@@ -4172,8 +4351,12 @@ fn judge_python_baseline(timed: &TimedRun, strict_skips: bool) -> Baseline {
     if store_python_stub(&timed.stderr) || store_python_stub(&timed.stdout) {
         return Baseline::MissingTool;
     }
-    match report::parse(&timed.stdout) {
+    let report_src = private_report.unwrap_or(&timed.stdout);
+    match report::parse(report_src) {
         Some(report) => {
+            if timed.status != Some(0) && report.fail == 0 && report.failures.is_empty() {
+                return Baseline::Red;
+            }
             let judged = report::judge_baseline_strict(&report, strict_skips);
             if strict_skips
                 && judged == Baseline::Green
@@ -4195,7 +4378,10 @@ struct SuiteEnv<'a> {
     unset: &'a [String],
 }
 
-/// Run the Python reporter in `root`. `names` replaces the launch's own names when given.
+static PY_REPORT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Run the Python reporter in `root` with a private `PROBATIO_REPORT_FILE` so user stdout or
+/// `atexit` handlers cannot spoof the JSON report. Returns `(TimedRun, private_report_text)`.
 fn launch_python(
     root: &Path,
     bin_root: &Path,
@@ -4203,7 +4389,7 @@ fn launch_python(
     names: Option<&[String]>,
     coverage: Option<&Path>,
     suite: &SuiteEnv,
-) -> TimedRun {
+) -> (TimedRun, String) {
     let names = names.unwrap_or(&launch.names);
     let args = reporter_args(
         &launch.reporter,
@@ -4212,14 +4398,22 @@ fn launch_python(
         &launch.files,
         &launch.extra,
     );
+    let seq = PY_REPORT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let report_file =
+        std::env::temp_dir().join(format!("probatio-pyrep-{}-{seq}.json", std::process::id()));
+    let _ = fs::remove_file(&report_file);
     let mut owned = python_env(root, coverage);
+    owned.push((
+        "PROBATIO_REPORT_FILE".to_string(),
+        report_file.display().to_string(),
+    ));
     owned.extend(suite.env.iter().cloned());
     let env: Vec<(&str, &str)> = owned
         .iter()
         .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect();
     let unset_ref: Vec<&str> = suite.unset.iter().map(String::as_str).collect();
-    process::run_argv_prepared(
+    let timed = process::run_argv_prepared(
         &launch.program,
         &args,
         Some(root),
@@ -4227,7 +4421,10 @@ fn launch_python(
         suite.timeout,
         &env,
         &unset_ref,
-    )
+    );
+    let body = fs::read_to_string(&report_file).unwrap_or_default();
+    let _ = fs::remove_file(&report_file);
+    (timed, body)
 }
 
 fn python_env(root: &Path, coverage: Option<&Path>) -> Vec<(String, String)> {
@@ -4453,7 +4650,7 @@ fn output_tail(stdout: &str, stderr: &str) -> String {
         let skip = tail.chars().count() - 300;
         tail = format!("...{}", tail.chars().skip(skip).collect::<String>());
     }
-    tail
+    crate::output_redact::redact_secrets_and_tags(&tail)
 }
 
 fn ensure_reporter(out: &Path, kind: PythonKind) -> Result<PathBuf, String> {
@@ -4468,6 +4665,10 @@ fn ensure_reporter(out: &Path, kind: PythonKind) -> Result<PathBuf, String> {
 }
 
 fn score_timed(timed: &TimedRun, python: bool) -> Scored {
+    score_timed_with_report(timed, python, None)
+}
+
+fn score_timed_with_report(timed: &TimedRun, python: bool, private_report: Option<&str>) -> Scored {
     let duration_ms = duration_ms(timed.duration);
     if timed.timed_out {
         return Scored::new(Verdict::Timeout, duration_ms, true);
@@ -4500,7 +4701,8 @@ fn score_timed(timed: &TimedRun, python: bool) -> Scored {
         return scored;
     }
     if python {
-        if let Some(report) = report::parse(&timed.stdout) {
+        let report_src = private_report.unwrap_or(&timed.stdout);
+        if let Some(report) = report::parse(report_src) {
             let judged = report::judge_mutant(&report);
             let mut scored = Scored::new(judged.verdict, duration_ms, false);
             scored.killed_by = judged.killed_by;
@@ -5856,13 +6058,13 @@ mod tests {
         let script = format!("echo ran >> '{}'; echo ok", log.display());
         let first = run_with(&package, &patches, &out, &["--suite-command", &script]);
         assert!(first.ok, "{}", first.summary);
-        // The baseline, one unmutated run in the mutant tree, and the mutant.
-        assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 3);
+        // The scratch-tree baseline and the mutant (no redundant live-worktree baseline).
+        assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 2);
         let second = run_with(&package, &patches, &out, &["--suite-command", &script]);
         assert!(second.ok, "{}", second.summary);
         assert_eq!(
             fs::read_to_string(&log).unwrap().lines().count(),
-            3,
+            2,
             "resume ran the suite again"
         );
         let _ = fs::remove_dir_all(&package);
@@ -6123,10 +6325,10 @@ mod tests {
         }
         assert!(spawned >= 1);
         assert!(uncovered >= 1);
-        // The baseline, one unmutated run in the mutant tree, and each spawned mutant.
+        // The scratch-tree baseline and each spawned mutant.
         assert_eq!(
             fs::read_to_string(&log).unwrap().lines().count(),
-            spawned + 2
+            spawned + 1
         );
         let stopped = package.join("stopped");
         let refusal = run_with(
@@ -6176,7 +6378,7 @@ mod tests {
             "{}",
             unnamed.summary
         );
-        assert!(!log.exists() || fs::read_to_string(&log).unwrap().lines().count() == spawned + 2);
+        assert!(!log.exists() || fs::read_to_string(&log).unwrap().lines().count() == spawned + 1);
         let _ = fs::remove_dir_all(&package);
     }
 
@@ -6325,27 +6527,21 @@ mod tests {
         );
         assert!(envelope.ok, "{} {}", envelope.summary, envelope.next);
         let text = fs::read_to_string(package.join("seen.txt")).unwrap_or_default();
-        // The first line is the baseline, which runs in the package as written.
-        assert!(
-            text.lines()
-                .next()
-                .unwrap_or("")
-                .starts_with("/user/target|"),
-            "{text}"
-        );
-        let mutant = text.lines().nth(1).unwrap_or("").replace('\\', "/");
-        let (env_dir, flag) = mutant.split_once('|').unwrap_or_default();
+        // Both the scratch baseline and every mutant run inside the slot's isolated target dir
+        // and never write into the user's target directory (`/user/`).
         let slot = crate::slots::cache_root().join(crate::slots::key_for(&package));
         let slot = slot.display().to_string().replace('\\', "/");
-        assert!(
-            env_dir.starts_with(&slot) && env_dir.ends_with("/b"),
-            "{mutant} {slot}"
-        );
-        assert_eq!(flag, format!("--target-dir={env_dir}"), "{mutant}");
-        assert!(
-            !text.lines().skip(1).any(|line| line.contains("/user/")),
-            "{text}"
-        );
+        assert!(text.lines().count() >= 2, "{text}");
+        for line in text.lines() {
+            let norm = line.replace('\\', "/");
+            let (env_dir, flag) = norm.split_once('|').unwrap_or_default();
+            assert!(
+                env_dir.starts_with(&slot) && env_dir.ends_with("/b"),
+                "{norm} {slot}"
+            );
+            assert_eq!(flag, format!("--target-dir={env_dir}"), "{norm}");
+        }
+        assert!(!text.contains("/user/"), "{text}");
         let recorded = one_result(&out);
         let command = recorded
             .get("command")

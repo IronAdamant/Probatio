@@ -21,7 +21,30 @@ import sys
 import unittest
 from pathlib import Path
 
+# Pop private report path before loading any test module so user code / atexit cannot spoof it.
+_REPORT_FILE = os.environ.pop("PROBATIO_REPORT_FILE", None)
+
 LOAD_ERRORS = ("SyntaxError", "IndentationError", "ImportError", "ModuleNotFoundError")
+
+
+def _emit_and_exit(report, code):
+    payload = json.dumps(report) + "\n"
+    if _REPORT_FILE:
+        try:
+            with open(_REPORT_FILE, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+        except Exception:
+            os._exit(2)
+    else:
+        sys.stdout.write(payload)
+        sys.stdout.flush()
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except Exception:
+        pass
+    os._exit(code)
 
 
 def package_name(path: Path):
@@ -254,10 +277,14 @@ def main():
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
     compiled = re.compile(pattern) if pattern else None
+    file_aliases = {}
     try:
         if files:
             for file in files:
-                suite.addTest(loader.loadTestsFromModule(load(Path(file))))
+                p = Path(file)
+                rel_dotted = str(p.with_suffix("")).replace("/", ".").replace("\\", ".").lstrip(".")
+                file_aliases[f"probatio_{p.stem}."] = f"{rel_dotted}."
+                suite.addTest(loader.loadTestsFromModule(load(p)))
         elif not walked:
             suite.addTest(loader.discover(".", pattern="test*.py"))
     except Exception as exc:
@@ -267,13 +294,21 @@ def main():
         if static:
             item["staticLoad"] = True
         report = {"tests": 1, "pass": 0, "fail": 1, "failed": [item], "names": ["discover"]}
-        sys.stdout.write(json.dumps(report) + "\n")
-        sys.exit(1)
+        _emit_and_exit(report, 1)
     cases = []
     for case in walk(suite):
         if case is None:
             continue
-        if compiled is None or compiled.fullmatch(case.id()):
+        cid = case.id()
+        if compiled is None or compiled.fullmatch(cid):
+            cases.append(case)
+            continue
+        matched = False
+        for pfx, dotted in file_aliases.items():
+            if cid.startswith(pfx) and compiled.fullmatch(dotted + cid[len(pfx):]):
+                matched = True
+                break
+        if matched:
             cases.append(case)
     ran = unittest.TestSuite(cases)
     names = [case.id() for case in cases]
@@ -307,12 +342,11 @@ def main():
         "failed": failed,
         "names": names,
     }
-    sys.stdout.write(json.dumps(report) + "\n")
     if report["tests"] <= 0:
-        sys.exit(2)
+        _emit_and_exit(report, 2)
     if report["fail"] > 0:
-        sys.exit(1)
-    sys.exit(0)
+        _emit_and_exit(report, 1)
+    _emit_and_exit(report, 0)
 
 
 def os_devnull():

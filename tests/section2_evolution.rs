@@ -973,8 +973,10 @@ fn mcp_server_reports_0_13_0_and_preserves_all_tools_within_budget() {
         .and_then(|r| r.get("tools"))
         .expect("tools");
     let serialized = json::stringify_compact(tools);
+    // Cap accounts for the shared standalone convention properties (`project_root`,
+    // `allow_home_root`, `verbose`) across the 6 core tools plus `tests_from_chisel` / `chisel_impact_json`.
     assert!(
-        serialized.len() < 14_000,
+        serialized.len() < 15_500,
         "tools/list {} B",
         serialized.len()
     );

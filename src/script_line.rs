@@ -38,6 +38,7 @@ pub enum ScriptHit {
 }
 
 /// `None` means the output is not a named report, so the caller keeps the process exit.
+/// Neither `passLine` nor TAP `ok` lines may ever override a non-zero exit code to GREEN.
 pub fn report(
     stdout: &str,
     stderr: &str,
@@ -51,10 +52,10 @@ pub fn report(
             return Some(ScriptHit::Silent);
         }
         let passed = code == Some(0)
-            || config
+            && config
                 .pass_line
                 .as_ref()
-                .is_some_and(|pattern| line_hits(&text, pattern));
+                .is_none_or(|pattern| line_hits(&text, pattern));
         let failed = if passed {
             Vec::new()
         } else {
@@ -62,7 +63,7 @@ pub fn report(
         };
         return Some(ScriptHit::Named(failed));
     }
-    tap_report(&text)
+    tap_report(&text, code)
 }
 
 pub fn config_of(value: &Value) -> ScriptConfig {
@@ -98,7 +99,7 @@ fn line_hits(text: &str, pattern: &str) -> bool {
         .any(|line| find_match(&atom, &line).is_some())
 }
 
-fn tap_report(text: &str) -> Option<ScriptHit> {
+fn tap_report(text: &str, code: Option<i32>) -> Option<ScriptHit> {
     let mut names = Vec::new();
     let mut failed = Vec::new();
     for line in text.lines().map(clean_line) {
@@ -113,7 +114,7 @@ fn tap_report(text: &str) -> Option<ScriptHit> {
             failed.push(name);
         }
     }
-    if names.is_empty() {
+    if names.is_empty() || (failed.is_empty() && code != Some(0)) {
         None
     } else {
         Some(ScriptHit::Named(failed))
@@ -314,7 +315,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_test_line_names_the_last_failure_and_a_pass_line_clears_it() {
+    fn a_test_line_names_the_last_failure_and_pass_line_cannot_override_nonzero_exit() {
         let config = ScriptConfig {
             test_line: Some("^Testing .+$".into()),
             pass_line: Some("All done".into()),
@@ -325,8 +326,14 @@ mod tests {
             panic!("named")
         };
         assert_eq!(failed, ["Testing two"]);
-        let ScriptHit::Named(passed) =
+        let ScriptHit::Named(still_failed) =
             report("Testing one\nAll done\n", "", Some(1), &config).unwrap()
+        else {
+            panic!("named")
+        };
+        assert_eq!(still_failed, ["Testing one"]);
+        let ScriptHit::Named(passed) =
+            report("Testing one\nAll done\n", "", Some(0), &config).unwrap()
         else {
             panic!("named")
         };
@@ -339,12 +346,13 @@ mod tests {
     }
 
     #[test]
-    fn tap_names_a_failure_and_skips_a_bare_ok() {
+    fn tap_names_a_failure_skips_bare_ok_and_never_overrides_nonzero_exit() {
         let config = ScriptConfig {
             test_line: None,
             pass_line: None,
         };
         assert!(report("ok\n", "", Some(0), &config).is_none());
+        assert!(report("ok 1 - fake\n", "", Some(1), &config).is_none());
         let ScriptHit::Named(failed) = report(
             "ok 1 - stays shut\nnot ok 2 - opens\n",
             "",

@@ -178,17 +178,20 @@ pub fn home_dir() -> String {
 }
 
 pub fn scrub(text: &str, home: &str) -> String {
-    if home.is_empty() {
-        return text.to_string();
-    }
-    let mut scrubbed = text.replace(home, "~");
-    if cfg!(windows) {
-        // An agent may pass the same folder with forward slashes.
-        let forward = home.replace('\\', "/");
-        if forward != home {
-            scrubbed = scrubbed.replace(&forward, "~");
+    let mut scrubbed = if home.is_empty() {
+        text.to_string()
+    } else {
+        let mut s = text.replace(home, "~");
+        if cfg!(windows) {
+            // An agent may pass the same folder with forward slashes.
+            let forward = home.replace('\\', "/");
+            if forward != home {
+                s = s.replace(&forward, "~");
+            }
         }
-    }
+        s
+    };
+    scrubbed = crate::output_redact::redact_secrets_and_tags(&scrubbed);
     scrubbed
 }
 
@@ -262,7 +265,34 @@ pub fn emit(envelope: &Envelope) -> i32 {
 }
 
 pub fn emit_with(envelope: &Envelope, human: bool) -> i32 {
-    let rendered = render_text(envelope, human);
+    emit_with_options(envelope, human, true)
+}
+
+/// Emit `envelope` honoring compact-by-default (`<= 4 KB` unless `verbose == true`) for
+/// non-human JSON output when large envelopes would overflow inline agent context budgets.
+pub fn emit_with_options(envelope: &Envelope, human: bool, verbose: bool) -> i32 {
+    let rendered = if human || verbose {
+        render_text(envelope, human)
+    } else {
+        let home = crate::envelope::home_dir();
+        let value = envelope.to_value(&home);
+        let full = json::stringify(&value);
+        if full.len() <= 4096 {
+            full
+        } else {
+            let dense = json::stringify_compact(&value);
+            if dense.len() < 4096 {
+                format!("{dense}\n")
+            } else {
+                let compact = crate::conventions::compact_value(
+                    value,
+                    false,
+                    crate::conventions::DEFAULT_COMPACT_BYTES,
+                );
+                format!("{}\n", json::stringify_compact(&compact))
+            }
+        }
+    };
     let mut stdout = io::stdout().lock();
     if write_all_flush(&mut stdout, rendered.as_bytes()).is_err() {
         return 1;

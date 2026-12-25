@@ -284,7 +284,15 @@ fn patch_path(package: &Path, given: &str) -> Result<(PathBuf, bool), String> {
         || given.starts_with("diff --git")
         || given.starts_with("--- ");
     if !looks_like_diff {
+        crate::mcp_guard::check_lexical_path_safety(given, "--patch")?;
         let path = PathBuf::from(given);
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if crate::safe_io::is_symlink_or_reparse(&meta) {
+                return Err(format!(
+                    "--patch {given} is a symlink or reparse point, which is refused"
+                ));
+            }
+        }
         if !path.is_file() {
             return Err(format!(
                 "--patch {given} is neither a unified diff nor a file"

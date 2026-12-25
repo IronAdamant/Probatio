@@ -102,7 +102,9 @@ pub fn run(
             )
         }
     };
-    let deadline = max_minutes.map(|minutes| started + Duration::from_secs(minutes * 60));
+    let deadline = max_minutes.and_then(|minutes| {
+        crate::safe_io::bounded_deadline_secs(started, minutes.saturating_mul(60))
+    });
     let items = match read_list(given) {
         Ok(items) if items.is_empty() => {
             return Envelope::new(false, COMMAND, "--faults is an empty list", LIST_FIX)

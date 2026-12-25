@@ -188,22 +188,64 @@ pub fn empty_state() -> MemoryState {
 }
 
 pub fn load_state(dir: &Path) -> MemoryState {
+    load_state_checked(dir).unwrap_or_else(|_| empty_state())
+}
+
+/// Fail-closed loader for `state.json`. Missing file returns empty state; any unreadable,
+/// corrupt JSON, or non-object/invalid-array file returns `Err` so callers never wipe state.
+pub fn load_state_checked(dir: &Path) -> Result<MemoryState, String> {
     let file = dir.join("state.json");
-    let Ok(text) = fs::read_to_string(file) else {
-        return empty_state();
+    let text = match fs::read_to_string(&file) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(empty_state()),
+        Err(e) => return Err(format!("cannot read {}: {e}", file.display())),
     };
-    let Ok(value) = json::parse(&text) else {
-        return empty_state();
-    };
+    let value = json::parse(&text).map_err(|e| format!("corrupt {}: {e}", file.display()))?;
+    if !matches!(value, Value::Object(_)) {
+        return Err(format!("corrupt {}: expected JSON object", file.display()));
+    }
     let gaps = match value.get("gaps") {
-        Some(Value::Array(items)) => items.iter().filter_map(gap_from).collect(),
-        _ => Vec::new(),
+        None => Vec::new(),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(gap) = gap_from(item) else {
+                    return Err(format!("corrupt {}: invalid gap entry", file.display()));
+                };
+                out.push(gap);
+            }
+            out
+        }
+        Some(_) => {
+            return Err(format!(
+                "corrupt {}: \"gaps\" must be an array",
+                file.display()
+            ))
+        }
     };
     let decisions = match value.get("decisions") {
-        Some(Value::Array(items)) => items.iter().filter_map(decision_from).collect(),
-        _ => Vec::new(),
+        None => Vec::new(),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(dec) = decision_from(item) else {
+                    return Err(format!(
+                        "corrupt {}: invalid decision entry",
+                        file.display()
+                    ));
+                };
+                out.push(dec);
+            }
+            out
+        }
+        Some(_) => {
+            return Err(format!(
+                "corrupt {}: \"decisions\" must be an array",
+                file.display()
+            ))
+        }
     };
-    MemoryState { gaps, decisions }
+    Ok(MemoryState { gaps, decisions })
 }
 
 pub fn save_state(dir: &Path, state: &MemoryState) -> Result<(), String> {
@@ -220,31 +262,46 @@ pub fn save_state(dir: &Path, state: &MemoryState) -> Result<(), String> {
             Value::Array(decisions.iter().map(decision_value).collect()),
         ),
     ]);
-    fs::write(dir.join("state.json"), json::stringify(&value)).map_err(|error| error.to_string())
+    crate::safe_io::atomic_write_no_symlink(&dir.join("state.json"), &json::stringify(&value))
 }
 
 pub fn load_sealed(dir: &Path) -> Vec<String> {
-    let Ok(text) = fs::read_to_string(dir.join("sealed.json")) else {
-        return Vec::new();
+    load_sealed_checked(dir).unwrap_or_default()
+}
+
+/// Fail-closed loader for `sealed.json`. Missing file returns empty list; corrupt JSON returns
+/// `Err` so `seal` never overwrites and wipes existing sealed IDs.
+pub fn load_sealed_checked(dir: &Path) -> Result<Vec<String>, String> {
+    let file = dir.join("sealed.json");
+    let text = match fs::read_to_string(&file) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("cannot read {}: {e}", file.display())),
     };
-    let Ok(value) = json::parse(&text) else {
-        return Vec::new();
+    let value = json::parse(&text).map_err(|e| format!("corrupt {}: {e}", file.display()))?;
+    let Some(Value::Array(items)) = value.get("ids") else {
+        return Err(format!(
+            "corrupt {}: expected object with \"ids\" array",
+            file.display()
+        ));
     };
-    let mut ids = match value.get("ids") {
-        Some(Value::Array(items)) => items
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_string)
-            .collect::<Vec<_>>(),
-        _ => Vec::new(),
-    };
+    let mut ids = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(id) = item.as_str() else {
+            return Err(format!(
+                "corrupt {}: every entry in \"ids\" must be a string",
+                file.display()
+            ));
+        };
+        ids.push(id.to_string());
+    }
     ids.sort();
     ids.dedup();
-    ids
+    Ok(ids)
 }
 
 pub fn seal_ids(dir: &Path, ids: &[String]) -> Result<usize, String> {
-    let mut merged = load_sealed(dir);
+    let mut merged = load_sealed_checked(dir)?;
     merged.extend(ids.iter().cloned());
     merged.sort();
     merged.dedup();
@@ -253,8 +310,7 @@ pub fn seal_ids(dir: &Path, ids: &[String]) -> Result<usize, String> {
         "ids",
         Value::Array(merged.iter().cloned().map(Value::String).collect()),
     )]);
-    fs::write(dir.join("sealed.json"), json::stringify(&value))
-        .map_err(|error| error.to_string())?;
+    crate::safe_io::atomic_write_no_symlink(&dir.join("sealed.json"), &json::stringify(&value))?;
     Ok(merged.len())
 }
 
@@ -455,28 +511,51 @@ pub fn append_finding(dir: &Path, finding: &Finding) -> Result<(), String> {
         let proof = finding.invariant.as_deref().unwrap_or("");
         validate_invariant(proof)?;
     }
+    load_findings_checked(dir)?;
     fs::create_dir_all(dir).map_err(|error| error.to_string())?;
     let mut line = json::stringify_compact(&finding_value(finding));
     line.push('\n');
     use std::io::Write;
+    let findings_path = dir.join("findings.jsonl");
+    crate::safe_io::refuse_symlink_output(&findings_path)?;
     let mut file = fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(dir.join("findings.jsonl"))
+        .open(&findings_path)
         .map_err(|error| error.to_string())?;
     file.write_all(line.as_bytes())
         .map_err(|error| error.to_string())
 }
 
 pub fn load_findings(dir: &Path) -> Vec<Finding> {
-    let Ok(text) = fs::read_to_string(dir.join("findings.jsonl")) else {
-        return Vec::new();
+    load_findings_checked(dir).unwrap_or_default()
+}
+
+/// Fail-closed loader for `findings.jsonl`. Rejects any malformed JSON or invalid finding record.
+pub fn load_findings_checked(dir: &Path) -> Result<Vec<Finding>, String> {
+    let file = dir.join("findings.jsonl");
+    let text = match fs::read_to_string(&file) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("cannot read {}: {e}", file.display())),
     };
-    text.lines()
-        .filter(|line| !line.trim().is_empty())
-        .filter_map(|line| json::parse(line).ok())
-        .filter_map(|value| finding_from(&value))
-        .collect()
+    let mut findings = Vec::new();
+    for (idx, raw) in text.lines().enumerate() {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let value = json::parse(raw)
+            .map_err(|e| format!("corrupt {} at line {}: {e}", file.display(), idx + 1))?;
+        let Some(finding) = finding_from(&value) else {
+            return Err(format!(
+                "corrupt {} at line {}: missing required finding fields",
+                file.display(),
+                idx + 1
+            ));
+        };
+        findings.push(finding);
+    }
+    Ok(findings)
 }
 
 pub fn status_command(
@@ -486,8 +565,9 @@ pub fn status_command(
     agent: Option<&str>,
     page_path: &Path,
 ) -> Result<Envelope, String> {
-    let state = load_state(dir);
-    let sealed = load_sealed(dir);
+    let state = load_state_checked(dir)?;
+    let sealed = load_sealed_checked(dir)?;
+    let _checked_findings = load_findings_checked(dir)?;
     let hidden = |id: &str| sealed.iter().any(|item| item == id);
     let open: Vec<&Gap> = state
         .gaps

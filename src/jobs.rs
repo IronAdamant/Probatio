@@ -35,11 +35,13 @@ pub const JOB_LIMIT: u64 = 6 * 3600;
 const RECORD_DAYS: u64 = 7;
 
 /// The overall limit of a job: `PROBATIO_JOB_LIMIT_SECONDS` when set to a whole number, else six hours.
+/// Clamped to `MAX_BOUNDED_SECS` so extreme values like `u64::MAX` never overflow `Instant + Duration`.
 pub fn job_limit() -> Duration {
     let seconds = std::env::var("PROBATIO_JOB_LIMIT_SECONDS")
         .ok()
         .and_then(|text| text.trim().parse::<u64>().ok())
-        .filter(|n| *n > 0);
+        .filter(|n| *n > 0)
+        .map(|n| n.min(crate::safe_io::MAX_BOUNDED_SECS));
     Duration::from_secs(seconds.unwrap_or(JOB_LIMIT))
 }
 
@@ -301,7 +303,10 @@ impl Job {
 
     /// Block until the job leaves `running` or `limit` passes.
     pub fn wait(&self, limit: Duration) {
-        let deadline = Instant::now() + limit;
+        let Some(deadline) = crate::safe_io::bounded_deadline_duration(Instant::now(), limit)
+        else {
+            return;
+        };
         let mut state = lock(&self.state);
         while state.status == Status::Running {
             let left = deadline.saturating_duration_since(Instant::now());

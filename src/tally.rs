@@ -10,7 +10,24 @@ pub fn tally(out: &Path) -> Envelope {
     let command = "mutate.tally";
     let results_dir = out.join("results");
     let full = out.join("tally.json");
-    let results = read_results(&results_dir);
+    let results = match read_results(&results_dir) {
+        Ok(rows) => rows,
+        Err(message) => {
+            return Envelope::new(
+                false,
+                command,
+                message,
+                "Remove or regenerate the corrupt result file, then run mutate tally again.",
+            )
+            .with_extra("keep", Value::Array(Vec::new()))
+            .with_extra("noKillsYet", Value::Array(Vec::new()))
+            .with_extra("gaps", Value::Array(Vec::new()))
+            .with_extra("rest", Value::Int(0))
+            .with_extra("deletedTests", Value::Int(0))
+            .with_extra("pruning", pruning())
+            .with_extra("full", Value::String(full.display().to_string()));
+        }
+    };
     let progress = progress(out, &results_dir);
     if results.is_empty() {
         let (summary, next) = match progress {
@@ -235,8 +252,7 @@ pub fn tally(out: &Path) -> Envelope {
         envelope = envelope.with_extra("table", Value::String(table));
     }
     envelope.next_call = next_call;
-    let _ = fs::create_dir_all(out);
-    let _ = fs::write(&full, envelope.render(""));
+    let _ = crate::safe_io::atomic_write_no_symlink(&full, &envelope.render(""));
     envelope
 }
 
@@ -368,9 +384,11 @@ struct Row {
     line: i64,
 }
 
-fn read_results(dir: &Path) -> Vec<Row> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
+fn read_results(dir: &Path) -> Result<Vec<Row>, String> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("cannot read {}: {e}", dir.display())),
     };
     let mut files = entries
         .filter_map(|item| item.ok())
@@ -382,14 +400,15 @@ fn read_results(dir: &Path) -> Vec<Row> {
         if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
             continue;
         }
-        let Ok(text) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(value) = json::parse(&text) else {
-            continue;
-        };
+        let text = fs::read_to_string(&path)
+            .map_err(|e| format!("corrupt result file {}: {e}", path.display()))?;
+        let value = json::parse(&text)
+            .map_err(|e| format!("corrupt result file {}: {e}", path.display()))?;
         let Some(outcome) = value.get("outcome").and_then(Value::as_str) else {
-            continue;
+            return Err(format!(
+                "corrupt result file {}: missing string \"outcome\"",
+                path.display()
+            ));
         };
         let outcome =
             if outcome == "killed" && value.get("cause").and_then(Value::as_str) == Some("build") {
@@ -438,7 +457,7 @@ fn read_results(dir: &Path) -> Vec<Row> {
             line,
         });
     }
-    rows
+    Ok(rows)
 }
 
 fn strings(value: &Value, key: &str) -> Vec<String> {

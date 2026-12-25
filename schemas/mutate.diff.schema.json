@@ -97,6 +97,30 @@
     {
       "name": "strict-skips",
       "required": false
+    },
+    {
+      "name": "require-test-report",
+      "required": false
+    },
+    {
+      "name": "project-root",
+      "required": false
+    },
+    {
+      "name": "allow-home-root",
+      "required": false
+    },
+    {
+      "name": "verbose",
+      "required": false
+    },
+    {
+      "name": "chisel-tests",
+      "required": false
+    },
+    {
+      "name": "chisel-impact-json",
+      "required": false
     }
   ],
   "title": "probatio mutate.diff",

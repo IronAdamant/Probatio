@@ -27,12 +27,14 @@ enum Kind {
     StrArray,
     /// `faults`: an array of `{file, line, replacement, tests?, expect?}` objects.
     Faults,
+    /// String path/JSON text or inline JSON object/array (serialized compactly).
+    JsonOrStr,
 }
 
 impl Kind {
     fn json_type(self) -> &'static str {
         match self {
-            Kind::Str => "string",
+            Kind::Str | Kind::JsonOrStr => "string",
             Kind::Int => "integer",
             Kind::Bool => "boolean",
             Kind::StrArray | Kind::Faults => "array",
@@ -70,6 +72,11 @@ const WORKTREE_READ_HELP: &str =
     "Lane git worktree: default package and relative paths read from it.";
 const TARGET_DIR_HELP: &str = "Lane cargo target folder: copied per mutant tree, never written. Refused if another checkout built it.";
 const STRICT_SKIPS_HELP: &str = "Fail if baseline skips tests. Default false.";
+const PROJECT_ROOT_HELP: &str = "Repo root (no $HOME).";
+const ALLOW_HOME_HELP: &str = "Allow $HOME.";
+const VERBOSE_HELP: &str = "Full output.";
+const CHISEL_TESTS_HELP: &str = "Chisel impacted tests.";
+const CHISEL_IMPACT_HELP: &str = "Chisel diff-impact JSON/path.";
 
 const TOOLS: &[ToolSpec] = &[
     ToolSpec {
@@ -100,6 +107,11 @@ const TOOLS: &[ToolSpec] = &[
             Prop { key: "check_suppressions", kind: Kind::Bool, help: "Refuse diff if touched tests add skips or drop assertions." },
             Prop { key: "strict_skips", kind: Kind::Bool, help: STRICT_SKIPS_HELP },
             Prop { key: "waitSeconds", kind: Kind::Int, help: WAIT_HELP },
+            Prop { key: "tests_from_chisel", kind: Kind::StrArray, help: CHISEL_TESTS_HELP },
+            Prop { key: "chisel_impact_json", kind: Kind::JsonOrStr, help: CHISEL_IMPACT_HELP },
+            Prop { key: "project_root", kind: Kind::Str, help: PROJECT_ROOT_HELP },
+            Prop { key: "allow_home_root", kind: Kind::Bool, help: ALLOW_HOME_HELP },
+            Prop { key: "verbose", kind: Kind::Bool, help: VERBOSE_HELP },
         ],
         required: &[],
     },
@@ -119,6 +131,9 @@ const TOOLS: &[ToolSpec] = &[
             Prop { key: "confirm", kind: Kind::Bool, help: "Rerun a kill twice to confirm it. Default true." },
             Prop { key: "strict_skips", kind: Kind::Bool, help: STRICT_SKIPS_HELP },
             Prop { key: "waitSeconds", kind: Kind::Int, help: WAIT_HELP },
+            Prop { key: "project_root", kind: Kind::Str, help: PROJECT_ROOT_HELP },
+            Prop { key: "allow_home_root", kind: Kind::Bool, help: ALLOW_HOME_HELP },
+            Prop { key: "verbose", kind: Kind::Bool, help: VERBOSE_HELP },
         ],
         required: &["faults"],
     },
@@ -141,6 +156,9 @@ const TOOLS: &[ToolSpec] = &[
             Prop { key: "targetDir", kind: Kind::Str, help: TARGET_DIR_HELP },
             Prop { key: "strict_skips", kind: Kind::Bool, help: STRICT_SKIPS_HELP },
             Prop { key: "waitSeconds", kind: Kind::Int, help: WAIT_HELP },
+            Prop { key: "project_root", kind: Kind::Str, help: PROJECT_ROOT_HELP },
+            Prop { key: "allow_home_root", kind: Kind::Bool, help: ALLOW_HOME_HELP },
+            Prop { key: "verbose", kind: Kind::Bool, help: VERBOSE_HELP },
         ],
         required: &[],
     },
@@ -156,6 +174,9 @@ const TOOLS: &[ToolSpec] = &[
             Prop { key: "includeTests", kind: Kind::Bool, help: "Also mutate test code. Default false." },
             Prop { key: "operators", kind: Kind::Str, help: "core, wide, or mcdc." },
             Prop { key: "worktree_root", kind: Kind::Str, help: WORKTREE_READ_HELP },
+            Prop { key: "project_root", kind: Kind::Str, help: PROJECT_ROOT_HELP },
+            Prop { key: "allow_home_root", kind: Kind::Bool, help: ALLOW_HOME_HELP },
+            Prop { key: "verbose", kind: Kind::Bool, help: VERBOSE_HELP },
         ],
         required: &["out"],
     },
@@ -181,6 +202,9 @@ const TOOLS: &[ToolSpec] = &[
             Prop { key: "targetDir", kind: Kind::Str, help: TARGET_DIR_HELP },
             Prop { key: "strict_skips", kind: Kind::Bool, help: STRICT_SKIPS_HELP },
             Prop { key: "waitSeconds", kind: Kind::Int, help: WAIT_HELP },
+            Prop { key: "project_root", kind: Kind::Str, help: PROJECT_ROOT_HELP },
+            Prop { key: "allow_home_root", kind: Kind::Bool, help: ALLOW_HOME_HELP },
+            Prop { key: "verbose", kind: Kind::Bool, help: VERBOSE_HELP },
         ],
         required: &["patches", "out"],
     },
@@ -191,6 +215,9 @@ const TOOLS: &[ToolSpec] = &[
         props: &[
             Prop { key: "out", kind: Kind::Str, help: "The mutate_run out directory." },
             Prop { key: "worktree_root", kind: Kind::Str, help: WORKTREE_READ_HELP },
+            Prop { key: "project_root", kind: Kind::Str, help: PROJECT_ROOT_HELP },
+            Prop { key: "allow_home_root", kind: Kind::Bool, help: ALLOW_HOME_HELP },
+            Prop { key: "verbose", kind: Kind::Bool, help: VERBOSE_HELP },
         ],
         required: &["out"],
     },
@@ -215,7 +242,10 @@ const TOOLS: &[ToolSpec] = &[
         name: "schema",
         group: "diagnostics",
         description: "List the CLI commands, or give one command's flags and output fields.",
-        props: &[Prop { key: "command", kind: Kind::Str, help: "Command name with dots, e.g. mutate.run. Omit to list." }],
+        props: &[
+            Prop { key: "command", kind: Kind::Str, help: "Command name with dots, e.g. mutate.run. Omit to list." },
+            Prop { key: "verbose", kind: Kind::Bool, help: VERBOSE_HELP },
+        ],
         required: &[],
     },
     ToolSpec {
@@ -652,14 +682,68 @@ pub fn serve() -> i32 {
     let waiting: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
     let write_lock = Arc::new(Mutex::new(()));
     let stdin = io::stdin();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
-        if line.trim().is_empty() {
+    let mut reader = stdin.lock();
+    let mut raw_buf = Vec::new();
+    loop {
+        raw_buf.clear();
+        match read_bounded_line(
+            &mut reader,
+            &mut raw_buf,
+            crate::mcp_guard::MAX_MCP_LINE_BYTES,
+        ) {
+            BoundedRead::Line => {}
+            BoundedRead::Eof => break,
+            BoundedRead::TooLong { message, prefix } => {
+                let id = crate::mcp_guard::extract_oversized_id(&prefix);
+                write_line(&write_lock, &error_line(id, -32600, &message));
+                continue;
+            }
+        }
+        if raw_buf.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let Ok(message) = json::parse(&line) else {
-            continue;
+        let line = match std::str::from_utf8(&raw_buf) {
+            Ok(text) => text,
+            Err(_) => {
+                write_line(
+                    &write_lock,
+                    &error_line(None, -32700, "parse error: input is not valid UTF-8"),
+                );
+                continue;
+            }
         };
+        let message = match json::parse(line) {
+            Ok(val) => val,
+            Err(err) => {
+                write_line(
+                    &write_lock,
+                    &error_line(None, -32700, &format!("parse error: {err}")),
+                );
+                continue;
+            }
+        };
+        if !matches!(message, Value::Object(_)) {
+            let reason = if matches!(message, Value::Array(_)) {
+                "invalid request: JSON-RPC batches are not supported"
+            } else {
+                "invalid request: request must be a JSON object"
+            };
+            write_line(&write_lock, &error_line(None, -32600, reason));
+            continue;
+        }
+        if let Some(id) = message.get("id") {
+            if !is_valid_jsonrpc_id(id) {
+                write_line(
+                    &write_lock,
+                    &error_line(
+                        None,
+                        -32600,
+                        "Invalid Request: id must be a string, number, or null",
+                    ),
+                );
+                continue;
+            }
+        }
         let method = message
             .get("method")
             .and_then(Value::as_str)
@@ -704,6 +788,89 @@ pub fn serve() -> i32 {
     // otherwise outlive the server and hold its mutant tree: each is stopped and its trees removed.
     jobs.stop_all();
     0
+}
+
+enum BoundedRead {
+    Eof,
+    Line,
+    TooLong { message: String, prefix: Vec<u8> },
+}
+
+fn retain_oversized_prefix(buf: &mut Vec<u8>, extra: &[u8]) {
+    let cap = crate::mcp_guard::OVERSIZED_ID_PREFIX_BYTES;
+    let mut prefix = Vec::with_capacity(cap);
+    let from_buf = buf.len().min(cap);
+    prefix.extend_from_slice(&buf[..from_buf]);
+    if prefix.len() < cap {
+        let need = cap - prefix.len();
+        prefix.extend_from_slice(&extra[..extra.len().min(need)]);
+    }
+    *buf = prefix;
+}
+
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> BoundedRead {
+    let mut too_big = false;
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok(c) => c,
+            Err(_) => return BoundedRead::Eof,
+        };
+        if chunk.is_empty() {
+            if too_big || out.len() > max_bytes {
+                if out.len() > crate::mcp_guard::OVERSIZED_ID_PREFIX_BYTES {
+                    out.truncate(crate::mcp_guard::OVERSIZED_ID_PREFIX_BYTES);
+                }
+                return BoundedRead::TooLong {
+                    message: format!("line longer than {max_bytes} bytes"),
+                    prefix: std::mem::take(out),
+                };
+            }
+            return if out.is_empty() {
+                BoundedRead::Eof
+            } else {
+                BoundedRead::Line
+            };
+        }
+        if let Some(nl_pos) = chunk.iter().position(|b| *b == b'\n') {
+            let content = &chunk[..nl_pos];
+            if !too_big {
+                let has_cr = content.last() == Some(&b'\r')
+                    || (content.is_empty() && out.last() == Some(&b'\r'));
+                let effective_len = out.len() + content.len() - usize::from(has_cr);
+                if effective_len > max_bytes {
+                    too_big = true;
+                    retain_oversized_prefix(out, content);
+                } else {
+                    out.extend_from_slice(content);
+                    if has_cr {
+                        out.pop();
+                    }
+                }
+            }
+            reader.consume(nl_pos + 1);
+            if too_big {
+                return BoundedRead::TooLong {
+                    message: format!("line longer than {max_bytes} bytes"),
+                    prefix: std::mem::take(out),
+                };
+            }
+            return BoundedRead::Line;
+        }
+        let take = chunk.len();
+        if !too_big {
+            if out.len() + take > max_bytes + 1 {
+                too_big = true;
+                retain_oversized_prefix(out, chunk);
+            } else {
+                out.extend_from_slice(chunk);
+            }
+        }
+        reader.consume(take);
+    }
 }
 
 fn write_line(lock: &Mutex<()>, line: &str) {
@@ -785,7 +952,72 @@ fn tools_call_live(
             return String::new();
         }
     }
-    result_line(id, job.reply())
+    let verbose = params
+        .and_then(|p| p.get("arguments"))
+        .and_then(|a| a.get("verbose"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    result_line(id, compact_mcp_reply(job.reply(), verbose))
+}
+
+fn compact_mcp_reply(reply: Value, verbose: bool) -> Value {
+    if verbose {
+        return reply;
+    }
+    let total_len: usize = reply
+        .get("content")
+        .and_then(|v| match v {
+            Value::Array(items) => Some(items.as_slice()),
+            _ => None,
+        })
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .map(str::len)
+                .sum()
+        })
+        .unwrap_or(0);
+    if total_len <= 4096 {
+        return reply;
+    }
+    let Value::Object(entries) = reply else {
+        return reply;
+    };
+    let mut out = Vec::with_capacity(entries.len());
+    for (k, v) in entries {
+        if k == "content" {
+            if let Value::Array(items) = v {
+                let per_cap = (3840 / items.len().max(1)).max(512);
+                let shaped: Vec<Value> = items
+                    .into_iter()
+                    .map(|block| {
+                        let Some(txt) = block.get("text").and_then(Value::as_str) else {
+                            return block;
+                        };
+                        if txt.len() <= per_cap {
+                            return block;
+                        }
+                        let compacted = if txt.trim_start().starts_with('{') {
+                            match json::parse(txt) {
+                                Ok(parsed) => json::stringify_compact(
+                                    &crate::conventions::compact_value(parsed, false, per_cap),
+                                ),
+                                Err(_) => crate::conventions::compact_text(txt, false, per_cap),
+                            }
+                        } else {
+                            crate::conventions::compact_text(txt, false, per_cap)
+                        };
+                        text_block(&compacted)
+                    })
+                    .collect();
+                out.push((k, Value::Array(shaped)));
+                continue;
+            }
+        }
+        out.push((k, v));
+    }
+    Value::Object(out)
 }
 
 /// `job_status` and `cancel_job`.
@@ -899,6 +1131,15 @@ fn watch_of(argv: &[String]) -> jobs::Watch {
 
 /// Every method except `tools/call`, which `serve` runs on its own thread.
 pub fn reply_message(message: &Value, surface: &Surface) -> Option<String> {
+    if let Some(id) = message.get("id") {
+        if !is_valid_jsonrpc_id(id) {
+            return Some(error_line(
+                None,
+                -32600,
+                "Invalid Request: id must be a string, number, or null",
+            ));
+        }
+    }
     let method = message.get("method").and_then(Value::as_str).unwrap_or("");
     if method.starts_with("notifications/") {
         return None;
@@ -1131,11 +1372,35 @@ fn argv_of_call_in(
             checked.push(("worktree_root", Arg::Str(lane.display().to_string())));
         }
     }
+    let allow_home = checked
+        .iter()
+        .any(|(k, arg)| *k == "allow_home_root" && matches!(arg, Arg::Bool(true)));
     let root = in_worktree(tool, &mut checked, cwd)?;
     let cwd = root.as_deref().unwrap_or(cwd);
+    let mut explicit_project_root: Option<PathBuf> = None;
+    if let Some(pr) = checked.iter().find_map(|(k, arg)| match (k, arg) {
+        (&"project_root", Arg::Str(text)) => Some(text.clone()),
+        _ => None,
+    }) {
+        let resolved = crate::conventions::resolve_project_root(Path::new(&pr), allow_home, true)?;
+        explicit_project_root = Some(resolved.clone());
+        if tool.props.iter().any(|prop| prop.key == "package")
+            && !checked.iter().any(|(key, _)| *key == "package")
+        {
+            checked.insert(0, ("package", Arg::Str(resolved.display().to_string())));
+        }
+    }
+    if let Some(pkg) = checked.iter().find_map(|(k, arg)| match (k, arg) {
+        (&"package", Arg::Str(text)) => Some(text.clone()),
+        _ => None,
+    }) {
+        crate::mcp_guard::check_lexical_path_safety(&pkg, &format!("{}: \"package\"", tool.name))?;
+        crate::conventions::guard_not_home_or_root(Path::new(&pkg), allow_home)?;
+    }
     if tool.props.iter().any(|prop| prop.key == "package")
         && !checked.iter().any(|(key, _)| *key == "package")
     {
+        crate::conventions::guard_not_home_or_root(cwd, allow_home)?;
         let Some(root) = crate::worktree::default_package(cwd) else {
             return Err(format!(
                 "{}: no \"package\" given, and the working directory {} is not in a git checkout; pass package, the project directory",
@@ -1143,8 +1408,94 @@ fn argv_of_call_in(
                 cwd.display()
             ));
         };
+        crate::conventions::guard_not_home_or_root(&root, allow_home)?;
         // First, where a caller's package would usually be, so the argv reads the same either way.
         checked.insert(0, ("package", Arg::Str(root.display().to_string())));
+    }
+    // Confine all MCP file/directory arguments to `project_root` / `worktree_root` / repo root
+    // BEFORE `build_argv` can touch the filesystem (e.g. creating `lines.json` or spawning CLI).
+    if tool.name == "probatio" {
+        if let Some(Arg::List(words)) = checked.iter().find(|(k, _)| *k == "argv").map(|(_, a)| a) {
+            crate::mcp_guard::confine_raw_argv(words, cwd)?;
+        }
+    } else {
+        let pkg_str = checked.iter().find_map(|(k, arg)| match (k, arg) {
+            (&"package", Arg::Str(text)) => Some(text.as_str()),
+            _ => None,
+        });
+        let confine_base = if let Some(pr) = &explicit_project_root {
+            pr.clone()
+        } else if let Some(wt) = &root {
+            wt.clone()
+        } else if let Some(pkg) = pkg_str.filter(|p| Path::new(p).is_dir()) {
+            let p = Path::new(pkg);
+            crate::worktree::toplevel(p).unwrap_or_else(|| p.to_path_buf())
+        } else {
+            crate::worktree::toplevel(cwd).unwrap_or_else(|| cwd.to_path_buf())
+        };
+        let canon_root = crate::mcp_guard::canonical_root(&confine_base);
+        if let (Some(wt), Some(pkg)) = (&root, pkg_str) {
+            let label = format!("{}: \"package\"", tool.name);
+            if crate::mcp_guard::check_path_confined(
+                pkg,
+                cwd,
+                &crate::mcp_guard::canonical_root(wt),
+                &label,
+            )
+            .is_err()
+            {
+                return Err(format!(
+                    "--package {pkg} is outside --worktree-root {}. Nothing ran.",
+                    wt.display()
+                ));
+            }
+        }
+        for (key, arg) in &checked {
+            let Arg::Str(val) = arg else { continue };
+            let label = format!("{}: \"{key}\"", tool.name);
+            match *key {
+                "package" if explicit_project_root.is_some() => {
+                    crate::mcp_guard::check_path_confined(val, cwd, &canon_root, &label)?;
+                }
+                "worktree_root" => {
+                    crate::mcp_guard::check_lexical_path_safety(val, &label)?;
+                    crate::conventions::guard_not_home_or_root(Path::new(val), allow_home)?;
+                    if explicit_project_root.is_some() {
+                        crate::mcp_guard::check_path_confined(val, cwd, &canon_root, &label)?;
+                    }
+                }
+                "out" | "patches" | "lineMap" => {
+                    crate::mcp_guard::check_path_confined(val, cwd, &canon_root, &label)?;
+                }
+                "tests" if tool.name == "mutate_run" => {
+                    crate::mcp_guard::check_path_confined(val, cwd, &canon_root, &label)?;
+                }
+                "patch" if !crate::mcp_guard::looks_like_inline_diff(val) => {
+                    crate::mcp_guard::check_path_confined(val, cwd, &canon_root, &label)?;
+                }
+                "faults" if !crate::mcp_guard::looks_like_inline_json(val) => {
+                    crate::mcp_guard::check_path_confined(val, cwd, &canon_root, &label)?;
+                }
+                "targetDir" => {
+                    crate::mcp_guard::check_target_dir_confined(val, cwd, &canon_root, &label)?;
+                }
+                _ => {}
+            }
+        }
+        if tool.name == "mutate_diff" {
+            let tests: Vec<String> = checked
+                .iter()
+                .find_map(|(k, arg)| match (k, arg) {
+                    (&"tests_from_chisel", Arg::List(items)) => Some(items.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let impact = checked.iter().find_map(|(k, arg)| match (k, arg) {
+                (&"chisel_impact_json", Arg::Str(text)) => Some(text.as_str()),
+                _ => None,
+            });
+            crate::chisel_chain::validate_mcp_selection_args(&canon_root, &tests, impact)?;
+        }
     }
     build_argv(tool, &checked)
 }
@@ -1162,16 +1513,30 @@ fn in_worktree(
     cwd: &Path,
 ) -> Result<Option<PathBuf>, String> {
     let Some(given) = checked.iter().find_map(|(key, arg)| match (key, arg) {
-        (&"worktree_root", Arg::Str(text)) => Some(PathBuf::from(text.trim())),
+        (&"worktree_root", Arg::Str(text)) => Some(text.trim().to_string()),
         _ => None,
     }) else {
         return Ok(None);
     };
-    let root = if given.is_absolute() {
-        given
+    crate::mcp_guard::check_lexical_path_safety(
+        &given,
+        &format!("{}: \"worktree_root\"", tool.name),
+    )?;
+    let given_path = PathBuf::from(&given);
+    let root = if given_path.is_absolute() {
+        given_path
     } else {
-        cwd.join(given)
+        cwd.join(given_path)
     };
+    if let Ok(meta) = fs::symlink_metadata(&root) {
+        if crate::safe_io::is_symlink_or_reparse(&meta) {
+            return Err(format!(
+                "{}: \"worktree_root\" {} is a symlink or reparse point, which is refused",
+                tool.name,
+                root.display()
+            ));
+        }
+    }
     let root = crate::slots::resolved(&root);
     if !root.is_dir() {
         return Err(format!(
@@ -1240,12 +1605,8 @@ fn check_args(tool: &ToolSpec, args: &Value) -> Result<Vec<(&'static str, Arg)>,
             (Kind::Str, Value::String(_)) => {
                 return Err(format!("{}: \"{key}\" is empty; {}", tool.name, prop.help));
             }
-            (Kind::Int, Value::Int(number)) if *number >= 0 => Arg::Int(*number),
-            (Kind::Int, Value::Float(number)) if number.fract() == 0.0 && *number >= 0.0 => {
-                Arg::Int(*number as i64)
-            }
-            (Kind::Int, Value::String(text)) if text.trim().parse::<u64>().is_ok() => {
-                Arg::Int(text.trim().parse::<i64>().unwrap_or(0))
+            (Kind::Int, value) if crate::mcp_guard::parse_strict_nonneg_i64(value).is_some() => {
+                Arg::Int(crate::mcp_guard::parse_strict_nonneg_i64(value).unwrap())
             }
             (Kind::Bool, Value::Bool(flag)) => Arg::Bool(*flag),
             (Kind::Bool, Value::String(text)) if text == "true" || text == "false" => {
@@ -1265,6 +1626,12 @@ fn check_args(tool: &ToolSpec, args: &Value) -> Result<Vec<(&'static str, Arg)>,
             (Kind::Faults, value) if fault_list(value).is_some() => {
                 Arg::Str(fault_list(value).unwrap_or_default())
             }
+            (Kind::JsonOrStr, Value::String(text)) if !text.trim().is_empty() => {
+                Arg::Str(text.clone())
+            }
+            (Kind::JsonOrStr, value @ (Value::Object(_) | Value::Array(_))) => {
+                Arg::Str(json::stringify_compact(value))
+            }
             // Some clients send an array as its JSON text: "[\"a\",\"b\"]". That reads one way only.
             (Kind::StrArray, Value::String(text)) if string_list(text).is_some() => {
                 Arg::List(string_list(text).unwrap_or_default())
@@ -1280,7 +1647,7 @@ fn check_args(tool: &ToolSpec, args: &Value) -> Result<Vec<(&'static str, Arg)>,
                         "a non-empty array of fault objects",
                         "send [{\"file\":\"src/a.rs\",\"line\":25,\"replacement\":\"new text\"}]",
                     ),
-                    Kind::Str => ("a string", "send it in quotes"),
+                    Kind::Str | Kind::JsonOrStr => ("a string", "send it in quotes"),
                 };
                 return Err(format!(
                     "{}: \"{key}\" must be {wanted}, got {}; {fix}",
@@ -1353,6 +1720,9 @@ fn build_argv(
         "schema" => {
             let mut argv = vec!["schema".to_string()];
             argv.extend(text("command"));
+            if matches!(get("verbose"), Some(Arg::Bool(true))) {
+                argv.push("--verbose".into());
+            }
             return Ok((argv, None));
         }
         "mutate_diff" => vec!["mutate".into(), "diff".into()],
@@ -1419,6 +1789,29 @@ fn build_argv(
                 if *flag {
                     argv.push("--strict-skips".into());
                 }
+            }
+            ("allow_home_root", Arg::Bool(flag)) => {
+                if *flag {
+                    argv.push("--allow-home-root".into());
+                }
+            }
+            ("verbose", Arg::Bool(flag)) => {
+                if *flag {
+                    argv.push("--verbose".into());
+                }
+            }
+            ("project_root", Arg::Str(value)) => {
+                argv.push("--project-root".into());
+                argv.push(value.clone());
+            }
+            ("tests_from_chisel", Arg::List(names)) => {
+                for name in names {
+                    argv.push("--chisel-tests".into());
+                    argv.push(name.clone());
+                }
+            }
+            ("chisel_impact_json", Arg::Str(value)) => {
+                argv.push(format!("--chisel-impact-json={value}"));
             }
             // A diff starts with `---` or `diff --git`, which would read as a flag of its own.
             ("patch", Arg::Str(value)) => argv.push(format!("--patch={value}")),
@@ -1507,13 +1900,24 @@ fn line_map(
         return Err("mutate_run: serial needs out, so the line map has a directory".into());
     };
     let path = Path::new(out).join("lines.json");
+    crate::safe_io::refuse_symlink_output(&path)?;
     fs::create_dir_all(out)
         .map_err(|error| format!("mutate_run: out {out} could not be created: {error}"))?;
     let existing = fs::read_to_string(&path).unwrap_or_default();
     if existing.trim().is_empty() {
-        fs::write(&path, LINE_MAP_BODY).map_err(|error| error.to_string())?;
+        crate::safe_io::atomic_write_no_symlink(&path, LINE_MAP_BODY)?;
     }
     Ok(Some(path.display().to_string()))
+}
+
+/// JSON-RPC 2.0 §4.1: `id`, when present, MUST be a String, finite Number, or Null
+/// (never an Object, Array, or Boolean).
+fn is_valid_jsonrpc_id(id: &Value) -> bool {
+    match id {
+        Value::String(_) | Value::Int(_) | Value::Null => true,
+        Value::Float(number) => number.is_finite(),
+        Value::Bool(_) | Value::Array(_) | Value::Object(_) => false,
+    }
 }
 
 fn id_key(id: &Value) -> Option<String> {
@@ -2546,8 +2950,10 @@ mod tests {
                 "{name}"
             );
         }
+        // Cap includes the shared standalone convention props (`project_root`, `allow_home_root`,
+        // `verbose`) across the 6 core mutation tools plus `tests_from_chisel` / `chisel_impact_json`.
         assert!(
-            text.len() < 14_000,
+            text.len() < 15_500,
             "tools/list grew to {} bytes",
             text.len()
         );
@@ -2577,6 +2983,10 @@ mod tests {
                     "worktree_root" => "worktree-root".to_string(),
                     "check_suppressions" => "check-suppressions".to_string(),
                     "strict_skips" => "strict-skips".to_string(),
+                    "project_root" => "project-root".to_string(),
+                    "allow_home_root" => "allow-home-root".to_string(),
+                    "tests_from_chisel" => "chisel-tests".to_string(),
+                    "chisel_impact_json" => "chisel-impact-json".to_string(),
                     other => kebab(other),
                 };
                 assert!(
