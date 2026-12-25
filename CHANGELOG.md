@@ -6,6 +6,16 @@ Versions on npm, newest first. `0.4.0` was the crate version in git and was not 
 
 The version in git moved `0.1.0` at `922a301`, back to `0.0.5` at `c786540`, then `0.1.0` again at `4e0bd47`. npm never published the in-between `0.1.0` at `922a301`.
 
+## Unreleased (2026-12-26)
+
+### Added
+- **Chisel Impact Chaining & Shared Suite Conventions (`src/chisel_chain_guard.rs`, `src/runner_cmd_specs.rs`, `src/conventions.rs`):** Added `--chisel-impact-json` guarded runner chaining with per-runner flag allowlists, 5-state `health` in `ready --json`, per-call `project_root` refusal of `$HOME`/system/drive-relative roots, and compact-by-default MCP output.
+- **Embedded `Velum v0.3.6` subset (`src/velum/`, 9 files, `stamp=dee839c5...`):** Synced verbatim `git_union.rs`, `git_config.rs`, and sibling modules verified via `velum embed-check src/velum`.
+
+### Security & Hardening (QA Passes #1/#2, Combined Suites #1/#2, Meta-Reviews #1/#2)
+- **Strict Runner Command Guard (`src/chisel_chain_guard.rs`, `src/runner_cmd_specs.rs`):** Requires bare ASCII runner names, requires `node --test` as first arg (blocking `node <script.js> --test`), enforces case-sensitive per-runner flag allowlists (blocking `mvn -t` toolchains, `pytest -K`, `go -ldflags`/`-gcflags`, `dotnet -p:`/`/p:`, `gradle -b`/`-p`, `npm --script-shell`, etc.), universally rejects `@...` response files (`dotnet test @evil.rsp`), rejects non-ASCII/homoglyph dashes (`U+FF0D`), and allowlists only safe `mvn`/`gradle` test goals/tasks.
+- **MCP Framing & Windows CRLF (`src/mcp_guard.rs`, `src/mcp.rs`, `src/git_autocrlf.rs`, `src/git_util.rs`):** Aligned MCP max line cap to `4 MiB` retaining an `8 KiB` prefix to echo top-level primitive `"id"` on `-32600`, rejected non-primitive `id` with `-32600` + `"id": null`, and added pure-Rust local-first Windows `core.autocrlf` with trusted OS `git` & case-insensitive `GIT_*` scrubbing (`331` tests).
+
 ## 0.14.0 (2026-12-18)
 
 From field reports and code review: lane reviewers now have a dedicated `seed_faults` tool that runs seeded faults on a scratch copy without editing the lane's tree, `ready --json` advertises reviewer tools and annotations so hosts expose them, baselines with skipped or ignored tests are mutated with skips reported instead of refused, polyglot `body-to-default` and MC/DC avoid false positives, and working-tree provenance writes nothing to `.git/objects`. `schemaVersion` stays 2.
