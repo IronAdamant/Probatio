@@ -146,10 +146,7 @@ fn is_blocked_clike_op(text: &str, code: &[bool], index: usize, op: &str, is_cpp
             return true;
         }
     }
-    if is_cpp && op == "&&" && is_cpp_rvalue_ref(text, code, index) {
-        return true;
-    }
-    false
+    is_cpp && op == "&&" && is_cpp_rvalue_ref(text, code, index)
 }
 
 pub(crate) fn is_cpp_file(file: &str) -> bool {

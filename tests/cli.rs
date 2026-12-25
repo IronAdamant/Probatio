@@ -1252,17 +1252,12 @@ fn shipped_run_uses_node_bin_from_scripts_test() {
     assert!(baseline.contains("\"green\""), "{baseline}");
     assert!(baseline.contains("probatio-local-ok"), "{baseline}");
     let lines = marker_lines(&marker);
+    // Both baseline and mutant run in scratch slot trees so the live package tree is never dirtied.
+    assert!(lines.len() >= 2, "{lines:?}");
     assert!(
         lines
             .iter()
-            .any(|line| line.contains("probatio-test-cli-nodebin-")),
-        "{lines:?}"
-    );
-    // A mutant ran in its slot's tree in the mutant cache.
-    assert!(
-        lines
-            .iter()
-            .any(|line| line.contains("probatio-test-cache") && line.ends_with("/t")),
+            .all(|line| line.contains("probatio-test-cache") && line.ends_with("/t")),
         "{lines:?}"
     );
     assert_survived_mutants(&out);
@@ -1360,17 +1355,12 @@ fn shipped_run_uses_node_bin_from_a_git_worktree() {
     );
     assert_named_suite(&value, "probatio-local-ok");
     let lines = marker_lines(&marker);
+    // Both baseline and mutant run in scratch slot worktrees so the live checkout is never dirtied.
+    assert!(lines.len() >= 2, "{lines:?}");
     assert!(
         lines
             .iter()
-            .any(|line| line.contains("probatio-test-cli-nodegit-")),
-        "{lines:?}"
-    );
-    // A mutant ran in the slot's worktree in the mutant cache.
-    assert!(
-        lines
-            .iter()
-            .any(|line| line.contains("probatio-test-cache") && line.ends_with("/0/t")),
+            .all(|line| line.contains("probatio-test-cache") && line.ends_with("/0/t")),
         "{lines:?}"
     );
     assert_survived_mutants(&out);
