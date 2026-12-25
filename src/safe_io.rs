@@ -38,21 +38,21 @@ pub fn bounded_deadline_duration(started: Instant, dur: Duration) -> Option<Inst
     started.checked_add(dur.min(cap))
 }
 
+#[cfg(windows)]
+fn is_windows_reparse(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    (meta.file_attributes() & 0x0400) != 0
+}
+
+#[cfg(not(windows))]
+fn is_windows_reparse(_meta: &fs::Metadata) -> bool {
+    false
+}
+
 /// True if `meta` (from `fs::symlink_metadata`) represents a symlink or Windows reparse point
 /// (including NTFS directory junctions and mount points).
 pub fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        (meta.file_attributes() & 0x0400) != 0
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+    meta.file_type().is_symlink() || is_windows_reparse(meta)
 }
 
 /// Case-insensitive (Windows) or case-sensitive (Unix) prefix containment on normalized `/` paths.
