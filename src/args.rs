@@ -120,6 +120,21 @@ impl Flags {
         }
     }
 
+    /// Return the last explicit text value for `--{key}`, or `Ok(None)` when omitted or negated.
+    /// Returns `Err` when `--{key}` was parsed as a bare boolean (`FlagValue::Bool(true)`), such
+    /// as `--since --max-minutes=999` or a trailing `--since` with no value, so value-taking flags
+    /// never silently coerce a missing or flag-swallowed argument into `"true"`.
+    pub fn get_text(&self, key: &str) -> Result<Option<&str>, String> {
+        let Some(last) = self.values.get(key).and_then(|items| items.last()) else {
+            return Ok(None);
+        };
+        match last {
+            FlagValue::Text(text) => Ok(Some(text.as_str())),
+            FlagValue::Bool(true) => Err(format!("--{key} requires a value")),
+            FlagValue::Bool(false) => Ok(None),
+        }
+    }
+
     pub fn texts(&self, key: &str) -> Vec<String> {
         self.values
             .get(key)
@@ -148,7 +163,8 @@ impl Flags {
     }
 
     pub fn need(&self, key: &str) -> Result<&str, String> {
-        self.get(key)
+        self.get_text(key)
+            .map_err(|_| format!("missing --{key}"))?
             .filter(|value| !value.is_empty())
             .ok_or_else(|| format!("missing --{key}"))
     }
@@ -590,5 +606,26 @@ mod tests {
         assert_eq!(flags.texts("patches"), ["a", "b"]);
         assert!(!flags.bool("confirm", true));
         assert!(flags.human());
+    }
+
+    #[test]
+    fn get_text_rejects_bare_or_flag_swallowed_bool_values() {
+        let swallowed = Flags::parse(&["--since".into(), "--max-minutes=999".into()]);
+        assert!(swallowed.get_text("since").is_err());
+        assert_eq!(swallowed.get_text("max-minutes"), Ok(Some("999")));
+        assert!(swallowed.need("since").is_err());
+
+        let trailing = Flags::parse(&["--since".into()]);
+        assert!(trailing.get_text("since").is_err());
+
+        let equals = Flags::parse(&["--since=--max-minutes=999".into()]);
+        assert_eq!(equals.get_text("since"), Ok(Some("--max-minutes=999")));
+        assert_eq!(equals.get_text("max-minutes"), Ok(None));
+
+        let omitted = Flags::parse(&["--no-since".into()]);
+        assert_eq!(omitted.get_text("since"), Ok(None));
+
+        let explicit = Flags::parse(&["--since".into(), "main...HEAD".into()]);
+        assert_eq!(explicit.get_text("since"), Ok(Some("main...HEAD")));
     }
 }

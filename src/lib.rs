@@ -51,10 +51,11 @@ pub mod testcode;
 pub mod testdir;
 pub mod tool_ledger;
 #[allow(
+    unknown_lints,
     clippy::chunks_exact_to_as_chunks,
     clippy::manual_is_multiple_of,
     clippy::unnecessary_map_or,
-    reason = "verbatim Velum v0.3.6 MSRV 1.83 modules verified by velum embed-check"
+    reason = "verbatim Velum v0.3.7 MSRV 1.83 modules verified by velum embed-check"
 )]
 pub mod velum;
 pub mod verify;

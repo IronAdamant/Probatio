@@ -237,7 +237,7 @@ impl Slot {
             return Err(refusal);
         }
         if self.git {
-            git(
+            match git(
                 &self.source,
                 &[
                     "worktree",
@@ -247,10 +247,21 @@ impl Slot {
                     &self.tree.display().to_string(),
                     "HEAD",
                 ],
-            )
-            .map_err(|error| format!("git worktree add failed: {error}"))?;
-            // Fill the index from HEAD without touching files, so git in the tree sees your edits.
-            let _ = git(&self.tree, &["reset", "-q"]);
+            ) {
+                Ok(_) => {
+                    // Fill the index from HEAD without touching files, so git in the tree sees your edits.
+                    let _ = git(&self.tree, &["reset", "-q"]);
+                }
+                Err(error) if is_readonly_git_error(&error) => {
+                    // `.git` is read-only / write-locked (e.g. default `legatus wrap` without
+                    // `--allow-git-write`): fall back cleanly to plain-directory mode. The
+                    // `copy_in` loop below already populates the full working tree.
+                    self.git = false;
+                    let _ = remove_dir_robust(&self.tree);
+                    fs::create_dir_all(&self.tree).map_err(|io_err| io_err.to_string())?;
+                }
+                Err(error) => return Err(format!("git worktree add failed: {error}")),
+            }
         } else {
             fs::create_dir_all(&self.tree).map_err(|error| error.to_string())?;
         }
@@ -387,18 +398,76 @@ impl Slot {
     pub fn checkout(&mut self, commit: &str) -> Result<(), String> {
         remove_tree(&self.source, &self.tree, self.git);
         self.manifest.clear();
-        git(
-            &self.source,
-            &[
-                "worktree",
-                "add",
-                "--detach",
-                &self.tree.display().to_string(),
-                commit,
-            ],
-        )
-        .map(|_| ())
-        .map_err(|error| format!("git worktree add failed: {error}"))
+        if self.git {
+            match git(
+                &self.source,
+                &[
+                    "worktree",
+                    "add",
+                    "--detach",
+                    &self.tree.display().to_string(),
+                    commit,
+                ],
+            ) {
+                Ok(_) => return Ok(()),
+                Err(error) if is_readonly_git_error(&error) => {
+                    self.git = false;
+                }
+                Err(error) => return Err(format!("git worktree add failed: {error}")),
+            }
+        }
+        self.checkout_readonly(commit)
+    }
+
+    /// Materialize the exact committed tree of `commit` into `self.tree` without writing to `.git`,
+    /// using a private temporary `GIT_INDEX_FILE` inside this slot's cache directory.
+    fn checkout_readonly(&mut self, commit: &str) -> Result<(), String> {
+        if commit.is_empty()
+            || commit.starts_with('-')
+            || commit
+                .chars()
+                .any(|ch| ch.is_ascii_control() || ch.is_control() || ch.is_whitespace())
+        {
+            return Err(format!("invalid commit reference: {commit}"));
+        }
+        let _ = remove_dir_robust(&self.tree);
+        fs::create_dir_all(&self.tree)
+            .map_err(|error| format!("{} could not be created: {error}", self.tree.display()))?;
+        let temp_index = self.dir.join("checkout.idx");
+        let _ = fs::remove_file(&temp_index);
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        let _cleanup = RemoveOnDrop(temp_index.clone());
+
+        let run_git = |args: &[&str]| -> Result<(), String> {
+            let output = crate::git_util::git_cmd(&self.source)
+                .env("GIT_INDEX_FILE", &temp_index)
+                .args(args)
+                .output()
+                .map_err(|error| format!("git did not start: {error}"))?;
+            if output.status.success() {
+                Ok(())
+            } else {
+                Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+            }
+        };
+
+        run_git(&["read-tree", commit])
+            .map_err(|error| format!("git read-tree failed: {error}"))?;
+        let mut prefix = crate::velum::root::strip_verbatim_prefix(&self.tree)
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        if !prefix.ends_with('/') {
+            prefix.push('/');
+        }
+        run_git(&["checkout-index", "-a", "-f", &format!("--prefix={prefix}")])
+            .map_err(|error| format!("git checkout-index failed: {error}"))?;
+        Ok(())
     }
 
     /// Note a file a mutant is about to edit, before the edit, so a crash still leaves the record.
@@ -1548,6 +1617,32 @@ fn legacy_kind(name: &str) -> Option<Legacy> {
     (hex(id, 16) && digits(slot)).then_some(Legacy::Worktree)
 }
 
+/// True when `git worktree add` failed because `.git` (or `.git/worktrees`) is read-only /
+/// write-protected (e.g. `chmod 0555 .git`, a read-only mount, or default `legatus wrap`
+/// without `--allow-git-write`).
+fn is_readonly_git_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    if lower.starts_with("git did not start:") {
+        return false;
+    }
+    if lower.contains("operation not permitted")
+        || lower.contains("permission denied")
+        || lower.contains("read-only file system")
+        || lower.contains("access is denied")
+    {
+        return true;
+    }
+    let under_git_worktrees = lower.contains(".git/worktrees")
+        || lower.contains(r".git\worktrees")
+        || lower.contains("/worktrees/")
+        || lower.contains(r"\worktrees\");
+    under_git_worktrees
+        && (lower.contains("could not create leading directories of")
+            || lower.contains("could not create directory of")
+            || lower.contains("could not lock")
+            || lower.contains("unable to create"))
+}
+
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     crate::git_util::git_output(dir, args)
 }
@@ -2196,5 +2291,145 @@ mod tests {
         assert_eq!(target_fits(&target, &real_checkout), Ok(true));
         assert_eq!(target_fits(&target, &link_checkout), Ok(true));
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn readonly_git_error_detection_matches_permission_and_worktree_lock_errors() {
+        for matched in [
+            "fatal: could not create leading directories of '.git/worktrees/t': Operation not permitted",
+            "fatal: could not create leading directories of '.git/worktrees/t': Permission denied",
+            "fatal: could not create directory of '.git/worktrees/t': Read-only file system",
+            "fatal: could not create leading directories of 'C:\\repo\\.git\\worktrees\\t': Access is denied",
+            "fatal: could not lock '/repo/.git/worktrees/t/locked'",
+            "fatal: unable to create '/repo/.git/worktrees/t/HEAD'",
+        ] {
+            assert!(is_readonly_git_error(matched), "expected match: {matched}");
+        }
+        for rejected in [
+            "fatal: invalid reference: bogus",
+            "fatal: 't' already exists",
+            "fatal: not a git repository",
+            "git did not start: Permission denied",
+        ] {
+            assert!(
+                !is_readonly_git_error(rejected),
+                "unexpected match: {rejected}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_and_checkout_fall_back_cleanly_when_dot_git_is_readonly() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreGitPerms(PathBuf);
+        impl Drop for RestoreGitPerms {
+            fn drop(&mut self) {
+                fn restore_all(dir: &Path) {
+                    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+                    if let Ok(entries) = fs::read_dir(dir) {
+                        for entry in entries.flatten() {
+                            let path = entry.path();
+                            if path.is_dir() {
+                                restore_all(&path);
+                            }
+                        }
+                    }
+                }
+                restore_all(&self.0);
+            }
+        }
+
+        let repo = committed_repo("ro-dot-git");
+        let first_commit = git(&repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        fs::write(repo.join("src/lib.rs"), "pub fn one() -> u8 { 2 }\n").unwrap();
+        fs::write(repo.join("src/extra.rs"), "pub fn two() -> u8 { 2 }\n").unwrap();
+        git_ok(&repo, &["add", "."]);
+        git_ok(
+            &repo,
+            &[
+                "-c",
+                "user.email=a@b.c",
+                "-c",
+                "user.name=a",
+                "commit",
+                "-q",
+                "-m",
+                "second",
+            ],
+        );
+        // Dirty working tree so we prove `prepare` gets the working tree while `checkout(c1)` gets c1.
+        fs::write(repo.join("src/lib.rs"), "pub fn one() -> u8 { 3 }\n").unwrap();
+        fs::write(
+            repo.join("src/untracked.rs"),
+            "pub fn three() -> u8 { 3 }\n",
+        )
+        .unwrap();
+
+        let dot_git = repo.join(".git");
+        let _restore = RestoreGitPerms(dot_git.clone());
+        fs::set_permissions(&dot_git, fs::Permissions::from_mode(0o555)).unwrap();
+
+        // Skip if running as root where chmod 0555 does not block writes.
+        if fs::create_dir(dot_git.join("worktrees-probe")).is_ok() {
+            let _ = fs::remove_dir(dot_git.join("worktrees-probe"));
+            return;
+        }
+
+        // 1. `Slot::prepare` falls back cleanly to plain-directory mode with working tree files.
+        let mut slots = acquire(&repo, true, 1).unwrap();
+        let slot = &mut slots[0];
+        slot.prepare(&[]).unwrap();
+        assert!(!slot.git, "slot should switch to plain-directory mode");
+        assert!(
+            !slot.tree.join(".git").exists(),
+            "fallback tree must not contain a .git pointer"
+        );
+        assert_eq!(
+            fs::read_to_string(slot.tree.join("src/lib.rs")).unwrap(),
+            "pub fn one() -> u8 { 3 }\n"
+        );
+        assert!(slot.tree.join("src/untracked.rs").is_file());
+        slot.mark_dirty("src/lib.rs");
+        fs::write(slot.tree.join("src/lib.rs"), "MUTATED\n").unwrap();
+        slot.refresh().unwrap();
+        assert_eq!(
+            fs::read_to_string(slot.tree.join("src/lib.rs")).unwrap(),
+            "pub fn one() -> u8 { 3 }\n"
+        );
+        let tree = slot.tree.clone();
+        drop(slots);
+        assert!(!tree.exists(), "fallback tree must be removed on Drop");
+
+        // 2. `Slot::checkout(first_commit)` materializes exact first_commit tree (not HEAD or dirty tree).
+        let mut pinned_slots = acquire(&repo, true, 1).unwrap();
+        let pinned = &mut pinned_slots[0];
+        pinned.checkout(&first_commit).unwrap();
+        assert!(!pinned.git);
+        assert_eq!(
+            fs::read_to_string(pinned.tree.join("src/lib.rs")).unwrap(),
+            "pub fn one() -> u8 { 1 }\n"
+        );
+        assert!(
+            !pinned.tree.join("src/extra.rs").exists(),
+            "second commit file must not exist in first commit checkout"
+        );
+        assert!(
+            !pinned.tree.join("src/untracked.rs").exists(),
+            "dirty working-tree file must not leak into pinned commit checkout"
+        );
+        let pinned_tree = pinned.tree.clone();
+        drop(pinned_slots);
+        assert!(!pinned_tree.exists());
+        assert!(
+            !dot_git.join("worktrees").exists(),
+            ".git/worktrees must not be created under read-only .git"
+        );
+        drop(_restore);
+        let _ = fs::remove_dir_all(&repo);
     }
 }

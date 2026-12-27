@@ -1,4 +1,4 @@
-//! Pin the verbatim Velum v0.3.6 core subset embedded in `src/velum/`.
+//! Pin the verbatim Velum v0.3.7 core subset embedded in `src/velum/`.
 
 use std::fs;
 use std::path::Path;
@@ -36,7 +36,7 @@ const EXPECTED_FILES: &[(&str, &str)] = &[
     ),
     (
         "root.rs",
-        "68f079699ed93cf8ae4d88c301e2e746e990a2aaf5822d8ab472df74dfcb7005",
+        "ebdcda4c99278045fa92a9e3bb2ef85baf5fdcb4977de1622b775f39841ce6d1",
     ),
 ];
 

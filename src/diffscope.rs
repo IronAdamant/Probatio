@@ -79,6 +79,37 @@ struct Base {
     label: String,
 }
 
+/// Validate `--since` before passing any component to `git`.
+/// Rejects empty/whitespace-only strings, control or whitespace characters, and any leading `'-'`
+/// on the whole value or on any `..`-delimited component after trimming leading `.` (catching
+/// `-evil`, `--max-minutes=999`, `--upload-pack=sh`, `HEAD...-evil`, `HEAD....-evil`, `..-evil`).
+pub(crate) fn validate_since(since: &str) -> Result<(), String> {
+    if since.trim().is_empty() {
+        return Err("--since requires a git ref or range".into());
+    }
+    if since
+        .chars()
+        .any(|ch| ch.is_ascii_control() || ch.is_control() || ch.is_whitespace())
+    {
+        return Err(
+            "invalid --since: git refs cannot contain whitespace or control characters".into(),
+        );
+    }
+    if since.trim_start_matches('.').starts_with('-') {
+        return Err(format!(
+            "invalid --since {since}: git refs cannot start with '-'"
+        ));
+    }
+    for part in since.split("..") {
+        if part.trim_start_matches('.').starts_with('-') {
+            return Err(format!(
+                "invalid --since {since}: git refs cannot start with '-'"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// `since` as a base commit. Mutants run on the working tree, so the far end is always the
 /// working tree (HEAD plus uncommitted edits and untracked files).
 ///
@@ -89,6 +120,7 @@ struct Base {
 /// - `A..B`: from `A`. `A...B`: from the merge-base of `A` and `B`. `B` (empty means HEAD) must be
 ///   the commit checked out.
 fn resolve_since(dir: &Path, since: &str) -> Result<Base, String> {
+    validate_since(since)?;
     let short = |sha: &str| sha.chars().take(10).collect::<String>();
     let (from, to, symmetric) = if let Some((a, b)) = since.split_once("...") {
         (a, b, true)
@@ -151,11 +183,19 @@ fn resolve_since(dir: &Path, since: &str) -> Result<Base, String> {
 }
 
 fn rev(dir: &Path, name: &str) -> Result<String, String> {
+    if name.is_empty()
+        || name.starts_with('-')
+        || name
+            .chars()
+            .any(|ch| ch.is_ascii_control() || ch.is_control() || ch.is_whitespace())
+    {
+        return Err(format!("invalid git ref: {name}"));
+    }
     let spec = format!("{name}^{{commit}}");
     git(dir, &["rev-parse", "--verify", "--quiet", &spec])
         .map(|sha| sha.trim().to_string())
         .and_then(|sha| {
-            if sha.is_empty() {
+            if sha.is_empty() || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                 Err(String::new())
             } else {
                 Ok(sha)
@@ -192,6 +232,28 @@ pub fn diff(flags: &Flags) -> Envelope {
             "Pass --package / --project-root inside a git repository (or pass --allow-home-root to override).",
         );
     }
+    let since = match flags.get_text("since") {
+        Ok(Some(value)) => {
+            if let Err(message) = validate_since(value) {
+                return Envelope::new(
+                    false,
+                    COMMAND,
+                    message,
+                    "Pass --since as a ref (HEAD, main, origin/main) or a range ending at HEAD (main..HEAD, main...HEAD), from inside a git checkout.",
+                );
+            }
+            value.to_string()
+        }
+        Ok(None) => "HEAD".to_string(),
+        Err(_) => {
+            return Envelope::new(
+                false,
+                COMMAND,
+                "--since requires a git ref or range",
+                "Pass --since as a ref (HEAD, main, origin/main) or a range ending at HEAD (main..HEAD, main...HEAD), from inside a git checkout.",
+            );
+        }
+    };
     let denom = crate::chisel_chain::collect_diff_denominator(&package, allow_home_root);
     if let Some(err) = &denom.error {
         return crate::chisel_chain::attach_denominator(
@@ -233,7 +295,6 @@ pub fn diff(flags: &Flags) -> Envelope {
             );
         }
     };
-    let since = flags.get("since").unwrap_or("HEAD").to_string();
     let out = flags
         .get("out")
         .map(PathBuf::from)
@@ -704,12 +765,9 @@ pub fn diff(flags: &Flags) -> Envelope {
     }
 
     let mut argv: Vec<String> = vec![
-        "--package".into(),
-        package.display().to_string(),
-        "--patches".into(),
-        generate_out.display().to_string(),
-        "--out".into(),
-        run_out.display().to_string(),
+        format!("--package={}", package.display()),
+        format!("--patches={}", generate_out.display()),
+        format!("--out={}", run_out.display()),
     ];
     for key in [
         "suite-command",
@@ -725,17 +783,14 @@ pub fn diff(flags: &Flags) -> Envelope {
             continue;
         }
         if let Some(value) = flags.get(key) {
-            argv.push(format!("--{key}"));
-            argv.push(value.to_string());
+            argv.push(format!("--{key}={value}"));
         }
     }
     if let Some(suite_cmd) = &chisel_suite_override {
-        argv.push("--suite-command".into());
-        argv.push(suite_cmd.clone());
+        argv.push(format!("--suite-command={suite_cmd}"));
     }
     if let Some(tests_path) = &chisel_tests_file {
-        argv.push("--tests".into());
-        argv.push(tests_path.display().to_string());
+        argv.push(format!("--tests={}", tests_path.display()));
     }
     if flags.bool("low-priority", false) {
         argv.push("--low-priority".into());
@@ -2133,6 +2188,14 @@ fn changed_lines_and_diff(
     base: &str,
     union_files: &[String],
 ) -> Result<(ChangedLines, String, Vec<String>), String> {
+    if base.is_empty()
+        || base.starts_with('-')
+        || base
+            .chars()
+            .any(|ch| ch.is_ascii_control() || ch.is_control() || ch.is_whitespace())
+    {
+        return Err(format!("invalid base commit: {base}"));
+    }
     let diff = git(
         package,
         &[
@@ -2141,6 +2204,7 @@ fn changed_lines_and_diff(
             "--no-renames",
             "--no-color",
             "--relative",
+            "--end-of-options",
             base,
             "--",
         ],
@@ -3678,6 +3742,85 @@ class PoolTests(unittest.TestCase):
             "{}",
             second.next
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_since_rejects_empty_control_whitespace_and_leading_dashes() {
+        for valid in [
+            "HEAD",
+            "main",
+            "origin/main",
+            "main..HEAD",
+            "main...HEAD",
+            "main...",
+            "..HEAD",
+            "HEAD~1...HEAD",
+            "feature/foo-bar..HEAD",
+            "v1.2.3-rc1",
+        ] {
+            assert_eq!(validate_since(valid), Ok(()), "expected valid: {valid}");
+        }
+        for invalid in [
+            "",
+            "   ",
+            "-evil",
+            "--max-minutes=999",
+            "--upload-pack=sh",
+            "--out=/tmp/evil",
+            "HEAD..-evil",
+            "HEAD...-evil",
+            "HEAD....-evil",
+            "HEAD...--upload-pack=sh",
+            "-evil..HEAD",
+            "-evil...HEAD",
+            ".-evil",
+            "..-evil",
+            "...-evil",
+            "HEAD main",
+            "HEAD\n--evil",
+            "HEAD\t",
+            "HEAD\0",
+        ] {
+            assert!(
+                validate_since(invalid).is_err(),
+                "expected invalid: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn diff_rejects_flag_swallowed_and_dash_prefixed_since_before_git() {
+        let dir = edited("diff-bad-since", &[("src/A.java", java("A", 1))]);
+        let swallowed = diff(&Flags::parse(&[
+            "--package".into(),
+            dir.display().to_string(),
+            "--since".into(),
+            "--max-minutes=999".into(),
+        ]));
+        assert!(!swallowed.ok);
+        assert!(
+            swallowed
+                .summary
+                .contains("--since requires a git ref or range"),
+            "{}",
+            swallowed.summary
+        );
+
+        for bad in [
+            "--since=--max-minutes=999",
+            "--since=-evil",
+            "--since=HEAD...-evil",
+            "--since=HEAD....-evil",
+            "--since=--upload-pack=sh",
+            "--since=",
+        ] {
+            let reply = diff(&Flags::parse(&[
+                format!("--package={}", dir.display()),
+                bad.into(),
+            ]));
+            assert!(!reply.ok, "{bad} unexpectedly succeeded: {}", reply.summary);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1073,14 +1073,32 @@ fn wait_of(params: Option<&Value>) -> Option<i64> {
         })
 }
 
+/// Read a flag value from `argv` in either `--flag=value` or `--flag value` form (last wins).
+fn argv_flag_value<'a>(argv: &'a [String], name: &str) -> Option<&'a str> {
+    let prefix = format!("{name}=");
+    let mut found = None;
+    let mut index = 0;
+    while index < argv.len() {
+        if let Some(value) = argv[index].strip_prefix(&prefix) {
+            found = Some(value);
+            index += 1;
+        } else if argv[index] == name {
+            if let Some(next) = argv.get(index + 1).filter(|next| !next.starts_with("--")) {
+                found = Some(next.as_str());
+                index += 2;
+            } else {
+                index += 1;
+            }
+        } else {
+            index += 1;
+        }
+    }
+    found
+}
+
 /// Where a job's progress is read: `--patches` and `--out` of a run, or a diff's out directory.
 fn watch_of(argv: &[String]) -> jobs::Watch {
-    let flag = |name: &str| {
-        argv.iter()
-            .position(|word| word == name)
-            .and_then(|at| argv.get(at + 1))
-            .map(std::path::PathBuf::from)
-    };
+    let flag = |name: &str| argv_flag_value(argv, name).map(std::path::PathBuf::from);
     let package = flag("--package");
     let source = package
         .as_ref()
@@ -1564,10 +1582,7 @@ fn in_worktree(
 
 /// The folder a job's CLI child starts in: the `--worktree-root` it is given, else the server's.
 fn child_dir(argv: &[String]) -> Option<PathBuf> {
-    argv.iter()
-        .position(|word| word == "--worktree-root")
-        .and_then(|at| argv.get(at + 1))
-        .map(PathBuf::from)
+    argv_flag_value(argv, "--worktree-root").map(PathBuf::from)
 }
 
 enum Arg {
@@ -1751,19 +1766,16 @@ fn build_argv(
                 }
             }
             ("lineMap", Arg::Str(value)) if tool.name == "mutate_diff" => {
-                argv.push("--line-map".into());
-                argv.push(value.clone());
+                argv.push(format!("--line-map={value}"));
             }
             ("paths", Arg::List(paths)) => {
                 for path in paths {
-                    argv.push("--path".into());
-                    argv.push(path.clone());
+                    argv.push(format!("--path={path}"));
                 }
             }
             ("first", Arg::List(places)) => {
                 for place in places {
-                    argv.push("--first".into());
-                    argv.push(place.clone());
+                    argv.push(format!("--first={place}"));
                 }
             }
             ("serial" | "lineMap" | "waitSeconds", _) => {}
@@ -1801,38 +1813,34 @@ fn build_argv(
                 }
             }
             ("project_root", Arg::Str(value)) => {
-                argv.push("--project-root".into());
-                argv.push(value.clone());
+                argv.push(format!("--project-root={value}"));
             }
             ("tests_from_chisel", Arg::List(names)) => {
                 for name in names {
-                    argv.push("--chisel-tests".into());
-                    argv.push(name.clone());
+                    argv.push(format!("--chisel-tests={name}"));
                 }
             }
             ("chisel_impact_json", Arg::Str(value)) => {
                 argv.push(format!("--chisel-impact-json={value}"));
             }
-            // A diff starts with `---` or `diff --git`, which would read as a flag of its own.
+            // Emit every value-taking flag as a single `--flag=value` token so a value starting
+            // with `--` (such as a diff `---` or an adversarial `--since`) can never be parsed as
+            // a separate CLI flag.
             ("patch", Arg::Str(value)) => argv.push(format!("--patch={value}")),
             ("faults", Arg::Str(value)) => argv.push(format!("--faults={value}")),
             ("worktree_root", Arg::Str(value)) => {
-                argv.push("--worktree-root".into());
-                argv.push(value.clone());
+                argv.push(format!("--worktree-root={value}"));
             }
             ("tests", Arg::List(names)) => {
                 for name in names {
-                    argv.push("--tests".into());
-                    argv.push(name.clone());
+                    argv.push(format!("--tests={name}"));
                 }
             }
             (key, Arg::Str(value)) => {
-                argv.push(format!("--{}", kebab(key)));
-                argv.push(value.clone());
+                argv.push(format!("--{}={value}", kebab(key)));
             }
             (key, Arg::Int(value)) => {
-                argv.push(format!("--{}", kebab(key)));
-                argv.push(value.to_string());
+                argv.push(format!("--{}={value}", kebab(key)));
             }
             _ => {}
         }
@@ -1840,30 +1848,25 @@ fn build_argv(
     if tool.name == "mutate_diff" && get("out").is_none() {
         // Named here, not left to the command, so a job's progress can be read from it.
         if let Some(package) = text("package") {
-            argv.push("--out".into());
-            argv.push(
-                crate::diffscope::default_diff_out(Path::new(&package))
-                    .display()
-                    .to_string(),
-            );
+            argv.push(format!(
+                "--out={}",
+                crate::diffscope::default_diff_out(Path::new(&package)).display()
+            ));
         }
     }
     if matches!(tool.name, "mutate_patch" | "seed_faults") && get("faults").is_some() {
         // Named here, so a job's progress can be read from it.
         if let Some(package) = text("package") {
-            argv.push("--out".into());
-            argv.push(
-                crate::diffscope::default_faults_out(Path::new(&package))
-                    .display()
-                    .to_string(),
-            );
+            argv.push(format!(
+                "--out={}",
+                crate::diffscope::default_faults_out(Path::new(&package)).display()
+            ));
         }
     }
     if tool.name == "mutate_run" {
         let serial = matches!(get("serial"), Some(Arg::Bool(true)));
         if let Some(path) = line_map(text("lineMap"), serial, text("out").as_deref())? {
-            argv.push("--line-map".into());
-            argv.push(path.clone());
+            argv.push(format!("--line-map={path}"));
             note = Some(format!("line map: {path}"));
         }
     }
@@ -2341,19 +2344,13 @@ mod tests {
             [
                 "mutate",
                 "run",
-                "--package",
-                "p",
-                "--patches",
-                "g",
-                "--out",
-                "o",
-                "--timeout-ms",
-                "60000",
-                "--workers",
-                "2",
+                "--package=p",
+                "--patches=g",
+                "--out=o",
+                "--timeout-ms=60000",
+                "--workers=2",
                 "--no-confirm",
-                "--max-selected",
-                "5"
+                "--max-selected=5"
             ]
         );
         let (schema, _) =
@@ -2381,16 +2378,12 @@ mod tests {
             [
                 "mutate",
                 "diff",
-                "--package",
-                "p",
-                "--out",
-                "o",
+                "--package=p",
+                "--out=o",
                 "--continue",
-                "--max-minutes",
-                "15",
+                "--max-minutes=15",
                 "--low-priority",
-                "--workers",
-                "2"
+                "--workers=2"
             ]
         );
         let (patch, _) = argv_of_call(
@@ -2403,13 +2396,10 @@ mod tests {
             [
                 "mutate",
                 "patch",
-                "--package",
-                "p",
+                "--package=p",
                 "--patch=--- a/x\n+++ b/x\n",
-                "--tests",
-                "a::b",
-                "--tests",
-                "c",
+                "--tests=a::b",
+                "--tests=c",
                 "--reverse"
             ]
         );
@@ -2459,17 +2449,12 @@ mod tests {
             [
                 "mutate",
                 "diff",
-                "--package",
-                "p",
-                "--out",
-                "o",
+                "--package=p",
+                "--out=o",
                 "--serial",
-                "--line-map",
-                "m.json",
-                "--path",
-                "src/storage",
-                "--path",
-                "src/**/*.py"
+                "--line-map=m.json",
+                "--path=src/storage",
+                "--path=src/**/*.py"
             ]
         );
         assert!(note.is_none());
@@ -2484,7 +2469,7 @@ mod tests {
             &all,
         )
         .unwrap();
-        assert_eq!(off, ["mutate", "diff", "--package", "p", "--out", "o"]);
+        assert_eq!(off, ["mutate", "diff", "--package=p", "--out=o"]);
         let wrong = argv_of_call(
             Some(&call("mutate_diff", r#"{"package":"p","paths":"src"}"#)),
             &all,
@@ -2528,18 +2513,12 @@ mod tests {
             [
                 "mutate",
                 "run",
-                "--package",
-                &top,
-                "--worktree-root",
-                &root_text,
-                "--patches",
-                &at("g"),
-                "--out",
-                &at("o"),
-                "--tests",
-                &at("names.txt"),
-                "--target-dir",
-                &at("target"),
+                &format!("--package={top}"),
+                &format!("--worktree-root={root_text}"),
+                &format!("--patches={}", at("g")),
+                &format!("--out={}", at("o")),
+                &format!("--tests={}", at("names.txt")),
+                &format!("--target-dir={}", at("target")),
             ]
         );
         assert_eq!(child_dir(&run).as_deref(), Some(root.as_path()));
@@ -2552,8 +2531,8 @@ mod tests {
         let out = crate::diffscope::default_diff_out(Path::new(&top))
             .display()
             .to_string();
-        assert_eq!(diff[2..4], ["--package".to_string(), top.clone()]);
-        assert_eq!(diff[diff.len() - 2..], ["--out".to_string(), out]);
+        assert_eq!(diff[2], format!("--package={top}"));
+        assert_eq!(diff[diff.len() - 1], format!("--out={out}"));
         let missing = argv_of_call_in(
             Some(&call("mutate_diff", r#"{"worktree_root":"no-such-lane"}"#)),
             &all,
@@ -2582,14 +2561,25 @@ mod tests {
         let out = crate::diffscope::default_diff_out(Path::new(&root))
             .display()
             .to_string();
-        assert_eq!(diff, ["mutate", "diff", "--package", &root, "--out", &out]);
+        assert_eq!(
+            diff,
+            [
+                "mutate",
+                "diff",
+                &format!("--package={root}"),
+                &format!("--out={out}")
+            ]
+        );
         let (estimate, _) = argv_of_call_in(
             Some(&call("mutate_diff", r#"{"estimate":true}"#)),
             &all,
             &cwd.join("src"),
         )
         .unwrap();
-        assert_eq!(&estimate[..4], ["mutate", "diff", "--package", &root]);
+        assert_eq!(
+            &estimate[..3],
+            ["mutate", "diff", &format!("--package={root}")]
+        );
         let (patch, _) = argv_of_call_in(
             Some(&call("mutate_patch", r#"{"patch":"fix.diff"}"#)),
             &all,
@@ -2598,13 +2588,23 @@ mod tests {
         .unwrap();
         assert_eq!(
             patch,
-            ["mutate", "patch", "--package", &root, "--patch=fix.diff"]
+            [
+                "mutate",
+                "patch",
+                &format!("--package={root}"),
+                "--patch=fix.diff"
+            ]
         );
         let (generate, _) =
             argv_of_call_in(Some(&call("mutate_generate", r#"{"out":"g"}"#)), &all, &cwd).unwrap();
         assert_eq!(
             generate,
-            ["mutate", "generate", "--package", &root, "--out", "g"]
+            [
+                "mutate",
+                "generate",
+                &format!("--package={root}"),
+                "--out=g"
+            ]
         );
         let (run, _) = argv_of_call_in(
             Some(&call("mutate_run", r#"{"patches":"g","out":"o"}"#)),
@@ -2617,12 +2617,9 @@ mod tests {
             [
                 "mutate",
                 "run",
-                "--package",
-                &root,
-                "--patches",
-                "g",
-                "--out",
-                "o"
+                &format!("--package={root}"),
+                "--patches=g",
+                "--out=o"
             ]
         );
         let (given, _) = argv_of_call_in(
@@ -2631,10 +2628,7 @@ mod tests {
             &cwd,
         )
         .unwrap();
-        assert_eq!(
-            given,
-            ["mutate", "generate", "--package", "p", "--out", "g"]
-        );
+        assert_eq!(given, ["mutate", "generate", "--package=p", "--out=g"]);
         for name in [
             "mutate_diff",
             "mutate_patch",
@@ -2689,18 +2683,12 @@ mod tests {
             [
                 "mutate",
                 "diff",
-                "--package",
-                "p",
-                "--out",
-                "o",
-                "--path",
-                "src/a",
-                "--path",
-                "src/b",
-                "--max-mutants",
-                "590",
-                "--timeout-ms",
-                "590"
+                "--package=p",
+                "--out=o",
+                "--path=src/a",
+                "--path=src/b",
+                "--max-mutants=590",
+                "--timeout-ms=590"
             ]
         );
         let (patch, _) = argv_of_call(
@@ -2716,11 +2704,9 @@ mod tests {
             [
                 "mutate",
                 "patch",
-                "--package",
-                "p",
+                "--package=p",
                 "--patch=f",
-                "--tests",
-                "a::b"
+                "--tests=a::b"
             ]
         );
         let (argv, _) =
@@ -2794,13 +2780,10 @@ mod tests {
                 [
                     "mutate",
                     "patch",
-                    "--package",
-                    "p",
+                    "--package=p",
                     &format!("--faults={faults}"),
-                    "--tests",
-                    "t::b",
-                    "--out",
-                    &out
+                    "--tests=t::b",
+                    &format!("--out={out}")
                 ]
             );
             let watch = watch_of(&argv);
@@ -2997,5 +2980,57 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn mcp_string_and_list_args_never_inject_cli_flags() {
+        let all = Surface::all();
+        let (argv, _) = argv_of_call(
+            Some(&call(
+                "mutate_diff",
+                r#"{"package":"p","out":"o","since":"--max-minutes=999","paths":["--no-confirm"],"first":["--out=/tmp/evil"]}"#,
+            )),
+            &all,
+        )
+        .unwrap();
+        let flags = crate::args::Flags::parse(&argv[2..]);
+        assert_eq!(flags.get_text("since"), Ok(Some("--max-minutes=999")));
+        assert_eq!(flags.get_text("max-minutes"), Ok(None));
+        assert_eq!(flags.get_text("out"), Ok(Some("o")));
+        assert!(flags.bool("confirm", true));
+        assert_eq!(flags.texts("path"), ["--no-confirm"]);
+        assert_eq!(flags.texts("first"), ["--out=/tmp/evil"]);
+
+        let (out_inject, _) = argv_of_call(
+            Some(&call(
+                "mutate_diff",
+                r#"{"package":"p","since":"--out=/tmp/evil","estimate":true}"#,
+            )),
+            &all,
+        )
+        .unwrap();
+        let flags = crate::args::Flags::parse(&out_inject[2..]);
+        assert_eq!(flags.get_text("since"), Ok(Some("--out=/tmp/evil")));
+        assert_ne!(flags.get("out"), Some("/tmp/evil"));
+        assert!(watch_of(&out_inject).out != Some(PathBuf::from("/tmp/evil/run")));
+
+        // Both `--flag=value` and legacy two-token `--flag value` work for `child_dir` and `watch_of`.
+        assert_eq!(
+            child_dir(&[
+                "mutate".into(),
+                "diff".into(),
+                "--worktree-root=/lane".into()
+            ]),
+            Some(PathBuf::from("/lane"))
+        );
+        assert_eq!(
+            child_dir(&[
+                "mutate".into(),
+                "diff".into(),
+                "--worktree-root".into(),
+                "/lane".into()
+            ]),
+            Some(PathBuf::from("/lane"))
+        );
     }
 }

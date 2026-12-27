@@ -352,8 +352,7 @@ class TestMath(unittest.TestCase):
     )
     .unwrap();
     let (argv, _) = argv_of_call(Some(&mcp_req), &Surface::all()).unwrap();
-    assert!(argv.contains(&"--chisel-tests".to_string()));
-    assert!(argv.contains(&"tests/a.rs:test_one".to_string()));
+    assert!(argv.contains(&"--chisel-tests=tests/a.rs:test_one".to_string()));
     assert!(argv.iter().any(|a| a.starts_with("--chisel-impact-json=")));
     assert!(argv.contains(&"--verbose".to_string()));
 
