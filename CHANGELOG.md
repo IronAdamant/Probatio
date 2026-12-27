@@ -6,6 +6,12 @@ Versions on npm, newest first. `0.4.0` was the crate version in git and was not 
 
 The version in git moved `0.1.0` at `922a301`, back to `0.0.5` at `c786540`, then `0.1.0` again at `4e0bd47`. npm never published the in-between `0.1.0` at `922a301`.
 
+## Unreleased (2026-12-28)
+
+### Fixed & Updated
+- **`--since` Flag-Injection Guard, Read-Only `.git` Fallback & `Velum v0.3.7` (`b17fb69`):** Blocked `--since` flag injection across `src/args.rs`, `src/diffscope.rs`, and `src/mcp.rs`; added a read-only `.git` fallback in `src/slots.rs` (covered by `tests/flag_injection_and_readonly_git.rs`) so `probatio_mutate_diff` succeeds inside `legatus wrap` sessions without `--allow-git-write`; and synced embedded 9-file `src/velum/` (`root.rs`) to **`Velum v0.3.7`** (`stamp=083e17c3...`, **337/337** tests).
+- **Cross-OS CI & Hardened `Velum` Root Guard (`802b13d`, `a71b716`, `6626e85`):** Cleared Unix `clippy::needless_bool` in `safe_io::is_symlink_or_reparse`, aligned `seed_faults` smoke & Unix scratch-baseline tests, and synced hardened `Velum v0.3.6` root guard.
+
 ## Unreleased (2026-12-26)
 
 ### Added
